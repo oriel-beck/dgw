@@ -40,16 +40,28 @@ export interface UnregisterRequest {
   removeService?: boolean;
 }
 
-export type Request = RegisterRequest | HeartbeatRequest | UnregisterRequest;
+export interface CommandRequest {
+  type: 'command';
+  v: number;
+  service: string;
+  instanceId: string;
+  /** 3 (presence update) or 8 (request guild members). */
+  op: 3 | 8;
+  d: unknown;
+}
 
-export type Status = 'active' | 'pending' | 'approval_needed' | 'rejected' | 'removed';
+export type Request = RegisterRequest | HeartbeatRequest | UnregisterRequest | CommandRequest;
+
+export type Status = 'active' | 'pending' | 'approval_needed' | 'rejected' | 'removed' | 'ok';
 
 export type RejectCode =
   | 'INTENT_NOT_ALLOWED'
   | 'EVENT_NOT_COVERED'
   | 'QUEUE_CONFIG_CONFLICT'
   | 'BAD_REQUEST'
-  | 'UNKNOWN_INSTANCE';
+  | 'UNKNOWN_INSTANCE'
+  | 'RATE_LIMITED'
+  | 'SHARD_NOT_CONNECTED';
 
 export interface Reply {
   status: Status;
@@ -70,6 +82,10 @@ export interface Reply {
   restUrl?: string;
   /** The proxy's secret, only when dgw generated it (REST_PROXY_SECRET unset). */
   restSecret?: string;
+  /** The nonce dgw gave a request guild members command. */
+  nonce?: string;
+  /** With RATE_LIMITED: when to retry. */
+  retryAfterMs?: number;
 }
 
 /** Names under a namespace; mirrors broker.Names. */

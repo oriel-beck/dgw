@@ -24,14 +24,22 @@ test('DgwError says whether to retry', () => {
 
 test('rest uses the generated secret unless one is configured', () => {
   const bot = new Bot({ amqpUrl: 'amqp://unused', service: 'svc', intents: [] });
-  assert.equal(bot.rest, undefined);
+  assert.equal(bot.restTarget, undefined);
+  assert.throws(() => bot.rest, /no REST proxy/);
   const reply = {
     status: 'active' as const, queues: [], partitions: [], missingIntents: [], blockedIntents: [],
     restUrl: 'http://127.0.0.1:8833/api/v10', restSecret: 'generated',
   };
   bot.lastReply = reply;
-  assert.deepEqual(bot.rest, { url: 'http://127.0.0.1:8833/api/v10', token: 'generated', headers: { 'X-Dgw-Service': 'svc' } });
+  assert.deepEqual(bot.restTarget, { url: 'http://127.0.0.1:8833/api/v10', token: 'generated', headers: { 'X-Dgw-Service': 'svc' } });
+  const rest = bot.rest;
+  assert.equal(rest.options.api, 'http://127.0.0.1:8833/api');
+  assert.equal(rest.options.version, '10');
+  assert.equal(rest.options.timeout, 60_000);
+  assert.equal(rest.options.retries, 0);
+  assert.deepEqual(rest.options.headers, { 'X-Dgw-Service': 'svc' });
+  assert.equal(bot.rest, rest, 'one client while the target stays the same');
   const own = new Bot({ amqpUrl: 'amqp://unused', service: 'svc', intents: [], restSecret: 'mine' });
   own.lastReply = { ...reply, restSecret: undefined };
-  assert.equal(own.rest?.token, 'mine');
+  assert.equal(own.restTarget?.token, 'mine');
 });
