@@ -283,6 +283,9 @@ func TestRelogin(t *testing.T) {
 	if m.RoutingKey != "events.gap" || !strings.Contains(string(m.Publishing.Body), old) {
 		t.Fatalf("got %s %s", m.RoutingKey, m.Publishing.Body)
 	}
+	// The fake counts the old connection's close when its read loop ends,
+	// which can be just after the new session is ready.
+	waitFor(t, func() bool { return srv.Stats().BadCloses == 1 })
 	if st := srv.Stats(); st.Identifies != 2 || st.BadCloses != 1 {
 		t.Fatalf("stats %+v", st)
 	}
