@@ -30,6 +30,7 @@ type restServer struct {
 	// generated it.
 	shared string
 	done   chan struct{}
+	status *status
 }
 
 // startREST resolves the secret, starts the proxy on cfg.RESTListen and
@@ -67,7 +68,12 @@ func startREST(ctx context.Context, cfg Config, state *cache.Cache, log *slog.Lo
 	mux := http.NewServeMux()
 	mux.Handle(rest.Prefix+"/", proxy)
 	mux.Handle(StatePrefix+"/", stateHandler(state, proxy.Authorized))
-	rs := &restServer{proxy: proxy, url: url, shared: shared, done: make(chan struct{}),
+	st := &status{proxy: proxy, state: state}
+	health := healthHandler(st)
+	for _, p := range []string{"/healthz", "/readyz", "/metrics"} {
+		mux.Handle(p, health)
+	}
+	rs := &restServer{proxy: proxy, url: url, shared: shared, done: make(chan struct{}), status: st,
 		srv: &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}}
 	go func() {
 		defer close(rs.done)

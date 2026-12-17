@@ -185,6 +185,7 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	pub := broker.NewPublisher(broker.PublisherConfig{URL: cfg.AMQPURL, Names: names, MaxPendingBytes: cfg.MaxPendingBytes, Logger: log})
+	rs.status.pub.Store(pub)
 	limiter := NewIdentifyLimiter(gb.SessionStartLimit.MaxConcurrency, cfg.IdentifyInterval)
 	waitIdentify := func(ctx context.Context, shardID int) error {
 		if err := limiter.Wait(ctx, shardID); err != nil {
@@ -203,7 +204,7 @@ func Run(ctx context.Context, cfg Config) error {
 	for id := 0; id < count; id++ {
 		scfg := shard.Config{
 			ID: id, Count: count, Token: cfg.Token, GatewayURL: gb.URL, Intents: firstIntents,
-			Names: names, Publisher: pub, WaitIdentify: waitIdentify,
+			Names: names, Publisher: countingPublisher{pub}, WaitIdentify: waitIdentify,
 			Saved: savedByID[id], NextEpoch: cfg.Store.NextEpoch, QueueBytes: cfg.QueueBytes,
 			SaveNew: func(ctx context.Context, st store.ShardState) error {
 				return cfg.Store.SaveShards(ctx, []store.ShardState{st})
@@ -224,6 +225,7 @@ func Run(ctx context.Context, cfg Config) error {
 			}
 		}()
 	}
+	rs.status.shards.Store(&shards)
 	ctlDone := make(chan struct{})
 	go func() {
 		defer close(ctlDone)
