@@ -21,10 +21,12 @@ type Config struct {
 	Namespace string
 	APIURL    string
 	// Intents are fixed for now; registrations will set them.
-	Intents   uint64
-	Shards    int
-	LogLevel  slog.Level
-	LogFormat string // text or json
+	Intents uint64
+	Shards  int
+	// SQLitePath is the standalone store's file.
+	SQLitePath string
+	LogLevel   slog.Level
+	LogFormat  string // text or json
 }
 
 // LogValue keeps the token out of logs.
@@ -35,6 +37,7 @@ func (c Config) LogValue() slog.Value {
 		slog.String("api_url", c.APIURL),
 		slog.Any("intents", spec.Names(c.Intents)),
 		slog.Int("shards", c.Shards),
+		slog.String("sqlite_path", c.SQLitePath),
 	)
 }
 
@@ -65,10 +68,11 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	}
 	var errs []error
 	c := Config{
-		AMQPURL:   get("AMQP_URL", ""),
-		Namespace: get("NAMESPACE", "dgw"),
-		APIURL:    get("DISCORD_API_URL", discord.DefaultAPIURL),
-		LogFormat: get("LOG_FORMAT", "text"),
+		AMQPURL:    get("AMQP_URL", ""),
+		Namespace:  get("NAMESPACE", "dgw"),
+		APIURL:     get("DISCORD_API_URL", discord.DefaultAPIURL),
+		LogFormat:  get("LOG_FORMAT", "text"),
+		SQLitePath: get("SQLITE_PATH", "dgw.db"),
 	}
 
 	c.Token = get("DISCORD_TOKEN", "")

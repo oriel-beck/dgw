@@ -19,7 +19,7 @@ func TestMinimal(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.Token != "abc" || c.Namespace != "dgw" || c.APIURL != "https://discord.com/api/v10" ||
-		c.Intents != 1|1<<9 || c.Shards != 0 || c.LogLevel != slog.LevelInfo {
+		c.Intents != 1|1<<9 || c.Shards != 0 || c.LogLevel != slog.LevelInfo || c.SQLitePath != "dgw.db" {
 		t.Fatalf("%+v", c)
 	}
 }
