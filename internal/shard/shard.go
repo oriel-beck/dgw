@@ -1,19 +1,23 @@
 // Package shard connects one Gateway session to the broker: each event
-// becomes an AMQP message with its routing key and properties.
+// becomes an AMQP message with its routing key and properties, and the
+// shard tracks which events RabbitMQ has confirmed so a restart resumes
+// from the right place.
 package shard
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"strconv"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
 	"github.com/oriel-beck/dgw/internal/broker"
 	"github.com/oriel-beck/dgw/internal/session"
+	"github.com/oriel-beck/dgw/internal/store"
 )
 
 // ProtocolVersion is the x-dgw-v header.
@@ -29,14 +33,22 @@ type Config struct {
 	ID, Count  int
 	Token      string
 	GatewayURL string
-	Intents    uint64
-	Names      broker.Names
-	Publisher  Publisher
+	// Intents for a new login.
+	Intents   uint64
+	Names     broker.Names
+	Publisher Publisher
 	// WaitIdentify grants logins (see session.Config).
 	WaitIdentify func(ctx context.Context, shardID int) error
-	// Epoch is the position epoch to start from. Each new login moves to a
-	// higher epoch, so positions keep growing across sessions.
-	Epoch int64
+	// Saved is the session saved by an earlier run, if any. It is resumed
+	// when its intents include Intents; otherwise the shard logs in again
+	// and announces a gap.
+	Saved *store.ShardState
+	// NextEpoch returns the epoch for a new login. If nil, the current time
+	// in milliseconds is used (tests).
+	NextEpoch func(ctx context.Context) (int64, error)
+	// QueueBytes bounds the events waiting to be published before the
+	// session pauses (see session.Config.MaxQueueBytes). Default 8 MB.
+	QueueBytes int
 	// Session lets tests adjust the session config.
 	Session func(*session.Config)
 	Logger  *slog.Logger
@@ -48,11 +60,17 @@ type Shard struct {
 	log   *slog.Logger
 	sess  *session.Session
 	label string // x-dgw-shard
-	// epoch is only touched by the handler goroutine, except for reads.
-	epoch atomic.Int64
-	// first is true until the first READY of this process; the first login
-	// keeps cfg.Epoch.
-	first bool
+
+	mu        sync.Mutex
+	sessionID string
+	resumeURL string
+	intents   uint64
+	epoch     int64
+	track     *tracker
+
+	// pendingGap is a lost saved session, announced after the next READY.
+	pendingGap *store.ShardState
+
 	// pubCtx is cancelled when Run has given up on publishing.
 	pubCtx    context.Context
 	pubCancel context.CancelFunc
@@ -66,23 +84,43 @@ func New(cfg Config) *Shard {
 	if cfg.Count <= 0 {
 		cfg.Count = 1
 	}
+	if cfg.QueueBytes <= 0 {
+		cfg.QueueBytes = 8 << 20
+	}
 	sh := &Shard{
 		cfg:   cfg,
 		log:   cfg.Logger.With("shard", cfg.ID),
 		label: fmt.Sprintf("%d/%d", cfg.ID, cfg.Count),
-		first: true,
+		track: newTracker(0),
 	}
-	sh.epoch.Store(cfg.Epoch)
 	sh.pubCtx, sh.pubCancel = context.WithCancel(context.Background())
 	scfg := session.Config{
-		Token:        cfg.Token,
-		GatewayURL:   cfg.GatewayURL,
-		ShardID:      cfg.ID,
-		ShardCount:   cfg.Count,
-		Intents:      cfg.Intents,
-		WaitIdentify: cfg.WaitIdentify,
-		Handler:      sh.handle,
-		Logger:       cfg.Logger,
+		Token:         cfg.Token,
+		GatewayURL:    cfg.GatewayURL,
+		ShardID:       cfg.ID,
+		ShardCount:    cfg.Count,
+		Intents:       cfg.Intents,
+		WaitIdentify:  cfg.WaitIdentify,
+		Handler:       sh.handle,
+		OnState:       sh.onState,
+		ResumeSeq:     sh.Confirmed,
+		MaxQueueBytes: cfg.QueueBytes,
+		Logger:        cfg.Logger,
+	}
+	if sv := cfg.Saved; sv != nil && sv.SessionID != "" {
+		switch {
+		case sv.ShardID != cfg.ID || sv.ShardCount != cfg.Count:
+			sh.log.Warn("saved session is for another shard layout; logging in", "saved", fmt.Sprintf("%d/%d", sv.ShardID, sv.ShardCount))
+			sh.pendingGap = sv
+		case cfg.Intents&^sv.Intents != 0:
+			// Milestone 6 resumes first and hands over without a gap.
+			sh.log.Warn("saved session lacks wanted intents; logging in", "saved_intents", sv.Intents, "intents", cfg.Intents)
+			sh.pendingGap = sv
+		default:
+			sh.sessionID, sh.resumeURL, sh.intents, sh.epoch = sv.SessionID, sv.ResumeURL, sv.Intents, sv.Epoch
+			sh.track = newTracker(sv.Seq)
+			scfg.Resume = &session.ResumeState{SessionID: sv.SessionID, ResumeURL: sv.ResumeURL, Seq: sv.Seq, Intents: sv.Intents}
+		}
 	}
 	if cfg.Session != nil {
 		cfg.Session(&scfg)
@@ -91,40 +129,141 @@ func New(cfg Config) *Shard {
 	return sh
 }
 
-// Run runs the session until ctx is done or Discord refuses it.
+// Run runs the session until ctx is done or Discord refuses it. When it
+// returns, every received event has been handed to the publisher (or the
+// drain timed out); confirms may still be outstanding.
 func (sh *Shard) Run(ctx context.Context) error {
 	defer sh.pubCancel()
 	return sh.sess.Run(ctx)
 }
 
+// Confirmed returns the current session's confirmed sequence.
+func (sh *Shard) Confirmed() int64 {
+	sh.mu.Lock()
+	t := sh.track
+	sh.mu.Unlock()
+	return t.Confirmed()
+}
+
 // Epoch returns the current position epoch.
-func (sh *Shard) Epoch() int64 { return sh.epoch.Load() }
+func (sh *Shard) Epoch() int64 {
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	return sh.epoch
+}
+
+// State returns what a restart needs. SessionID is empty before the first
+// login.
+func (sh *Shard) State() store.ShardState {
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	return store.ShardState{
+		ShardID: sh.cfg.ID, ShardCount: sh.cfg.Count,
+		SessionID: sh.sessionID, ResumeURL: sh.resumeURL,
+		Seq: sh.track.Confirmed(), Intents: sh.intents, Epoch: sh.epoch,
+	}
+}
 
 // handle runs on the session's delivery goroutine, in event order.
 func (sh *Shard) handle(ev session.Event) {
 	switch ev.Name {
 	case "READY":
-		// A new session: later positions must sort after everything the
-		// previous session published. Done here, in event order, so events
-		// of the old session still queued keep the old epoch.
-		if sh.first {
-			sh.first = false
-		} else {
-			sh.epoch.Add(1)
-		}
+		sh.onReady(ev)
 		return
 	case "RESUMED":
+		sh.mu.Lock()
+		t := sh.track
+		sh.mu.Unlock()
+		t.skip(ev.Seq)
 		return
 	}
-	msg := sh.message(ev)
+	sh.mu.Lock()
+	t, epoch := sh.track, sh.epoch
+	sh.mu.Unlock()
+	msg := sh.message(ev, epoch)
+	msg.Confirmed = t.add(ev.Seq)
 	if err := sh.cfg.Publisher.Publish(sh.pubCtx, msg); err != nil {
+		// Left unconfirmed: a restart resumes before it and Discord
+		// replays it.
 		sh.log.Error("event not published", "event", ev.Name, "seq", ev.Seq, "err", err)
+	}
+}
+
+// onReady starts a new session: a new tracker and a higher epoch, so later
+// positions sort after everything the previous session published. It runs
+// in event order, so events of the old session still queued keep the old
+// epoch and tracker.
+func (sh *Shard) onReady(ev session.Event) {
+	var ready struct {
+		SessionID        string `json:"session_id"`
+		ResumeGatewayURL string `json:"resume_gateway_url"`
+	}
+	_ = json.Unmarshal(ev.Data, &ready)
+	epoch := time.Now().UnixMilli()
+	if sh.cfg.NextEpoch != nil {
+		var err error
+		if epoch, err = sh.cfg.NextEpoch(sh.pubCtx); err != nil {
+			// Keep positions growing even if the store is unreachable.
+			sh.log.Error("no epoch from the store; using the clock", "err", err)
+			epoch = max(time.Now().UnixMilli(), sh.Epoch()+1)
+		}
+	}
+	t := newTracker(0)
+	t.skip(ev.Seq)
+	sh.mu.Lock()
+	sh.sessionID, sh.resumeURL, sh.intents, sh.epoch, sh.track = ready.SessionID, ready.ResumeGatewayURL, sh.cfg.Intents, epoch, t
+	gap := sh.pendingGap
+	sh.pendingGap = nil
+	sh.mu.Unlock()
+	if gap != nil {
+		sh.announceGap(gap.SessionID, gap.Seq, "saved session not resumable")
+	}
+}
+
+// onState runs on the session's read loop and must not block.
+func (sh *Shard) onState(st session.State) {
+	if st.Kind == session.StateSessionLost {
+		reason := "session lost"
+		if st.Err != nil {
+			reason = st.Err.Error()
+		}
+		go sh.announceGap(st.SessionID, sh.Confirmed(), reason)
+	}
+}
+
+// Gap is the body of an events.gap announcement: events after Seq on the
+// lost session may never be delivered.
+type Gap struct {
+	V          int    `json:"v"`
+	Shard      int    `json:"shard"`
+	ShardCount int    `json:"shardCount"`
+	SessionID  string `json:"sessionId"`
+	Seq        int64  `json:"seq"`
+	Reason     string `json:"reason"`
+	At         int64  `json:"at"`
+}
+
+func (sh *Shard) announceGap(sessionID string, seq int64, reason string) {
+	sh.log.Warn("events may have been lost", "session", sessionID, "after_seq", seq, "reason", reason)
+	body, _ := json.Marshal(Gap{V: ProtocolVersion, Shard: sh.cfg.ID, ShardCount: sh.cfg.Count,
+		SessionID: sessionID, Seq: seq, Reason: reason, At: time.Now().UnixMilli()})
+	err := sh.cfg.Publisher.Publish(sh.pubCtx, broker.Message{
+		Exchange:   sh.cfg.Names.Status(),
+		RoutingKey: "events.gap",
+		Publishing: amqp.Publishing{
+			ContentType: "application/json", DeliveryMode: amqp.Persistent, Type: "events.gap",
+			Timestamp: time.Now(), Headers: amqp.Table{"x-dgw-v": int32(ProtocolVersion), "x-dgw-shard": sh.label},
+			Body: body,
+		},
+	})
+	if err != nil {
+		sh.log.Error("events.gap not announced", "err", err)
 	}
 }
 
 // message builds the AMQP message for an event. The body is the "d" value
 // byte for byte; everything else travels in properties.
-func (sh *Shard) message(ev session.Event) broker.Message {
+func (sh *Shard) message(ev session.Event, epoch int64) broker.Message {
 	r := broker.RouteEvent(ev.Name, ev.GuildID, ev.ChannelID, ev.ID)
 	return broker.Message{
 		Exchange:   sh.cfg.Names.Events(),
@@ -138,7 +277,7 @@ func (sh *Shard) message(ev session.Event) broker.Message {
 			Headers: amqp.Table{
 				"x-dgw-v":     int32(ProtocolVersion),
 				"x-dgw-shard": sh.label,
-				"x-dgw-pos":   strconv.FormatInt(sh.epoch.Load(), 10) + "-" + strconv.FormatInt(ev.Seq, 10),
+				"x-dgw-pos":   strconv.FormatInt(epoch, 10) + "-" + strconv.FormatInt(ev.Seq, 10),
 				// AMQP timestamps hold whole seconds only.
 				"x-dgw-received-ms": ev.ReceivedAt.UnixMilli(),
 			},
@@ -146,8 +285,3 @@ func (sh *Shard) message(ev session.Event) broker.Message {
 		},
 	}
 }
-
-// InitialEpoch returns an epoch for a process with no saved state: the
-// current time in milliseconds, so it is higher than any epoch an earlier
-// run of the same deployment used.
-func InitialEpoch() int64 { return time.Now().UnixMilli() }

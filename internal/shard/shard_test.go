@@ -12,11 +12,13 @@ import (
 
 	"github.com/oriel-beck/dgw/internal/broker"
 	"github.com/oriel-beck/dgw/internal/session"
+	"github.com/oriel-beck/dgw/internal/store"
 	"github.com/oriel-beck/dgw/spec"
 	"github.com/oriel-beck/dgw/test/fakediscord"
 )
 
 type recorder struct {
+	auto bool // confirm every message at once
 	mu   sync.Mutex
 	msgs []broker.Message
 	ch   chan broker.Message
@@ -26,6 +28,9 @@ func (r *recorder) Publish(_ context.Context, m broker.Message) error {
 	r.mu.Lock()
 	r.msgs = append(r.msgs, m)
 	r.mu.Unlock()
+	if r.auto && m.Confirmed != nil {
+		m.Confirmed()
+	}
 	r.ch <- m
 	return nil
 }
@@ -41,21 +46,51 @@ func (r *recorder) next(t *testing.T) broker.Message {
 	return broker.Message{}
 }
 
-func run(t *testing.T, srv *fakediscord.Server, rec *recorder, epoch int64) {
+// counter returns a NextEpoch that counts up from start.
+func counter(start int64) func(context.Context) (int64, error) {
+	var mu sync.Mutex
+	next := start
+	return func(context.Context) (int64, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		next++
+		return next - 1, nil
+	}
+}
+
+func run(t *testing.T, srv *fakediscord.Server, rec *recorder, epoch int64) *Shard {
+	t.Helper()
+	return runWith(t, srv, rec, func(c *Config) { c.NextEpoch = counter(epoch) })
+}
+
+func runWith(t *testing.T, srv *fakediscord.Server, rec *recorder, mod func(*Config)) *Shard {
+	t.Helper()
+	sh, stop := start(t, srv, rec, mod)
+	t.Cleanup(stop)
+	return sh
+}
+
+// start runs a shard; stop cancels it and waits for Run to return.
+func start(t *testing.T, srv *fakediscord.Server, rec *recorder, mod func(*Config)) (*Shard, func()) {
 	t.Helper()
 	intents, _ := spec.ParseNames([]string{"GUILDS", "GUILD_MESSAGES", "DIRECT_MESSAGES", "MESSAGE_CONTENT"})
-	sh := New(Config{
+	cfg := Config{
 		ID: 0, Count: 1, Token: srv.Token(), GatewayURL: srv.GatewayURL(), Intents: intents,
-		Names: broker.Names{Namespace: "dgw"}, Publisher: rec, Epoch: epoch,
+		Names: broker.Names{Namespace: "dgw"}, Publisher: rec,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Session: func(c *session.Config) {
 			c.MinBackoff = 10 * time.Millisecond
 		},
-	})
+	}
+	if mod != nil {
+		mod(&cfg)
+	}
+	sh := New(cfg)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { _ = sh.Run(ctx); close(done) }()
-	t.Cleanup(func() { cancel(); <-done })
+	var once sync.Once
+	return sh, func() { once.Do(func() { cancel(); <-done }) }
 }
 
 func TestMessageProperties(t *testing.T) {
@@ -93,18 +128,22 @@ func TestMessageProperties(t *testing.T) {
 func TestEpochs(t *testing.T) {
 	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, IdentifyInterval: time.Millisecond})
 	defer srv.Close()
-	rec := &recorder{ch: make(chan broker.Message, 100)}
+	rec := &recorder{auto: true, ch: make(chan broker.Message, 100)}
 	run(t, srv, rec, 7)
 	waitFor(t, func() bool { return len(srv.Sessions()) == 1 })
 
 	send := func(id string) broker.Message {
 		srv.Dispatch(fakediscord.Event{Name: "MESSAGE_CREATE", GuildID: 1 << 22,
 			Data: map[string]any{"id": id, "guild_id": "4194304"}})
-		return rec.next(t)
+		for {
+			if m := rec.next(t); m.Exchange == "dgw.events" { // skip events.gap
+				return m
+			}
+		}
 	}
 	pos := func(m broker.Message) string { return m.Publishing.Headers["x-dgw-pos"].(string) }
 
-	if p := pos(send("1")); p != "7-2" {
+	if p := pos(send("1")); p != "7-2" { // first epoch from the store
 		t.Fatalf("pos %s", p)
 	}
 	sid := srv.Sessions()[0].ID
@@ -135,5 +174,106 @@ func waitFor(t *testing.T, cond func() bool) {
 			t.Fatal("timed out")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// The confirmed sequence follows publisher confirms, and State reports it
+// with the session.
+func TestConfirmedSequence(t *testing.T) {
+	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond})
+	defer srv.Close()
+	rec := &recorder{ch: make(chan broker.Message, 100)}
+	sh := run(t, srv, rec, 1)
+	waitFor(t, func() bool { return sh.State().SessionID != "" })
+	for i := 0; i < 3; i++ {
+		srv.Dispatch(fakediscord.Event{Name: "MESSAGE_CREATE", GuildID: 1 << 22, Data: map[string]any{"guild_id": "4194304"}})
+	}
+	m1, m2, m3 := rec.next(t), rec.next(t), rec.next(t)
+	if got := sh.Confirmed(); got != 1 { // only READY
+		t.Fatalf("confirmed %d before any confirm", got)
+	}
+	m2.Confirmed()
+	if got := sh.Confirmed(); got != 1 {
+		t.Fatalf("confirmed %d with seq 2 unconfirmed", got)
+	}
+	m1.Confirmed()
+	m3.Confirmed()
+	st := sh.State()
+	if st.Seq != 4 || st.SessionID != srv.Sessions()[0].ID || st.ResumeURL != srv.ResumeURL() || st.Epoch != 1 ||
+		st.ShardID != 0 || st.ShardCount != 1 {
+		t.Fatalf("state %+v", st)
+	}
+
+	// A reconnect resumes from the confirmed sequence: nothing replayed.
+	srv.Dispatch(fakediscord.Event{Name: "MESSAGE_CREATE", GuildID: 1 << 22, Data: map[string]any{"guild_id": "4194304"}})
+	m5 := rec.next(t) // seq 5, never confirmed
+	_ = m5
+	_ = srv.Disconnect(st.SessionID, 0)
+	if again := rec.next(t); again.Publishing.MessageId != m5.Publishing.MessageId {
+		t.Fatalf("expected seq 5 replayed with the same message_id, got %s", again.Publishing.MessageId)
+	}
+}
+
+// A saved session whose intents cover the wanted ones is resumed: no login.
+func TestResumeSaved(t *testing.T) {
+	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond})
+	defer srv.Close()
+	rec := &recorder{ch: make(chan broker.Message, 100)}
+	first, stop := start(t, srv, rec, func(c *Config) { c.NextEpoch = counter(1) })
+	waitFor(t, func() bool { return first.State().SessionID != "" })
+	stop() // a clean shutdown, as before a restart
+	saved := first.State()
+
+	rec2 := &recorder{ch: make(chan broker.Message, 100)}
+	sh := runWith(t, srv, rec2, func(c *Config) { c.Saved = &saved; c.NextEpoch = counter(50) })
+	waitFor(t, func() bool { return srv.Stats().Resumes >= 1 })
+	srv.Dispatch(fakediscord.Event{Name: "MESSAGE_CREATE", GuildID: 1 << 22, Data: map[string]any{"guild_id": "4194304"}})
+	m := rec2.next(t)
+	if pos := m.Publishing.Headers["x-dgw-pos"]; pos != "1-3" { // saved epoch kept; RESUMED was 2
+		t.Fatalf("pos %v", pos)
+	}
+	if st := srv.Stats(); st.Identifies != 1 {
+		t.Fatalf("stats %+v", st)
+	}
+	if sh.State().SessionID != saved.SessionID {
+		t.Fatal("session changed")
+	}
+}
+
+// A saved session lacking wanted intents is not resumed: the shard logs in
+// and announces events.gap.
+func TestSavedWithoutIntentsLogsIn(t *testing.T) {
+	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond})
+	defer srv.Close()
+	saved := store.ShardState{ShardID: 0, ShardCount: 1, SessionID: "old", ResumeURL: srv.ResumeURL(), Seq: 9, Intents: 1, Epoch: 3}
+	rec := &recorder{ch: make(chan broker.Message, 100)}
+	runWith(t, srv, rec, func(c *Config) { c.Saved = &saved; c.NextEpoch = counter(4) })
+	m := rec.next(t)
+	var gap Gap
+	_ = json.Unmarshal(m.Publishing.Body, &gap)
+	if m.Exchange != "dgw.status" || m.RoutingKey != "events.gap" || gap.SessionID != "old" || gap.Seq != 9 {
+		t.Fatalf("got %s %s %s", m.Exchange, m.RoutingKey, m.Publishing.Body)
+	}
+	if st := srv.Stats(); st.Identifies != 1 || st.Resumes != 0 || st.FailedResumes != 0 {
+		t.Fatalf("stats %+v", st)
+	}
+}
+
+// Losing a session while running announces events.gap.
+func TestSessionLostAnnouncesGap(t *testing.T) {
+	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, IdentifyInterval: time.Millisecond})
+	defer srv.Close()
+	rec := &recorder{ch: make(chan broker.Message, 100)}
+	sh := run(t, srv, rec, 1)
+	waitFor(t, func() bool { return sh.State().SessionID != "" })
+	old := sh.State().SessionID
+	_ = srv.SendInvalidSession(old, false)
+	m := rec.next(t)
+	if m.RoutingKey != "events.gap" || !strings.Contains(string(m.Publishing.Body), old) {
+		t.Fatalf("got %s %s", m.RoutingKey, m.Publishing.Body)
+	}
+	waitFor(t, func() bool { return sh.State().SessionID != old && sh.State().SessionID != "" })
+	if sh.Epoch() != 2 {
+		t.Fatalf("epoch %d after a new login", sh.Epoch())
 	}
 }

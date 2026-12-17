@@ -71,7 +71,6 @@ func Run(ctx context.Context, cfg Config) error {
 	names := broker.Names{Namespace: cfg.Namespace}
 	pub := broker.NewPublisher(broker.PublisherConfig{URL: cfg.AMQPURL, Names: names, Logger: log})
 	limiter := NewIdentifyLimiter(gb.SessionStartLimit.MaxConcurrency, cfg.IdentifyInterval)
-	epoch := shard.InitialEpoch()
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -80,7 +79,7 @@ func Run(ctx context.Context, cfg Config) error {
 	for id := 0; id < count; id++ {
 		sh := shard.New(shard.Config{
 			ID: id, Count: count, Token: cfg.Token, GatewayURL: gb.URL, Intents: cfg.Intents,
-			Names: names, Publisher: pub, WaitIdentify: limiter.Wait, Epoch: epoch,
+			Names: names, Publisher: pub, WaitIdentify: limiter.Wait,
 			Session: cfg.Session, Logger: log,
 		})
 		wg.Add(1)
