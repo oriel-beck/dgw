@@ -38,13 +38,13 @@ func TestHeartbeats(t *testing.T) {
 	}
 
 	// Stop heartbeating: the server closes with 4009 after 1.5 intervals,
-	// and the session stays resumable.
+	// and the session ends ("reconnect and start a new one").
 	if code := c.waitClose(); code != 4009 {
 		t.Fatalf("close code %d, want 4009", code)
 	}
 	waitDisconnected(t, s, ready.SessionID)
-	if si := sessionInfo(t, s, ready.SessionID); !si.Resumable {
-		t.Fatal("session must stay resumable after a heartbeat timeout")
+	if si := sessionInfo(t, s, ready.SessionID); si.Resumable {
+		t.Fatal("a heartbeat timeout must end the session")
 	}
 }
 

@@ -183,6 +183,12 @@ func (c *conn) watchdog() {
 		case <-tick.C:
 			last := time.Unix(0, c.lastBeat.Load())
 			if time.Since(last) > c.s.cfg.HeartbeatTimeout {
+				// 4009 means the session is gone: clients must identify.
+				c.s.mu.Lock()
+				if c.session != nil {
+					c.session.invalid = true
+				}
+				c.s.mu.Unlock()
 				c.closeAfterQueue(4009, "Session timed out")
 				return
 			}
