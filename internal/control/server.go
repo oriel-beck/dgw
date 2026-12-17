@@ -22,9 +22,23 @@ type Config struct {
 	AMQPURL string
 	Names   broker.Names
 	Store   store.Store
-	// Intents are what the shards run with. Until intents are dynamic,
-	// a registration may ask only for these.
+	// Intents are always requested, registered or not (INTENTS).
 	Intents uint64
+	// Allowed are the intents registrations may ask for (ALLOWED_INTENTS).
+	Allowed uint64
+	// Policy is auto (default), approve or locked (INTENT_POLICY).
+	Policy string
+	// Fleet changes the shards' intents and Budget reads Discord's login
+	// budget. Without a Fleet, intents never change (tests).
+	Fleet  Fleet
+	Budget func(ctx context.Context) (Budget, error)
+	// ChangeDelay waits for more registrations after the desired intents
+	// grow (default 5s), at most ChangeDelayMax (default 15s).
+	// ChangeRetry is the wait after a postponed change (default 1m).
+	ChangeDelay, ChangeDelayMax, ChangeRetry time.Duration
+	// IdentifyInterval is the time between logins per bucket, for
+	// estimates. Default 5s.
+	IdentifyInterval time.Duration
 	// QueueType is "classic" (default) or "quorum".
 	QueueType string
 	// HeartbeatInterval is what instances are told (default 15s);
@@ -52,6 +66,8 @@ type Server struct {
 	services map[string]*service
 	topo     *topology
 	now      func() time.Time
+	intents  intentState
+	results  chan outcome
 }
 
 // New loads the saved services.
@@ -80,13 +96,38 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if cfg.MaxBackoff <= 0 {
 		cfg.MaxBackoff = 15 * time.Second
 	}
+	if cfg.Policy == "" {
+		cfg.Policy = PolicyAuto
+	}
+	if cfg.Policy != PolicyAuto && cfg.Policy != PolicyApprove && cfg.Policy != PolicyLocked {
+		return nil, fmt.Errorf("control: intent policy %q: want auto, approve or locked", cfg.Policy)
+	}
+	if cfg.Allowed == 0 {
+		cfg.Allowed = spec.Known() &^ spec.Privileged()
+	}
+	if cfg.Fleet != nil && cfg.Budget == nil {
+		return nil, errors.New("control: a Fleet needs a Budget")
+	}
+	if cfg.ChangeDelay <= 0 {
+		cfg.ChangeDelay = 5 * time.Second
+	}
+	if cfg.ChangeDelayMax <= 0 {
+		cfg.ChangeDelayMax = 15 * time.Second
+	}
+	if cfg.ChangeRetry <= 0 {
+		cfg.ChangeRetry = time.Minute
+	}
+	if cfg.IdentifyInterval <= 0 {
+		cfg.IdentifyInterval = 5 * time.Second
+	}
 	if cfg.ConnectionName == "" {
 		cfg.ConnectionName = "dgw control"
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	s := &Server{cfg: cfg, log: cfg.Logger.With("component", "control"), services: map[string]*service{}, now: time.Now}
+	s := &Server{cfg: cfg, log: cfg.Logger.With("component", "control"), services: map[string]*service{}, now: time.Now,
+		results: make(chan outcome, 1)}
 	saved, err := cfg.Store.LoadServices(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("control: load services: %w", err)
@@ -99,6 +140,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		}
 		s.services[sv.Name] = sv
 	}
+	s.intents.lastDesired = s.desired()
 	return s, nil
 }
 
@@ -189,6 +231,9 @@ func (s *Server) serve(ctx context.Context) (healthy bool, err error) {
 			return true, e
 		case <-tick.C:
 			s.expire(ctx)
+			s.evaluate(ctx)
+		case o := <-s.results:
+			s.finish(ctx, ch, o)
 		case d, ok := <-reqs:
 			if !ok {
 				return true, errors.New("request channel closed")
@@ -248,9 +293,7 @@ func (s *Server) register(ctx context.Context, r Request) (Reply, *rejection) {
 	if rej != nil {
 		return Reply{}, rej
 	}
-	if missing := g.intents &^ s.cfg.Intents; missing != 0 {
-		rej := reject(CodeIntentNotAllowed, "dgw runs with fixed intents (INTENTS); these are not among them")
-		rej.missing = intentNames(missing)
+	if rej := s.checkIntents(g.intents); rej != nil {
 		return Reply{}, rej
 	}
 	sv, exists := s.services[g.service]
@@ -302,6 +345,8 @@ func (s *Server) register(ctx context.Context, r Request) (Reply, *rejection) {
 	}
 	s.services[sv.Name] = sv
 	in.lastSeen = s.now() // declaring may have taken a while
+	sv.updateIntents()
+	s.noteDesired()
 	s.save(ctx, sv)
 	s.log.Info("instance registered", "service", sv.Name, "instance", g.instance,
 		"instances", len(sv.Instances), "intents", spec.Names(g.intents), "took", s.now().Sub(start).Round(time.Millisecond))
@@ -318,7 +363,7 @@ func (s *Server) heartbeat(r Request) (Reply, *rejection) {
 }
 
 func (s *Server) unregister(ctx context.Context, r Request) (Reply, *rejection) {
-	removed := Reply{Status: StatusRemoved, Queues: []string{}, Partitions: []int{}, MissingIntents: []string{}}
+	removed := Reply{Status: StatusRemoved, Queues: []string{}, Partitions: []int{}, MissingIntents: []string{}, BlockedIntents: []string{}}
 	sv := s.services[r.Service]
 	if sv == nil {
 		return removed, nil
@@ -342,6 +387,7 @@ func (s *Server) dropInstance(ctx context.Context, sv *service, id string, delet
 			s.log.Error("deleting an instance queue failed", "service", sv.Name, "instance", id, "err", err)
 		}
 	}
+	sv.updateIntents()
 	if len(sv.Instances) == 0 {
 		sv.EmptySince = s.now().UnixMilli()
 	} else {
@@ -360,6 +406,7 @@ func (s *Server) removeService(ctx context.Context, sv *service, why string) {
 		return
 	}
 	delete(s.services, sv.Name)
+	s.noteDesired()
 	if err := s.cfg.Store.DeleteService(ctx, sv.Name); err != nil {
 		s.log.Error("forgetting a service failed", "service", sv.Name, "err", err)
 	}
@@ -393,8 +440,11 @@ func (s *Server) save(ctx context.Context, sv *service) {
 
 // active is the reply for a live instance: what it should consume now.
 func (s *Server) active(sv *service, id string) Reply {
-	r := Reply{Status: StatusActive, Queues: []string{}, MissingIntents: []string{},
+	r := Reply{Queues: []string{},
 		HeartbeatSeconds: max(1, int(s.cfg.HeartbeatInterval/time.Second)), RestURL: s.cfg.RestURL}
+	if in := sv.Instances[id]; in != nil {
+		s.statusFor(&r, in.Intents)
+	}
 	r.Partitions = sv.partitionsFor(id)
 	if sv.Mode == ModeBroadcast {
 		r.Queues = append(r.Queues, s.cfg.Names.InstanceQueue(sv.Name, id))

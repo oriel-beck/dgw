@@ -87,11 +87,14 @@ type Reply struct {
 	Partitions []int `json:"partitions"`
 	// InteractionsQueue, if set, holds the service's interactions; every
 	// instance consumes it.
-	InteractionsQueue string   `json:"interactionsQueue,omitempty"`
-	MissingIntents    []string `json:"missingIntents"`
-	ShardsReady       string   `json:"shardsReady,omitempty"`
-	HeartbeatSeconds  int      `json:"heartbeatSeconds,omitempty"`
-	RestURL           string   `json:"restUrl,omitempty"`
+	InteractionsQueue string `json:"interactionsQueue,omitempty"`
+	// MissingIntents are not active on every shard yet.
+	MissingIntents []string `json:"missingIntents"`
+	// BlockedIntents were refused by Discord and will not arrive.
+	BlockedIntents   []string `json:"blockedIntents"`
+	ShardsReady      string   `json:"shardsReady,omitempty"`
+	HeartbeatSeconds int      `json:"heartbeatSeconds,omitempty"`
+	RestURL          string   `json:"restUrl,omitempty"`
 }
 
 // rejection is a request control refuses.
@@ -109,7 +112,7 @@ func reject(code, format string, args ...any) *rejection {
 
 func (r *rejection) reply() Reply {
 	return Reply{Status: StatusRejected, Code: r.code, Message: r.msg, Queues: []string{},
-		Partitions: []int{}, MissingIntents: orEmpty(r.missing)}
+		Partitions: []int{}, MissingIntents: orEmpty(r.missing), BlockedIntents: []string{}}
 }
 
 func orEmpty[T any](s []T) []T {

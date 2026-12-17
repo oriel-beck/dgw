@@ -18,6 +18,9 @@ type service struct {
 	Partitions int    `json:"partitions"`
 	TTLMs      int64  `json:"messageTtlMs"`
 	MaxBytes   int64  `json:"maxBytes"`
+	// Intents is the union of the instances' intents; it stays when the
+	// last instance leaves, until the service expires.
+	Intents uint64 `json:"intents"`
 	// Instances by ID.
 	Instances map[string]*instance `json:"instances"`
 	// EmptySince is when the last instance left (Unix ms), or 0.
@@ -141,4 +144,16 @@ func unmarshalService(b []byte, now time.Time) (*service, error) {
 		in.lastSeen = now
 	}
 	return &s, nil
+}
+
+// updateIntents recomputes the service's intents from its live instances.
+func (s *service) updateIntents() {
+	if len(s.Instances) == 0 {
+		return
+	}
+	var u uint64
+	for _, in := range s.Instances {
+		u |= in.Intents
+	}
+	s.Intents = u
 }
