@@ -83,6 +83,8 @@ type Guild struct {
 	// Unavailable guilds are listed in READY but never get a GUILD_CREATE,
 	// as in an outage.
 	Unavailable bool
+	// Members is the member count, answered to opcode 8 in chunks of 1000.
+	Members int
 }
 
 func (c *Config) defaults() {
@@ -168,6 +170,7 @@ type Server struct {
 	stats        Stats
 	commands     []Command
 	rest         *restState
+	gs           guildStore
 }
 
 type session struct {
@@ -200,6 +203,10 @@ func New(cfg Config) *Server {
 		privileged:   cfg.Privileged,
 		appPriv:      cfg.Privileged,
 		rest:         newRESTState(cfg.REST),
+		gs:           guildStore{guilds: map[uint64]*guildState{}},
+	}
+	for _, g := range cfg.Guilds {
+		s.gs.guilds[g.ID] = newGuildState(g)
 	}
 	s.hs = httptest.NewServer(http.HandlerFunc(s.serveHTTP))
 	return s

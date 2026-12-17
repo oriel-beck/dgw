@@ -247,6 +247,9 @@ func (c *conn) readLoop() websocket.StatusCode {
 			if ss != nil && (p.Op == 3 || p.Op == 8) {
 				c.s.stats.Commands++
 				c.s.commands = append(c.s.commands, Command{SessionID: ss.id, Op: p.Op, Data: append(json.RawMessage(nil), p.D...)})
+				if p.Op == 8 {
+					c.s.memberChunksLocked(ss, p.D)
+				}
 			}
 			c.s.mu.Unlock()
 			if ss == nil {
@@ -347,7 +350,7 @@ func (c *conn) identify(raw json.RawMessage) {
 
 	var unavailable []map[string]any
 	var mine []Guild
-	for _, g := range s.cfg.Guilds {
+	for _, g := range s.guildList() {
 		if int((g.ID>>22)%uint64(shardCount)) == shardID {
 			mine = append(mine, g)
 			unavailable = append(unavailable, map[string]any{"id": strconv.FormatUint(g.ID, 10), "unavailable": true})
@@ -371,19 +374,9 @@ func (c *conn) identify(raw json.RawMessage) {
 			if g.Unavailable {
 				continue
 			}
-			s.deliverLocked(ss, "GUILD_CREATE", guildPayload(g))
+			s.deliverLocked(ss, "GUILD_CREATE", s.guildPayload(g.ID))
 		}
 	}
-}
-
-func guildPayload(g Guild) []byte {
-	m := map[string]any{"name": fmt.Sprintf("Guild %d", g.ID), "channels": []any{}, "roles": []any{}, "threads": []any{}}
-	for k, v := range g.Data {
-		m[k] = v
-	}
-	m["id"] = strconv.FormatUint(g.ID, 10)
-	b, _ := json.Marshal(m)
-	return b
 }
 
 type resumeData struct {
