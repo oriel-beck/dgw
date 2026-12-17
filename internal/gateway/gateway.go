@@ -71,10 +71,9 @@ type Config struct {
 	REST                            func(*rest.Config)
 
 	// NoCache turns the guild cache off (CACHE=off). With the cache on,
-	// GUILDS is always requested.
+	// GUILDS is always requested. The cache is saved with the sessions,
+	// every SaveInterval.
 	NoCache bool
-	// CacheSaveInterval is how often cache changes are saved. Default 1s.
-	CacheSaveInterval time.Duration
 
 	Logger *slog.Logger
 }
@@ -104,12 +103,14 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.APIURL == "" {
 		cfg.APIURL = discord.DefaultAPIURL
 	}
-	if cfg.CacheSaveInterval <= 0 {
-		cfg.CacheSaveInterval = time.Second
+	// The writer epoch marks this process's cache writes.
+	writer, err := cfg.Store.NextEpoch(ctx)
+	if err != nil {
+		return fmt.Errorf("writer epoch: %w", err)
 	}
-	state := cache.New(cfg.Store, log)
+	var state cache.Cache = cache.NewMemory(cfg.Store, writer, log)
 	if cfg.NoCache {
-		state = cache.NewSelfOnly(cfg.Store, log)
+		state = cache.NewSelfOnly(cfg.Store, writer, log)
 	} else {
 		// The cache needs the guild events.
 		cfg.Intents |= guildsIntent
@@ -233,16 +234,7 @@ func Run(ctx context.Context, cfg Config) error {
 	}()
 	defer func() { <-ctlDone }()
 
-	// The cache is saved until every shard has stopped, then once more.
-	cacheCtx, cacheStop := context.WithCancel(context.Background())
-	cacheDone := make(chan struct{})
-	go func() {
-		defer close(cacheDone)
-		state.Run(cacheCtx, cfg.CacheSaveInterval)
-	}()
-	defer func() { cacheStop(); <-cacheDone }()
-
-	sv := &saver{store: cfg.Store, shards: shards, log: log, last: map[int]store.ShardState{}}
+	sv := &saver{store: cfg.Store, shards: shards, cache: state, log: log, last: map[int]store.ShardState{}}
 	saverDone := make(chan struct{})
 	go func() {
 		defer close(saverDone)
@@ -298,6 +290,7 @@ func shardCount(recommended, configured int, saved []store.ShardState, log *slog
 type saver struct {
 	store  store.Store
 	shards []*shard.Shard
+	cache  cache.Cache
 	log    *slog.Logger
 	last   map[int]store.ShardState
 }
@@ -317,6 +310,12 @@ func (s *saver) loop(ctx context.Context, every time.Duration) {
 	}
 }
 
+// save writes the guild cache and the shards' resume points. The order
+// matters: the resume points are read first, then the cache is saved, then
+// the resume points. Every event up to a resume point was applied to the
+// cache before it was published, so the saved cache holds it; a restart
+// that resumes there loses no cache change. (Events after it are replayed
+// by Discord and applied again.)
 func (s *saver) save(ctx context.Context) error {
 	var batch []store.ShardState
 	for _, sh := range s.shards {
@@ -325,6 +324,10 @@ func (s *saver) save(ctx context.Context) error {
 			continue
 		}
 		batch = append(batch, st)
+	}
+	if err := s.cache.Flush(ctx); err != nil {
+		// Keep the old resume points: they are still covered.
+		return fmt.Errorf("saving the guild cache: %w", err)
 	}
 	if len(batch) == 0 {
 		return nil

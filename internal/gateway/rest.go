@@ -35,7 +35,7 @@ type restServer struct {
 
 // startREST resolves the secret, starts the proxy on cfg.RESTListen and
 // returns it. Stop it with stop.
-func startREST(ctx context.Context, cfg Config, state *cache.Cache, log *slog.Logger) (*restServer, error) {
+func startREST(ctx context.Context, cfg Config, state cache.Cache, log *slog.Logger) (*restServer, error) {
 	secret, shared := cfg.RESTSecret, ""
 	if secret == "" {
 		var err error

@@ -22,10 +22,14 @@ const StatePrefix = "/dgw/v1"
 // Each object carries the position of its last change ("epoch-seq", like
 // x-dgw-pos). Instances consume first and fetch second; per object, the
 // highest position wins.
-func stateHandler(c *cache.Cache, authorized func(string) bool) http.Handler {
+func stateHandler(c cache.Cache, authorized func(string) bool) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+StatePrefix+"/self", func(w http.ResponseWriter, r *http.Request) {
-		self := c.Self()
+		self, err := c.Self(r.Context())
+		if err != nil {
+			stateError(w, http.StatusServiceUnavailable, "CACHE_UNAVAILABLE", err.Error())
+			return
+		}
 		if self == nil {
 			stateError(w, http.StatusServiceUnavailable, "NOT_READY", "no session has been ready yet")
 			return
@@ -34,7 +38,7 @@ func stateHandler(c *cache.Cache, authorized func(string) bool) http.Handler {
 		_, _ = w.Write(self)
 	})
 	mux.HandleFunc("GET "+StatePrefix+"/guilds/{id}", func(w http.ResponseWriter, r *http.Request) {
-		if !c.Guilds() {
+		if !c.Enabled() {
 			stateError(w, http.StatusNotFound, "CACHE_OFF", "the guild cache is off (CACHE=off)")
 			return
 		}
@@ -43,7 +47,11 @@ func stateHandler(c *cache.Cache, authorized func(string) bool) http.Handler {
 			stateError(w, http.StatusBadRequest, "BAD_REQUEST", "the guild id is not a snowflake")
 			return
 		}
-		g, ok := c.Guild(id)
+		g, ok, err := c.Guild(r.Context(), id)
+		if err != nil {
+			stateError(w, http.StatusServiceUnavailable, "CACHE_UNAVAILABLE", err.Error())
+			return
+		}
 		if !ok {
 			stateError(w, http.StatusNotFound, "UNKNOWN_GUILD", "the bot is not in this guild")
 			return
@@ -52,7 +60,7 @@ func stateHandler(c *cache.Cache, authorized func(string) bool) http.Handler {
 		_ = json.NewEncoder(w).Encode(g)
 	})
 	mux.HandleFunc("GET "+StatePrefix+"/guilds", func(w http.ResponseWriter, r *http.Request) {
-		if !c.Guilds() {
+		if !c.Enabled() {
 			stateError(w, http.StatusNotFound, "CACHE_OFF", "the guild cache is off (CACHE=off)")
 			return
 		}
@@ -71,12 +79,19 @@ func stateHandler(c *cache.Cache, authorized func(string) bool) http.Handler {
 				return
 			}
 		}
-		ids := c.GuildIDs(func(id uint64) bool { return broker.Slot(id)%n == p })
+		ids, err := c.GuildIDs(r.Context(), func(id uint64) bool { return broker.Slot(id)%n == p })
+		if err != nil {
+			stateError(w, http.StatusServiceUnavailable, "CACHE_UNAVAILABLE", err.Error())
+			return
+		}
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		enc := json.NewEncoder(w) // one object per line
 		flusher, _ := w.(http.Flusher)
 		for i, id := range ids {
-			g, ok := c.Guild(id)
+			g, ok, err := c.Guild(r.Context(), id)
+			if err != nil {
+				return // the stream ends early; the client sees a cut line or fewer guilds
+			}
 			if !ok {
 				continue // left since the list was taken
 			}

@@ -92,9 +92,16 @@ type harness struct {
 }
 
 func newHarness(t *testing.T, ns string) *harness {
+	return newHarnessWith(t, ns, fakediscord.Config{})
+}
+
+// newHarnessWith runs the fake server with fc (token and identify interval
+// are set here).
+func newHarnessWith(t *testing.T, ns string, fc fakediscord.Config) *harness {
 	testutil.NeedRabbit(t, rabbit)
 	h := &harness{t: t, bin: build(t), seen: map[string][]string{}, keys: map[string]string{}}
-	h.srv = fakediscord.New(fakediscord.Config{Token: token, IdentifyInterval: time.Millisecond})
+	fc.Token, fc.IdentifyInterval = token, time.Millisecond
+	h.srv = fakediscord.New(fc)
 	t.Cleanup(h.srv.Close)
 
 	conn, err := amqp.Dial(rabbit.URL)

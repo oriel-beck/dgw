@@ -22,7 +22,7 @@ import (
 // creates them; until then dgw is not ready.
 type status struct {
 	proxy  *rest.Proxy
-	state  *cache.Cache
+	state  cache.Cache
 	pub    atomic.Pointer[broker.Publisher]
 	shards atomic.Pointer[[]*shard.Shard]
 }
@@ -137,8 +137,10 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(descPending, prometheus.GaugeValue, float64(p.PendingBytes()))
 	}
 	ch <- prometheus.MustNewConstMetric(descToken, prometheus.GaugeValue, boolValue(s.proxy.Healthy()))
-	if s.state.Guilds() {
-		ch <- prometheus.MustNewConstMetric(descGuilds, prometheus.GaugeValue, float64(len(s.state.GuildIDs(nil))))
+	if s.state.Enabled() {
+		if ids, err := s.state.GuildIDs(context.Background(), nil); err == nil {
+			ch <- prometheus.MustNewConstMetric(descGuilds, prometheus.GaugeValue, float64(len(ids)))
+		}
 	}
 	for svc, st := range s.proxy.Stats() {
 		for result, n := range map[string]int{"answered": st.Requests, "local_429": st.Local429, "retried_429": st.Retried429,

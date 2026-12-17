@@ -47,10 +47,10 @@ const guildCreate = `{"id":"4194304","name":"g","member_count":3,
 	"members":[{"user":{"id":"1"}}],"presences":[],"voice_states":[]}`
 
 func TestApply(t *testing.T) {
-	c := New(nil, nil)
+	c := NewMemory(nil, 1, nil)
 	pos := func(s int64) Pos { return Pos{7, s} }
 	c.Apply("GUILD_CREATE", json.RawMessage(guildCreate), pos(1))
-	g, ok := c.Guild(4194304)
+	g, ok := guildOf(t, c, 4194304)
 	if !ok {
 		t.Fatal("guild missing")
 	}
@@ -70,7 +70,7 @@ func TestApply(t *testing.T) {
 	c.Apply("GUILD_ROLE_DELETE", json.RawMessage(`{"guild_id":"4194304","role_id":"4194304"}`), pos(6))
 	c.Apply("THREAD_CREATE", json.RawMessage(`{"id":"21","guild_id":"4194304","parent_id":"12","name":"t2"}`), pos(7))
 	c.Apply("GUILD_UPDATE", json.RawMessage(`{"id":"4194304","name":"renamed"}`), pos(8))
-	g, _ = c.Guild(4194304)
+	g, _ = guildOf(t, c, 4194304)
 	if got := names(t, g.Channels); !eq(got, []string{"10:chat", "11:voice", "12:new"}) {
 		t.Fatalf("channels: %v", got)
 	}
@@ -92,7 +92,7 @@ func TestApply(t *testing.T) {
 	// Deleting a channel drops its threads; archiving drops a thread.
 	c.Apply("CHANNEL_DELETE", json.RawMessage(`{"id":"12","guild_id":"4194304"}`), pos(9))
 	c.Apply("THREAD_UPDATE", json.RawMessage(`{"id":"20","guild_id":"4194304","parent_id":"10","thread_metadata":{"archived":true}}`), pos(10))
-	g, _ = c.Guild(4194304)
+	g, _ = guildOf(t, c, 4194304)
 	if len(g.Threads) != 0 || len(g.Channels) != 2 {
 		t.Fatalf("after deletes: %+v", g)
 	}
@@ -104,43 +104,43 @@ func TestApply(t *testing.T) {
 	c.Apply("THREAD_CREATE", json.RawMessage(`{"id":"22","guild_id":"4194304","parent_id":"11","name":"keep"}`), pos(11))
 	c.Apply("THREAD_LIST_SYNC", json.RawMessage(`{"guild_id":"4194304","channel_ids":["10"],
 		"threads":[{"id":"23","parent_id":"10","name":"synced"}]}`), pos(12))
-	g, _ = c.Guild(4194304)
+	g, _ = guildOf(t, c, 4194304)
 	if got := names(t, g.Threads); !eq(got, []string{"22:keep", "23:synced"}) {
 		t.Fatalf("threads after sync: %v", got)
 	}
 
 	c.Apply("GUILD_DELETE", json.RawMessage(`{"id":"4194304","unavailable":true}`), pos(13))
-	if g, ok := c.Guild(4194304); !ok || !g.Unavailable {
+	if g, ok := guildOf(t, c, 4194304); !ok || !g.Unavailable {
 		t.Fatalf("outage: %+v %v", g, ok)
 	}
 	c.Apply("GUILD_DELETE", json.RawMessage(`{"id":"4194304"}`), pos(14))
-	if _, ok := c.Guild(4194304); ok {
+	if _, ok := guildOf(t, c, 4194304); ok {
 		t.Fatal("left guild still cached")
 	}
 }
 
 func TestReady(t *testing.T) {
-	c := New(nil, nil)
+	c := NewMemory(nil, 1, nil)
 	for _, id := range []string{"4194304", "8388608", "12582912"} { // shards 1, 0, 1 of 2
 		c.Apply("GUILD_CREATE", json.RawMessage(`{"id":"`+id+`"}`), Pos{1, 1})
 	}
 	c.Ready(1, 2, json.RawMessage(`{"user":{"id":"5","username":"bot"},"application":{"id":"6"},
 		"guilds":[{"id":"4194304","unavailable":true}]}`))
-	if got := len(c.GuildIDs(nil)); got != 2 {
-		t.Fatalf("guilds: %v", c.GuildIDs(nil))
+	if got := len(idsOf(t, c)); got != 2 {
+		t.Fatalf("guilds: %v", idsOf(t, c))
 	}
-	if _, ok := c.Guild(8388608); !ok {
+	if _, ok := guildOf(t, c, 8388608); !ok {
 		t.Fatal("other shard's guild dropped")
 	}
-	if _, ok := c.Guild(12582912); ok {
+	if _, ok := guildOf(t, c, 12582912); ok {
 		t.Fatal("left guild kept")
 	}
 	var self struct {
 		User        struct{ Username string } `json:"user"`
 		Application struct{ ID string }       `json:"application"`
 	}
-	if err := json.Unmarshal(c.Self(), &self); err != nil || self.User.Username != "bot" || self.Application.ID != "6" {
-		t.Fatalf("self: %s %v", c.Self(), err)
+	if err := json.Unmarshal(selfOf(t, c), &self); err != nil || self.User.Username != "bot" || self.Application.ID != "6" {
+		t.Fatalf("self: %s %v", selfOf(t, c), err)
 	}
 }
 
@@ -151,7 +151,7 @@ func TestSaveAndLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	c := New(st, nil)
+	c := NewMemory(st, 1, nil)
 	c.Ready(0, 1, json.RawMessage(`{"user":{"id":"5"},"application":{"id":"6"},"guilds":[]}`))
 	c.Apply("GUILD_CREATE", json.RawMessage(guildCreate), Pos{1, 1})
 	c.Apply("GUILD_CREATE", json.RawMessage(`{"id":"8388608","channels":[{"id":"40","name":"x"}]}`), Pos{1, 2})
@@ -166,12 +166,12 @@ func TestSaveAndLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	d := New(st, nil)
+	d := NewMemory(st, 1, nil)
 	if err := d.Load(ctx); err != nil {
 		t.Fatal(err)
 	}
-	want, _ := c.Guild(4194304)
-	got, ok := d.Guild(4194304)
+	want, _ := guildOf(t, c, 4194304)
+	got, ok := guildOf(t, d, 4194304)
 	if !ok {
 		t.Fatal("not loaded")
 	}
@@ -184,11 +184,11 @@ func TestSaveAndLoad(t *testing.T) {
 			t.Fatalf("pos %v", ch.Pos)
 		}
 	}
-	if _, ok := d.Guild(8388608); ok {
+	if _, ok := guildOf(t, d, 8388608); ok {
 		t.Fatal("deleted guild loaded")
 	}
-	if string(d.Self()) != string(c.Self()) {
-		t.Fatalf("self %s", d.Self())
+	if string(selfOf(t, d)) != string(selfOf(t, c)) {
+		t.Fatalf("self %s", selfOf(t, d))
 	}
 }
 
@@ -200,5 +200,67 @@ func TestPosJSON(t *testing.T) {
 	}
 	if json.Unmarshal([]byte(`"12"`), &p) == nil || !(Pos{1, 9}).Less(Pos{2, 0}) || (Pos{2, 1}).Less(Pos{2, 1}) {
 		t.Fatal("bad positions accepted or misordered")
+	}
+}
+
+func guildOf(t *testing.T, c *Memory, id uint64) (Guild, bool) {
+	t.Helper()
+	g, ok, err := c.Guild(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g, ok
+}
+
+func idsOf(t *testing.T, c *Memory) []uint64 {
+	t.Helper()
+	ids, err := c.GuildIDs(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ids
+}
+
+func selfOf(t *testing.T, c *Memory) json.RawMessage {
+	t.Helper()
+	s, err := c.Self(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// The Memory backend is a Cache.
+var _ Cache = (*Memory)(nil)
+
+// Rows carry this process's writer epoch; a lower one cannot undo them.
+func TestWriterEpoch(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "s.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	newer := NewMemory(st, 9, nil)
+	newer.Apply("GUILD_CREATE", json.RawMessage(guildCreate), Pos{1, 1})
+	if err := newer.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// A process with an older writer epoch that still thinks it owns the
+	// shard deletes the guild: refused.
+	older := NewMemory(st, 3, nil)
+	older.Apply("GUILD_CREATE", json.RawMessage(guildCreate), Pos{1, 2})
+	older.Apply("GUILD_DELETE", json.RawMessage(`{"id":"4194304"}`), Pos{1, 3})
+	if err := older.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ := st.LoadCache(ctx)
+	if len(rows) == 0 {
+		t.Fatal("an older writer deleted the guild")
+	}
+	for _, r := range rows {
+		if r.Writer != 9 {
+			t.Fatalf("row %+v", r)
+		}
 	}
 }

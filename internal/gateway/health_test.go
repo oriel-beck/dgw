@@ -62,7 +62,7 @@ func TestNotReadyWhileStarting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := &status{proxy: proxy, state: cache.New(nil, nil)}
+	st := &status{proxy: proxy, state: cache.NewMemory(nil, 1, nil)}
 	if rd := st.readiness(); rd.Ready || rd.Broker || rd.ShardsReady != "0/0" || !rd.Token {
 		t.Fatalf("%+v", rd)
 	}
