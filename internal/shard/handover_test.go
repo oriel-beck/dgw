@@ -3,11 +3,13 @@ package shard
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"math/rand/v2"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -265,4 +267,143 @@ func handoverRun(t *testing.T, seed uint64, rate int) (dups, checked int) {
 		}
 	}
 	return dups, checked
+}
+
+// The milestone 7 check: a new session that fails before the switch leaves
+// the old one publishing, with nothing lost and no gap announced.
+func TestHandoverFailureKeepsOld(t *testing.T) {
+	from := mustIntents("GUILDS", "GUILD_MESSAGES", "GUILD_MESSAGE_REACTIONS", "DIRECT_MESSAGES")
+	cases := []struct {
+		name string
+		cfg  fakediscord.Config
+		to   uint64
+		// fail makes the new session fail; it returns the context for
+		// Handover.
+		fail    func(t *testing.T, srv *fakediscord.Server, old string) context.Context
+		wantErr func(error) bool
+	}{{
+		name: "refused",
+		cfg:  fakediscord.Config{NoPrivileged: true},
+		to:   from | mustIntents("GUILD_MEMBERS"),
+		fail: func(*testing.T, *fakediscord.Server, string) context.Context { return context.Background() },
+		wantErr: func(err error) bool {
+			var ce *session.CloseError
+			return errors.As(err, &ce) && ce.Code == 4014
+		},
+	}, {
+		name: "lost during the burst",
+		// The unavailable guild holds the burst open.
+		cfg: fakediscord.Config{Guilds: []fakediscord.Guild{{ID: 1 << 22, Unavailable: true}}},
+		to:  from | mustIntents("MESSAGE_CONTENT"),
+		fail: func(t *testing.T, srv *fakediscord.Server, old string) context.Context {
+			go func() {
+				var id string
+				waitFor(t, func() bool {
+					for _, s := range srv.Sessions() {
+						if s.ID != old && s.Connected {
+							id = s.ID
+							return true
+						}
+					}
+					return false
+				})
+				time.Sleep(200 * time.Millisecond)
+				_ = srv.SendInvalidSession(id, false)
+			}()
+			return context.Background()
+		},
+		wantErr: func(err error) bool { return err != nil && strings.Contains(err.Error(), "lost before the switch") },
+	}, {
+		name: "never ready",
+		// The new session waits for a login permit that never comes.
+		cfg: fakediscord.Config{},
+		to:  from | mustIntents("MESSAGE_CONTENT"),
+		fail: func(t *testing.T, _ *fakediscord.Server, _ string) context.Context {
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			t.Cleanup(cancel)
+			return ctx
+		},
+		wantErr: func(err error) bool { return errors.Is(err, context.DeadlineExceeded) },
+	}}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			c.cfg.IdentifyInterval = time.Millisecond
+			srv := fakediscord.New(c.cfg)
+			defer srv.Close()
+			pub := &counting{}
+			var logins atomic.Int32
+			sh := New(Config{
+				Token: srv.Token(), GatewayURL: srv.GatewayURL(), Intents: from,
+				Names: broker.Names{Namespace: "dgw"}, Publisher: pub,
+				Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+				Session: func(c *session.Config) { c.MinBackoff = 10 * time.Millisecond },
+				WaitIdentify: func(ctx context.Context, _ int) error {
+					if logins.Add(1) > 1 && c.name == "never ready" {
+						<-ctx.Done()
+						return ctx.Err()
+					}
+					return nil
+				},
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			runDone := make(chan struct{})
+			go func() { _ = sh.Run(ctx); close(runDone) }()
+			defer func() { cancel(); <-runDone }()
+			waitFor(t, func() bool { return sh.Connected() && sh.State().SessionID != "" })
+			old := sh.State()
+
+			tr := &traffic{srv: srv, rng: rand.New(rand.NewPCG(1, 2))}
+			stop := make(chan struct{})
+			trDone := make(chan struct{})
+			go func() { tr.run(200, stop); close(trDone) }()
+			time.Sleep(200 * time.Millisecond)
+			err := sh.Handover(c.fail(t, srv, old.SessionID), c.to)
+			if !c.wantErr(err) {
+				t.Fatalf("handover: %v", err)
+			}
+			time.Sleep(300 * time.Millisecond)
+			close(stop)
+			<-trDone
+			pub.settle(200 * time.Millisecond)
+
+			if st := sh.State(); st.SessionID != old.SessionID || st.Intents != from || !sh.Connected() {
+				t.Fatalf("after: %+v", st)
+			}
+			// The failed session is gone; the old one was never closed.
+			waitFor(t, func() bool {
+				for _, s := range srv.Sessions() {
+					if s.ID != old.SessionID && s.Connected {
+						return false
+					}
+				}
+				return true
+			})
+			if srv.Stats().BadCloses > 1 {
+				t.Fatalf("stats %+v", srv.Stats())
+			}
+			got := map[string]int{}
+			for _, m := range pub.snapshot() {
+				if m.RoutingKey == "events.gap" {
+					t.Fatalf("gap announced: %s", m.Publishing.Body)
+				}
+				got[eventKey(m.Publishing.Type, m.Publishing.Body)]++
+			}
+			want := map[string]int{}
+			n := 0
+			tr.mu.Lock()
+			for _, s := range tr.sent {
+				if spec.Allowed(s.name, s.scope, from) {
+					want[s.key]++
+					n++
+				}
+			}
+			tr.mu.Unlock()
+			for k, w := range want {
+				if got[k] != w {
+					t.Errorf("%s published %d times, sent %d", k, got[k], w)
+				}
+			}
+			t.Logf("%d events, all published once", n)
+		})
+	}
 }
