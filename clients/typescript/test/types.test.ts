@@ -43,3 +43,11 @@ test('rest uses the generated secret unless one is configured', () => {
   own.lastReply = { ...reply, restSecret: undefined };
   assert.equal(own.restTarget?.token, 'mine');
 });
+
+test('cache refuses shared delivery without guild ordering', () => {
+  assert.throws(
+    () => new Bot({ amqpUrl: 'amqp://unused', service: 'svc', intents: [], cache: true, ordering: 'none' }),
+    /cache needs ordering 'guild'/,
+  );
+  new Bot({ amqpUrl: 'amqp://unused', service: 'svc', intents: [], cache: true, mode: 'broadcast', ordering: 'none' });
+});

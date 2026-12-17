@@ -246,6 +246,14 @@ export class Bot {
   /** Partitions (of `synced.of`) whose guild state was fetched. */
   private synced = { of: 0, parts: new Set<number>() };
   private syncing: Promise<void> = Promise.resolve();
+  /**
+   * Queues whose partition is fetched again at their first delivery. With
+   * one active consumer per partition, a new consumer waits until the
+   * previous owner lets go, and the previous owner may consume events
+   * after the first fetch: only a fetch once this consumer gets events is
+   * certain to include them.
+   */
+  private readonly refetch = new Map<string, number>();
   /** The guilds' state, with the `cache` option. */
   readonly guilds = new GuildState();
   private consumers = new Map<string, Consumer>();
@@ -260,6 +268,9 @@ export class Bot {
   private openGate!: () => void;
 
   constructor(options: ConnectOptions) {
+    if (options.cache && (options.mode ?? 'shared') === 'shared' && options.ordering === 'none') {
+      throw new DgwError('BAD_REQUEST', "cache needs ordering 'guild' or mode 'broadcast': with ordering 'none' instances split each guild's events");
+    }
     this.opts = options;
     this.service = options.service;
     this.instanceId = options.instanceId ?? randomUUID();
@@ -411,7 +422,7 @@ export class Bot {
   /** Fetches the state of newly assigned partitions and drops that of removed ones. */
   private sync(reply: Reply) {
     if (!this.opts.cache) return;
-    const ordered = (this.opts.ordering ?? 'guild') === 'guild' && (this.opts.mode ?? 'shared') === 'shared';
+    const ordered = (this.opts.mode ?? 'shared') === 'shared';
     const of = ordered ? (this.opts.partitions ?? 1) : 1;
     const want = new Set(ordered ? reply.partitions : [0]);
     if (this.synced.of !== of) this.synced = { of, parts: new Set() };
@@ -420,6 +431,13 @@ export class Bot {
     if (added.length === 0 && removed.length === 0) return;
     this.synced.parts = want;
     if (removed.length > 0) this.guilds.drop((id) => want.has(guildPartition(id, of)));
+    if (ordered) {
+      for (const [q, p] of this.refetch) if (!want.has(p)) this.refetch.delete(q);
+      reply.queues.forEach((q, i) => {
+        const p = reply.partitions[i];
+        if (p !== undefined && added.includes(p)) this.refetch.set(q, p);
+      });
+    }
     const prev = this.syncing;
     this.syncing = prev.then(async () => {
       for (const p of added) {
@@ -649,6 +667,16 @@ export class Bot {
 
   private async handle(c: Consumer, msg: ConsumeMessage) {
     await this.gate;
+    const part = this.refetch.get(c.queue);
+    if (part !== undefined) {
+      this.refetch.delete(c.queue);
+      try {
+        await this.syncing;
+        await this.fetchPartition(part, this.synced.of);
+      } catch (err) {
+        this.error(new Error(`fetching the guild state failed: ${String(err)}`));
+      }
+    }
     const p = msg.properties;
     const messageId = typeof p.messageId === 'string' ? p.messageId : '';
     if (!messageId || !this.recent.has(messageId)) {
