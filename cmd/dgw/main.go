@@ -80,7 +80,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	defer st.Close()
 	err = gateway.Run(ctx, gateway.Config{
 		Token: cfg.Token, APIURL: cfg.APIURL, AMQPURL: cfg.AMQPURL, Namespace: cfg.Namespace,
-		Intents: cfg.Intents, Shards: cfg.Shards, Store: st, Logger: log,
+		Intents: cfg.Intents, AllowedIntents: cfg.AllowedIntents, IntentPolicy: cfg.IntentPolicy,
+		Shards: cfg.Shards, Store: st, Logger: log,
 		Control: func(c *control.Config) { c.QueueType, c.ServiceTTL = cfg.QueueType, cfg.ServiceTTL },
 	})
 	if err != nil && !errors.Is(err, context.Canceled) {

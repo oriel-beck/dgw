@@ -21,9 +21,15 @@ type Config struct {
 	AMQPURL   string
 	Namespace string
 	APIURL    string
-	// Intents are fixed for now; registrations will set them.
+	// Intents are always requested; registrations add to them. Default
+	// none.
 	Intents uint64
-	Shards  int
+	// AllowedIntents limit registrations. Zero means every normal intent
+	// plus the privileged ones enabled in the Developer Portal.
+	AllowedIntents uint64
+	// IntentPolicy is auto, approve or locked.
+	IntentPolicy string
+	Shards       int
 	// SQLitePath is the standalone store's file.
 	SQLitePath string
 	// QueueType is classic (default) or quorum, for service queues.
@@ -42,6 +48,8 @@ func (c Config) LogValue() slog.Value {
 		slog.String("namespace", c.Namespace),
 		slog.String("api_url", c.APIURL),
 		slog.Any("intents", spec.Names(c.Intents)),
+		slog.Any("allowed_intents", spec.Names(c.AllowedIntents)),
+		slog.String("intent_policy", c.IntentPolicy),
 		slog.Int("shards", c.Shards),
 		slog.String("sqlite_path", c.SQLitePath),
 		slog.String("queue_type", c.QueueType),
@@ -103,11 +111,20 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		errs = append(errs, fmt.Errorf("NAMESPACE %q: use letters, digits, '-' and '_'", c.Namespace))
 	}
 
-	intents, err := ParseIntents(get("INTENTS", "GUILDS,GUILD_MESSAGES"))
+	intents, err := ParseIntents(get("INTENTS", ""))
 	if err != nil {
 		errs = append(errs, fmt.Errorf("INTENTS: %w", err))
 	}
 	c.Intents = intents
+	allowed, err := ParseIntents(get("ALLOWED_INTENTS", ""))
+	if err != nil {
+		errs = append(errs, fmt.Errorf("ALLOWED_INTENTS: %w", err))
+	}
+	c.AllowedIntents = allowed
+	c.IntentPolicy = get("INTENT_POLICY", "auto")
+	if p := c.IntentPolicy; p != "auto" && p != "approve" && p != "locked" {
+		errs = append(errs, fmt.Errorf("INTENT_POLICY %q: want auto, approve or locked", p))
+	}
 
 	if s := get("SHARDS", ""); s != "" {
 		n, err := strconv.Atoi(s)
@@ -133,13 +150,22 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	return c, errors.Join(errs...)
 }
 
-// ParseIntents accepts names separated by commas or spaces, or a bitfield.
+// ParseIntents accepts names and bitfields separated by commas, spaces or
+// '|'. A number may hold bits dgw does not know yet.
 func ParseIntents(s string) (uint64, error) {
-	if n, err := strconv.ParseUint(s, 10, 64); err == nil {
-		return n, nil
+	var mask uint64
+	for _, f := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ' ' || r == '|' }) {
+		if n, err := strconv.ParseUint(f, 10, 64); err == nil {
+			mask |= n
+			continue
+		}
+		m, err := spec.ParseNames([]string{f})
+		if err != nil {
+			return 0, err
+		}
+		mask |= m
 	}
-	names := strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ' ' || r == '|' })
-	return spec.ParseNames(names)
+	return mask, nil
 }
 
 func validNamespace(ns string) bool {

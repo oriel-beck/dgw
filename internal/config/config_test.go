@@ -20,7 +20,7 @@ func TestMinimal(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.Token != "abc" || c.Namespace != "dgw" || c.APIURL != "https://discord.com/api/v10" ||
-		c.Intents != 1|1<<9 || c.Shards != 0 || c.LogLevel != slog.LevelInfo || c.SQLitePath != "dgw.db" ||
+		c.Intents != 0 || c.AllowedIntents != 0 || c.IntentPolicy != "auto" || c.Shards != 0 || c.LogLevel != slog.LevelInfo || c.SQLitePath != "dgw.db" ||
 		c.QueueType != "classic" || c.ServiceTTL != 24*time.Hour {
 		t.Fatalf("%+v", c)
 	}
@@ -28,8 +28,9 @@ func TestMinimal(t *testing.T) {
 
 func TestErrors(t *testing.T) {
 	_, err := Load(env(map[string]string{"INTENTS": "NOPE", "NAMESPACE": "a.b", "SHARDS": "0", "LOG_FORMAT": "xml",
-		"QUEUE_TYPE": "stream", "SERVICE_TTL": "soon"}))
-	for _, want := range []string{"DISCORD_TOKEN", "AMQP_URL", "INTENTS", "NAMESPACE", "SHARDS", "LOG_FORMAT", "QUEUE_TYPE", "SERVICE_TTL"} {
+		"QUEUE_TYPE": "stream", "SERVICE_TTL": "soon",
+		"ALLOWED_INTENTS": "NOPE", "INTENT_POLICY": "yolo"}))
+	for _, want := range []string{"DISCORD_TOKEN", "AMQP_URL", "INTENTS", "NAMESPACE", "SHARDS", "LOG_FORMAT", "QUEUE_TYPE", "SERVICE_TTL", "ALLOWED_INTENTS", "INTENT_POLICY"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("error %v does not mention %s", err, want)
 		}
@@ -50,6 +51,7 @@ func TestTokenFileAndPrefix(t *testing.T) {
 func TestIntents(t *testing.T) {
 	for in, want := range map[string]uint64{
 		"513": 513, "GUILDS,GUILD_MESSAGES": 513, "guilds guild_messages": 513, "GUILDS|GUILD_MESSAGES": 513,
+		"": 0, "GUILDS,1099511627776": 1 | 1<<40,
 	} {
 		if got, err := ParseIntents(in); err != nil || got != want {
 			t.Errorf("%q: %d %v", in, got, err)
