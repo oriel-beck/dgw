@@ -17,6 +17,7 @@ import (
 
 	"github.com/oriel-beck/dgw/internal/config"
 	"github.com/oriel-beck/dgw/internal/gateway"
+	"github.com/oriel-beck/dgw/internal/store"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
@@ -29,7 +30,8 @@ commands:
   version   print the version
 
 Settings come from the environment. Required: DISCORD_TOKEN (or
-DISCORD_TOKEN_FILE) and AMQP_URL.
+DISCORD_TOKEN_FILE) and AMQP_URL. Sessions are saved in SQLITE_PATH
+(default dgw.db).
 `
 
 func main() {
@@ -69,9 +71,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	st, err := store.OpenSQLite(cfg.SQLitePath)
+	if err != nil {
+		log.Error("opening the store failed", "path", cfg.SQLitePath, "err", err)
+		return 1
+	}
+	defer st.Close()
 	err = gateway.Run(ctx, gateway.Config{
 		Token: cfg.Token, APIURL: cfg.APIURL, AMQPURL: cfg.AMQPURL, Namespace: cfg.Namespace,
-		Intents: cfg.Intents, Shards: cfg.Shards, Logger: log,
+		Intents: cfg.Intents, Shards: cfg.Shards, Store: st, Logger: log,
 	})
 	if err != nil && !errors.Is(err, context.Canceled) {
 		log.Error("dgw stopped", "err", err)

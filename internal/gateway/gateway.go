@@ -14,6 +14,7 @@ import (
 	"github.com/oriel-beck/dgw/internal/discord"
 	"github.com/oriel-beck/dgw/internal/session"
 	"github.com/oriel-beck/dgw/internal/shard"
+	"github.com/oriel-beck/dgw/internal/store"
 )
 
 // Config configures the gateway.
@@ -31,6 +32,16 @@ type Config struct {
 	IdentifyInterval time.Duration
 	// ShutdownTimeout bounds the wait for confirms on shutdown. Default 10s.
 	ShutdownTimeout time.Duration
+	// Store keeps the shard sessions. Required.
+	Store store.Store
+	// SaveInterval is how often changed shard states are saved. Default
+	// 250ms.
+	SaveInterval time.Duration
+	// MaxPendingBytes bounds unconfirmed events (default 64 MB) and
+	// QueueBytes each shard's events waiting to be published (default
+	// 8 MB). Beyond both, sessions pause with a resumable close.
+	MaxPendingBytes int
+	QueueBytes      int
 	// Session lets tests adjust each session's config.
 	Session func(*session.Config)
 	Logger  *slog.Logger
@@ -51,6 +62,12 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.ShutdownTimeout <= 0 {
 		cfg.ShutdownTimeout = 10 * time.Second
 	}
+	if cfg.SaveInterval <= 0 {
+		cfg.SaveInterval = 250 * time.Millisecond
+	}
+	if cfg.Store == nil {
+		return errors.New("gateway: no store")
+	}
 	log := cfg.Logger
 
 	api := &discord.Client{BaseURL: cfg.APIURL, Token: cfg.Token}
@@ -58,30 +75,41 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("GET /gateway/bot: %w", err)
 	}
-	count := gb.Shards
-	if cfg.Shards > 0 {
-		count = cfg.Shards
+	saved, err := cfg.Store.LoadShards(ctx)
+	if err != nil {
+		return fmt.Errorf("load saved sessions: %w", err)
 	}
-	if count < 1 {
-		count = 1
+	count := shardCount(gb.Shards, cfg.Shards, saved, log)
+	savedByID := map[int]*store.ShardState{}
+	for i := range saved {
+		if saved[i].ShardCount == count {
+			savedByID[saved[i].ShardID] = &saved[i]
+		}
 	}
-	log.Info("starting gateway", "shards", count, "max_concurrency", gb.SessionStartLimit.MaxConcurrency,
+	log.Info("starting gateway", "shards", count, "saved_sessions", len(savedByID),
+		"max_concurrency", gb.SessionStartLimit.MaxConcurrency,
 		"logins_remaining", gb.SessionStartLimit.Remaining, "logins_total", gb.SessionStartLimit.Total)
 
 	names := broker.Names{Namespace: cfg.Namespace}
-	pub := broker.NewPublisher(broker.PublisherConfig{URL: cfg.AMQPURL, Names: names, Logger: log})
+	pub := broker.NewPublisher(broker.PublisherConfig{URL: cfg.AMQPURL, Names: names, MaxPendingBytes: cfg.MaxPendingBytes, Logger: log})
 	limiter := NewIdentifyLimiter(gb.SessionStartLimit.MaxConcurrency, cfg.IdentifyInterval)
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	errs := make(chan error, count)
 	var wg sync.WaitGroup
+	shards := make([]*shard.Shard, count)
 	for id := 0; id < count; id++ {
 		sh := shard.New(shard.Config{
 			ID: id, Count: count, Token: cfg.Token, GatewayURL: gb.URL, Intents: cfg.Intents,
 			Names: names, Publisher: pub, WaitIdentify: limiter.Wait,
+			Saved: savedByID[id], NextEpoch: cfg.Store.NextEpoch, QueueBytes: cfg.QueueBytes,
+			SaveNew: func(ctx context.Context, st store.ShardState) error {
+				return cfg.Store.SaveShards(ctx, []store.ShardState{st})
+			},
 			Session: cfg.Session, Logger: log,
 		})
+		shards[id] = sh
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -91,12 +119,28 @@ func Run(ctx context.Context, cfg Config) error {
 			}
 		}()
 	}
+	sv := &saver{store: cfg.Store, shards: shards, log: log, last: map[int]store.ShardState{}}
+	saverDone := make(chan struct{})
+	go func() {
+		defer close(saverDone)
+		sv.loop(runCtx, cfg.SaveInterval)
+	}()
 	wg.Wait()
+	cancel()
+	<-saverDone
 
+	// Shutdown: the sessions are closed (resumable) and their events
+	// handed to the publisher. Wait for confirms, then save the confirmed
+	// sequences.
 	closeCtx, closeCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer closeCancel()
 	if err := pub.Close(closeCtx); err != nil {
-		log.Warn("shutdown", "err", err)
+		log.Warn("shutdown: some events were not confirmed; they are replayed after the restart", "err", err)
+	}
+	saveCtx, saveCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer saveCancel()
+	if err := sv.save(saveCtx); err != nil {
+		log.Error("shutdown: saving sessions failed", "err", err)
 	}
 	select {
 	case err := <-errs:
@@ -108,4 +152,65 @@ func Run(ctx context.Context, cfg Config) error {
 	default:
 		return nil
 	}
+}
+
+// shardCount picks the shard count: an explicit setting, else the saved
+// count (changing it needs an explicit restart), else Discord's
+// recommendation.
+func shardCount(recommended, configured int, saved []store.ShardState, log *slog.Logger) int {
+	if configured > 0 {
+		return configured
+	}
+	if len(saved) > 0 {
+		n := saved[len(saved)-1].ShardCount // LoadShards orders by count
+		if n != recommended {
+			log.Warn("keeping the saved shard count; Discord recommends another", "saved", n, "recommended", recommended)
+		}
+		return n
+	}
+	return max(recommended, 1)
+}
+
+// saver writes changed shard states in one batch per interval.
+type saver struct {
+	store  store.Store
+	shards []*shard.Shard
+	log    *slog.Logger
+	last   map[int]store.ShardState
+}
+
+func (s *saver) loop(ctx context.Context, every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if err := s.save(ctx); err != nil && ctx.Err() == nil {
+				s.log.Error("saving sessions failed", "err", err)
+			}
+		}
+	}
+}
+
+func (s *saver) save(ctx context.Context) error {
+	var batch []store.ShardState
+	for _, sh := range s.shards {
+		st := sh.State()
+		if st.SessionID == "" || st == s.last[st.ShardID] {
+			continue
+		}
+		batch = append(batch, st)
+	}
+	if len(batch) == 0 {
+		return nil
+	}
+	if err := s.store.SaveShards(ctx, batch); err != nil {
+		return err
+	}
+	for _, st := range batch {
+		s.last[st.ShardID] = st
+	}
+	return nil
 }

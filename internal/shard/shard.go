@@ -46,6 +46,9 @@ type Config struct {
 	// NextEpoch returns the epoch for a new login. If nil, the current time
 	// in milliseconds is used (tests).
 	NextEpoch func(ctx context.Context) (int64, error)
+	// SaveNew, if set, saves a new session before any of its events is
+	// published, so a crash right after a login can still resume it.
+	SaveNew func(ctx context.Context, st store.ShardState) error
 	// QueueBytes bounds the events waiting to be published before the
 	// session pauses (see session.Config.MaxQueueBytes). Default 8 MB.
 	QueueBytes int
@@ -215,6 +218,11 @@ func (sh *Shard) onReady(ev session.Event) {
 	gap := sh.pendingGap
 	sh.pendingGap = nil
 	sh.mu.Unlock()
+	if sh.cfg.SaveNew != nil {
+		if err := sh.cfg.SaveNew(sh.pubCtx, sh.State()); err != nil {
+			sh.log.Error("saving the new session failed; it is saved again shortly", "err", err)
+		}
+	}
 	if gap != nil {
 		sh.announceGap(gap.SessionID, gap.Seq, "saved session not resumable")
 	}

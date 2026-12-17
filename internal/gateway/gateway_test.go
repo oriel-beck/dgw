@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/oriel-beck/dgw/internal/broker"
 	"github.com/oriel-beck/dgw/internal/session"
+	"github.com/oriel-beck/dgw/internal/store"
 	"github.com/oriel-beck/dgw/internal/testutil"
 	"github.com/oriel-beck/dgw/spec"
 	"github.com/oriel-beck/dgw/test/fakediscord"
@@ -81,7 +83,7 @@ func startGateway(t *testing.T, ns string, fcfg fakediscord.Config, intents ...s
 	go func() {
 		e.done <- Run(ctx, Config{
 			Token: srv.Token(), APIURL: srv.URL() + "/api/v10", AMQPURL: rabbit.URL, Namespace: ns,
-			Intents: mask, IdentifyInterval: 10 * time.Millisecond, Logger: logger(),
+			Intents: mask, IdentifyInterval: 10 * time.Millisecond, Logger: logger(), Store: openStore(t),
 			Session: func(c *session.Config) { c.MinBackoff = 20 * time.Millisecond },
 		})
 	}()
@@ -266,10 +268,20 @@ func TestDisallowedIntentStops(t *testing.T) {
 	mask, _ := spec.ParseNames([]string{"GUILD_MEMBERS"})
 	err := Run(context.Background(), Config{
 		Token: srv.Token(), APIURL: srv.URL() + "/api/v10", AMQPURL: rabbit.URL, Namespace: "refused",
-		Intents: mask, Logger: logger(),
+		Intents: mask, Logger: logger(), Store: openStore(t),
 	})
 	var ce *session.CloseError
 	if !errors.As(err, &ce) || ce.Code != 4014 {
 		t.Fatalf("Run returned %v", err)
 	}
+}
+
+func openStore(t *testing.T) store.Store {
+	t.Helper()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "dgw.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	return st
 }
