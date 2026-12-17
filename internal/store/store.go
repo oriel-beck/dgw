@@ -23,6 +23,14 @@ type ShardState struct {
 	UpdatedAt time.Time
 }
 
+// Service is a registered service. Data is owned by the control package
+// (JSON); the store only keeps it.
+type Service struct {
+	Name      string
+	Data      []byte
+	UpdatedAt time.Time
+}
+
 // Store is the saved state.
 type Store interface {
 	// LoadShards returns every saved shard session.
@@ -35,5 +43,11 @@ type Store interface {
 	// NextEpoch returns a number higher than every earlier result, from one
 	// sequence shared by every process using the store.
 	NextEpoch(ctx context.Context) (int64, error)
+	// LoadServices returns every saved service, ordered by name.
+	LoadServices(ctx context.Context) ([]Service, error)
+	// SaveService writes a service, replacing one with the same name.
+	SaveService(ctx context.Context, name string, data []byte) error
+	// DeleteService forgets a service.
+	DeleteService(ctx context.Context, name string) error
 	Close() error
 }

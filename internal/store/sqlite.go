@@ -34,6 +34,11 @@ var migrations = []string{
 		name  TEXT PRIMARY KEY,
 		value INTEGER NOT NULL
 	);`,
+	`CREATE TABLE services (
+		name       TEXT PRIMARY KEY,
+		data       BLOB    NOT NULL,
+		updated_at INTEGER NOT NULL
+	);`,
 }
 
 // OpenSQLite opens (and creates) the database file at path.
@@ -158,6 +163,43 @@ func (s *SQLite) NextEpoch(ctx context.Context) (int64, error) {
 		return 0, errors.New("sqlite: epoch counter missing")
 	}
 	return v, err
+}
+
+// LoadServices implements Store.
+func (s *SQLite) LoadServices(ctx context.Context) ([]Service, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT name, data, updated_at FROM services ORDER BY name`)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: load services: %w", err)
+	}
+	defer rows.Close()
+	var out []Service
+	for rows.Next() {
+		var sv Service
+		var updated int64
+		if err := rows.Scan(&sv.Name, &sv.Data, &updated); err != nil {
+			return nil, err
+		}
+		sv.UpdatedAt = time.UnixMilli(updated)
+		out = append(out, sv)
+	}
+	return out, rows.Err()
+}
+
+// SaveService implements Store.
+func (s *SQLite) SaveService(ctx context.Context, name string, data []byte) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO services (name, data, updated_at) VALUES (?, ?, ?)
+		ON CONFLICT (name) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
+		name, data, time.Now().UnixMilli())
+	if err != nil {
+		return fmt.Errorf("sqlite: save service %s: %w", name, err)
+	}
+	return nil
+}
+
+// DeleteService implements Store.
+func (s *SQLite) DeleteService(ctx context.Context, name string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM services WHERE name = ?`, name)
+	return err
 }
 
 // Close implements Store.

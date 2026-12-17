@@ -14,6 +14,7 @@ import (
 func Run(t *testing.T, open func(t *testing.T) store.Store) {
 	t.Run("shards", func(t *testing.T) { testShards(t, open(t)) })
 	t.Run("epochs", func(t *testing.T) { testEpochs(t, open(t)) })
+	t.Run("services", func(t *testing.T) { testServices(t, open(t)) })
 }
 
 func testShards(t *testing.T, s store.Store) {
@@ -83,4 +84,30 @@ func testEpochs(t *testing.T, s store.Store) {
 		}()
 	}
 	wg.Wait()
+}
+
+func testServices(t *testing.T, s store.Store) {
+	ctx := context.Background()
+	if got, err := s.LoadServices(ctx); err != nil || len(got) != 0 {
+		t.Fatalf("empty store: %v %v", got, err)
+	}
+	for _, sv := range []struct{ name, data string }{{"mod", `{"a":1}`}, {"app", `{}`}, {"mod", `{"a":2}`}} {
+		if err := s.SaveService(ctx, sv.name, []byte(sv.data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.LoadServices(ctx)
+	if err != nil || len(got) != 2 || got[0].Name != "app" || got[1].Name != "mod" || string(got[1].Data) != `{"a":2}` ||
+		time.Since(got[1].UpdatedAt) > time.Minute {
+		t.Fatalf("load: %+v %v", got, err)
+	}
+	if err := s.DeleteService(ctx, "mod"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteService(ctx, "missing"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.LoadServices(ctx); len(got) != 1 || got[0].Name != "app" {
+		t.Fatalf("after delete: %+v", got)
+	}
 }
