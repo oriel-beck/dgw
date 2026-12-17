@@ -1,0 +1,82 @@
+// Command dgw is a self-hosted Discord gateway that publishes events to
+// RabbitMQ.
+//
+//	dgw all       run every role in one process (standalone)
+//	dgw version   print the version
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/oriel-beck/dgw/internal/config"
+	"github.com/oriel-beck/dgw/internal/gateway"
+)
+
+// version is set at build time with -ldflags "-X main.version=...".
+var version = "dev"
+
+const usage = `usage: dgw <command>
+
+commands:
+  all       run the gateway in one process (standalone)
+  version   print the version
+
+Settings come from the environment. Required: DISCORD_TOKEN (or
+DISCORD_TOKEN_FILE) and AMQP_URL.
+`
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) != 1 {
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	switch args[0] {
+	case "version":
+		fmt.Fprintln(stdout, "dgw", version)
+		return 0
+	case "all":
+	case "-h", "--help", "help":
+		fmt.Fprint(stdout, usage)
+		return 0
+	default:
+		fmt.Fprintf(stderr, "dgw: unknown command %q\n\n%s", args[0], usage)
+		return 2
+	}
+
+	cfg, err := config.FromEnv()
+	if err != nil {
+		fmt.Fprintf(stderr, "dgw: bad settings:\n%v\n", err)
+		return 2
+	}
+	opts := &slog.HandlerOptions{Level: cfg.LogLevel}
+	var h slog.Handler = slog.NewTextHandler(stderr, opts)
+	if cfg.LogFormat == "json" {
+		h = slog.NewJSONHandler(stderr, opts)
+	}
+	log := slog.New(h)
+	log.Info("dgw starting", "version", version, "config", cfg)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	err = gateway.Run(ctx, gateway.Config{
+		Token: cfg.Token, APIURL: cfg.APIURL, AMQPURL: cfg.AMQPURL, Namespace: cfg.Namespace,
+		Intents: cfg.Intents, Shards: cfg.Shards, Logger: log,
+	})
+	if err != nil && !errors.Is(err, context.Canceled) {
+		log.Error("dgw stopped", "err", err)
+		return 1
+	}
+	log.Info("dgw stopped")
+	return 0
+}
