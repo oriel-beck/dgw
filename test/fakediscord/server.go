@@ -152,6 +152,8 @@ type Server struct {
 	conns        map[*conn]struct{}
 	lastIdentify map[int]time.Time
 	remaining    int
+	privileged   uint64 // what the gateway accepts
+	appPriv      uint64 // what the application flags say
 	tokenReset   bool
 	failNext     []int
 	stats        Stats
@@ -185,6 +187,8 @@ func New(cfg Config) *Server {
 		conns:        map[*conn]struct{}{},
 		lastIdentify: map[int]time.Time{},
 		remaining:    cfg.SessionStartTotal,
+		privileged:   cfg.Privileged,
+		appPriv:      cfg.Privileged,
 	}
 	s.hs = httptest.NewServer(http.HandlerFunc(s.serveHTTP))
 	return s
@@ -544,10 +548,13 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if !s.authorized(w, r) {
 			return
 		}
+		s.mu.Lock()
+		flags := s.appFlags()
+		s.mu.Unlock()
 		writeJSON(w, 200, map[string]any{
 			"id":    strconv.FormatUint(s.cfg.ApplicationID, 10),
 			"name":  "fakebot",
-			"flags": s.appFlags(),
+			"flags": flags,
 			"bot":   s.botUser(),
 		})
 	default:
@@ -555,12 +562,29 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// appFlags returns the application flags for the enabled privileged intents.
+// SetPrivileged enables privileged intents, as in the Developer Portal:
+// the application flags and the gateway both change.
+func (s *Server) SetPrivileged(mask uint64) {
+	s.mu.Lock()
+	s.privileged, s.appPriv = mask, mask
+	s.mu.Unlock()
+}
+
+// SetAppPrivileged changes only what the application flags report, as if
+// the gateway had not caught up with a Developer Portal change yet.
+func (s *Server) SetAppPrivileged(mask uint64) {
+	s.mu.Lock()
+	s.appPriv = mask
+	s.mu.Unlock()
+}
+
+// appFlags returns the application flags for the enabled privileged
+// intents. s.mu is held.
 func (s *Server) appFlags() uint64 {
 	var f uint64
 	has := func(name string) bool {
 		in, _ := spec.ByName(name)
-		return s.cfg.Privileged&in.Mask() != 0
+		return s.appPriv&in.Mask() != 0
 	}
 	if has("GUILD_PRESENCES") {
 		f |= 1 << 12 // GATEWAY_PRESENCE

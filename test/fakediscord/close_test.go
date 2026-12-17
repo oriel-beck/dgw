@@ -33,6 +33,10 @@ func TestIdentifyCloseCodes(t *testing.T) {
 			c.nextDispatch()
 			c.identify(s.Token(), guilds)
 		}, 4005},
+		{"privileged only in the app flags", Config{NoPrivileged: true}, func(c *testClient, s *Server) {
+			s.SetAppPrivileged(mask(t, "GUILD_MEMBERS"))
+			c.identify(s.Token(), mask(t, "GUILD_MEMBERS"))
+		}, 4014},
 		{"injected failure", Config{}, func(c *testClient, s *Server) {
 			s.FailNextIdentify(4014)
 			c.identify(s.Token(), guilds)
@@ -234,5 +238,23 @@ func TestReconnectRequest(t *testing.T) {
 	}
 	if !sessionInfo(t, s, ready.SessionID).Resumable {
 		t.Fatal("a resumable Invalid Session keeps the session")
+	}
+}
+
+// Enabling a privileged intent at runtime changes the application flags
+// and lets the gateway accept it.
+func TestSetPrivileged(t *testing.T) {
+	s := New(Config{NoPrivileged: true})
+	defer s.Close()
+	members := mask(t, "GUILD_MEMBERS")
+	s.SetPrivileged(members)
+	c := dial(t, s.GatewayURL(), false)
+	c.hello()
+	c.identify(s.Token(), members)
+	if ev := c.nextDispatch(); ev.T != "READY" {
+		t.Fatalf("got %s", ev.T)
+	}
+	if f := s.appFlags(); f != 1<<14 {
+		t.Fatalf("flags %b", f)
 	}
 }

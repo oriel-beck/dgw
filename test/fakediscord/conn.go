@@ -291,7 +291,7 @@ func (c *conn) identify(raw json.RawMessage) {
 	case d.Intents == nil || *d.Intents&^(spec.Known()|s.cfg.ExtraIntents) != 0:
 		c.closeAfterQueue(4013, "Invalid intent(s)")
 		return
-	case *d.Intents&spec.Privileged()&^s.cfg.Privileged != 0:
+	case *d.Intents&spec.Privileged()&^s.privileged != 0:
 		c.closeAfterQueue(4014, "Disallowed intent(s)")
 		return
 	case len(d.Shard) != 0 && (len(d.Shard) != 2 || shardCount < 1 || shardID < 0 || shardID >= shardCount):
