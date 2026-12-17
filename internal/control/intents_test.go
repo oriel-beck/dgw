@@ -280,3 +280,87 @@ func (h *harness) nextStatus(d <-chan amqp.Delivery) amqp.Delivery {
 		return amqp.Delivery{}
 	}
 }
+
+// appFlags is a settable AppIntents.
+type appFlags struct {
+	mu   sync.Mutex
+	priv uint64
+}
+
+func (a *appFlags) get(context.Context) (uint64, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.priv, nil
+}
+
+func (a *appFlags) set(m uint64) {
+	a.mu.Lock()
+	a.priv = m
+	a.mu.Unlock()
+}
+
+// Enabling a privileged intent in the Developer Portal needs no dgw
+// restart: the next registration asking for it re-reads the flags.
+func TestPortalEnableNoRestart(t *testing.T) {
+	app := &appFlags{}
+	h, f := intentHarness(t, 1, plenty, func(c *Config) { c.AppIntents, c.AppCheckMin = app.get, 100*time.Millisecond })
+	if r := h.register("m", "i1", map[string]any{"intents": []string{"GUILD_MEMBERS"}}); r.Code != CodeIntentNotAllowed {
+		t.Fatalf("before: %+v", r)
+	}
+	app.set(mask(t, "GUILD_MEMBERS"))
+	time.Sleep(150 * time.Millisecond)
+	if r := h.register("m", "i1", map[string]any{"intents": []string{"GUILD_MEMBERS"}}); r.Status != StatusPending {
+		t.Fatalf("after enabling: %+v", r)
+	}
+	waitFor(t, "the change", func() bool { return len(f.calls()) == 1 })
+}
+
+// An intent Discord refused is added once the Developer Portal enables it,
+// without restarting dgw or the bot.
+func TestRefusedIntentRetriedWhenEnabled(t *testing.T) {
+	app := &appFlags{}
+	h, f := intentHarness(t, 1, plenty, func(c *Config) {
+		c.Allowed = spec.Known()
+		c.AppIntents, c.AppRefresh = app.get, 300*time.Millisecond
+	})
+	members := mask(t, "GUILD_MEMBERS")
+	f.mu.Lock()
+	f.refuse = members
+	f.mu.Unlock()
+	h.register("m", "i1", map[string]any{"intents": []string{"GUILDS", "GUILD_MEMBERS"}})
+	waitFor(t, "the block", func() bool {
+		return len(h.do(map[string]any{"type": "heartbeat", "service": "m", "instanceId": "i1"}).BlockedIntents) == 1
+	})
+	f.mu.Lock()
+	f.refuse = 0
+	f.mu.Unlock()
+	app.set(members)
+	waitFor(t, "the intent to be added", func() bool {
+		r := h.do(map[string]any{"type": "heartbeat", "service": "m", "instanceId": "i1"})
+		return r.Status == StatusActive && len(r.BlockedIntents) == 0
+	})
+	if c := f.calls(); len(c) != 2 {
+		t.Fatalf("re-logins %+v", c)
+	}
+}
+
+// When the flags enable an intent but Discord still refuses it, retries
+// back off instead of spending a login every minute.
+func TestRefusedDespiteFlagsBacksOff(t *testing.T) {
+	members := mask(t, "GUILD_MEMBERS")
+	app := &appFlags{priv: members}
+	h, f := intentHarness(t, 1, plenty, func(c *Config) {
+		c.AppIntents, c.AppRefresh, c.BlockBackoffMax = app.get, 200*time.Millisecond, time.Hour
+	})
+	f.mu.Lock()
+	f.refuse = members
+	f.mu.Unlock()
+	h.register("m", "i1", map[string]any{"intents": []string{"GUILDS", "GUILD_MEMBERS"}})
+	waitFor(t, "two attempts", func() bool { return len(f.calls()) >= 2 })
+	first := time.Now()
+	// The waits double: 200ms, 400ms, 800ms, ... so 3 s hold at most 4 more.
+	time.Sleep(3 * time.Second)
+	if n := len(f.calls()); n > 6 {
+		t.Fatalf("%d attempts in %s", n, time.Since(first))
+	}
+}

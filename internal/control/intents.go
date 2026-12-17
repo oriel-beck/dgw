@@ -92,7 +92,11 @@ type outcome struct {
 
 // intentState is control's view of the intents; owned by the loop.
 type intentState struct {
-	blocked      uint64
+	blocked uint64
+	// After Discord refuses an intent the application flags enable, it is
+	// retried no sooner than unblockAfter; backoff doubles each time.
+	unblockAfter time.Time
+	backoff      time.Duration
 	lastGrow     time.Time // when the desired intents last grew
 	pendingSince time.Time // when a change first became necessary
 	changing     bool
@@ -147,15 +151,65 @@ func (s *Server) statusFor(r *Reply, want uint64) {
 	}
 }
 
+// allowed returns the intents registrations may ask for.
+func (s *Server) allowed() uint64 {
+	if s.cfg.Allowed != 0 {
+		return s.cfg.Allowed
+	}
+	return spec.Known()&^spec.Privileged() | s.appPriv
+}
+
+// Allowed returns the intents registrations may ask for now.
+func (s *Server) Allowed() uint64 { return s.allowed() }
+
+// refreshApp reads the application's privileged intents and unblocks
+// refused ones that are now enabled.
+func (s *Server) refreshApp(ctx context.Context) error {
+	if s.cfg.AppIntents == nil {
+		return nil
+	}
+	s.appChecked = s.now()
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	priv, err := s.cfg.AppIntents(cctx)
+	if err != nil {
+		return err
+	}
+	if priv != s.appPriv {
+		s.log.Info("the application's privileged intents changed", "enabled", intentNames(priv))
+	}
+	s.appPriv = priv
+	st := &s.intents
+	if retry := st.blocked & priv; retry != 0 && !s.now().Before(st.unblockAfter) {
+		st.blocked &^= retry
+		s.log.Info("the Developer Portal now enables refused intents; adding them", "intents", intentNames(retry))
+		s.noteDesired()
+	}
+	return nil
+}
+
+// recheckApp reads the application flags again if a registration would be
+// refused for privileged intents and they were not read recently.
+func (s *Server) recheckApp(ctx context.Context, want uint64) {
+	bad := (want&^s.allowed() | want&s.intents.blocked) & spec.Privileged()
+	if bad == 0 || s.cfg.AppIntents == nil || s.now().Sub(s.appChecked) < s.cfg.AppCheckMin {
+		return
+	}
+	if err := s.refreshApp(ctx); err != nil {
+		s.log.Warn("reading the application's privileged intents failed", "err", err)
+	}
+}
+
 // checkIntents decides whether a registration's intents may be used.
-func (s *Server) checkIntents(want uint64) *rejection {
-	if bad := want &^ s.cfg.Allowed; bad != 0 {
+func (s *Server) checkIntents(ctx context.Context, want uint64) *rejection {
+	s.recheckApp(ctx, want)
+	if bad := want &^ s.allowed(); bad != 0 {
 		rej := reject(CodeIntentNotAllowed, "not allowed (ALLOWED_INTENTS; privileged intents must be enabled in the Developer Portal)")
 		rej.missing = intentNames(bad)
 		return rej
 	}
 	if bad := want & s.intents.blocked; bad != 0 {
-		rej := reject(CodeIntentNotAllowed, "Discord refused these intents; enable them in the Developer Portal and restart dgw")
+		rej := reject(CodeIntentNotAllowed, "Discord refused these intents; enable them in the Developer Portal (dgw notices within a minute)")
 		rej.missing = intentNames(bad)
 		return rej
 	}
@@ -341,8 +395,16 @@ func (s *Server) finish(ctx context.Context, ch statusPublisher, o outcome) {
 	case o.blocked != 0:
 		st.blocked |= o.blocked
 		st.pendingSince = time.Time{}
-		s.log.Error("Discord refused intents; they are blocked until dgw restarts",
-			"blocked", intentNames(o.blocked), "err", o.err)
+		// If the flags already enable them, the gateway has not caught up
+		// with the Developer Portal: wait longer each time.
+		if o.blocked&s.appPriv != 0 {
+			st.backoff = min(max(2*st.backoff, s.cfg.AppRefresh), s.cfg.BlockBackoffMax)
+		} else {
+			st.backoff = 0
+		}
+		st.unblockAfter = s.now().Add(st.backoff)
+		s.log.Error("Discord refused intents; they are retried once the Developer Portal enables them",
+			"blocked", intentNames(o.blocked), "retry_after", st.backoff, "err", o.err)
 		s.announce(ctx, ch, "intents.blocked", map[string]any{"intents": intentNames(o.blocked), "reason": o.err.Error()})
 	default:
 		// Budget, or a shard failed: try again later.

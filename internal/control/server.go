@@ -25,7 +25,20 @@ type Config struct {
 	// Intents are always requested, registered or not (INTENTS).
 	Intents uint64
 	// Allowed are the intents registrations may ask for (ALLOWED_INTENTS).
+	// Zero: every normal intent plus the privileged ones AppIntents reports.
 	Allowed uint64
+	// AppIntents returns the privileged intents enabled for the
+	// application (its flags in GET /applications/@me). They are read
+	// again when a registration would be refused for one, at most every
+	// AppCheckMin (default 10s), and every AppRefresh (default 1m) while
+	// Discord has refused an intent, so enabling an intent in the
+	// Developer Portal needs no restart.
+	AppIntents  func(ctx context.Context) (uint64, error)
+	AppCheckMin time.Duration
+	AppRefresh  time.Duration
+	// BlockBackoffMax caps the wait before retrying an intent Discord
+	// refused although the application flags enable it. Default 1h.
+	BlockBackoffMax time.Duration
 	// Policy is auto (default), approve or locked (INTENT_POLICY).
 	Policy string
 	// Fleet changes the shards' intents and Budget reads Discord's login
@@ -68,6 +81,10 @@ type Server struct {
 	now      func() time.Time
 	intents  intentState
 	results  chan outcome
+	// appPriv are the privileged intents the application flags enable,
+	// read at appChecked.
+	appPriv    uint64
+	appChecked time.Time
 }
 
 // New loads the saved services.
@@ -102,8 +119,14 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if cfg.Policy != PolicyAuto && cfg.Policy != PolicyApprove && cfg.Policy != PolicyLocked {
 		return nil, fmt.Errorf("control: intent policy %q: want auto, approve or locked", cfg.Policy)
 	}
-	if cfg.Allowed == 0 {
-		cfg.Allowed = spec.Known() &^ spec.Privileged()
+	if cfg.AppCheckMin <= 0 {
+		cfg.AppCheckMin = 10 * time.Second
+	}
+	if cfg.AppRefresh <= 0 {
+		cfg.AppRefresh = time.Minute
+	}
+	if cfg.BlockBackoffMax <= 0 {
+		cfg.BlockBackoffMax = time.Hour
 	}
 	if cfg.Fleet != nil && cfg.Budget == nil {
 		return nil, errors.New("control: a Fleet needs a Budget")
@@ -139,6 +162,11 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 			continue
 		}
 		s.services[sv.Name] = sv
+	}
+	if cfg.AppIntents != nil {
+		if err := s.refreshApp(ctx); err != nil {
+			return nil, fmt.Errorf("control: reading the application's privileged intents: %w", err)
+		}
 	}
 	s.intents.lastDesired = s.desired()
 	return s, nil
@@ -231,6 +259,11 @@ func (s *Server) serve(ctx context.Context) (healthy bool, err error) {
 			return true, e
 		case <-tick.C:
 			s.expire(ctx)
+			if s.intents.blocked != 0 && s.now().Sub(s.appChecked) >= s.cfg.AppRefresh {
+				if err := s.refreshApp(ctx); err != nil {
+					s.log.Warn("reading the application's privileged intents failed", "err", err)
+				}
+			}
 			s.evaluate(ctx)
 		case o := <-s.results:
 			s.finish(ctx, ch, o)
@@ -293,7 +326,7 @@ func (s *Server) register(ctx context.Context, r Request) (Reply, *rejection) {
 	if rej != nil {
 		return Reply{}, rej
 	}
-	if rej := s.checkIntents(g.intents); rej != nil {
+	if rej := s.checkIntents(ctx, g.intents); rej != nil {
 		return Reply{}, rej
 	}
 	sv, exists := s.services[g.service]
