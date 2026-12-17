@@ -44,6 +44,16 @@ var migrations = []string{
 		data       BLOB    NOT NULL,
 		updated_at INTEGER NOT NULL
 	);`,
+	`CREATE TABLE cache_objects (
+		kind     TEXT    NOT NULL,
+		id       INTEGER NOT NULL,
+		guild_id INTEGER NOT NULL,
+		epoch    INTEGER NOT NULL,
+		seq      INTEGER NOT NULL,
+		data     BLOB    NOT NULL,
+		PRIMARY KEY (kind, id)
+	);
+	CREATE INDEX cache_objects_guild ON cache_objects (guild_id);`,
 }
 
 // OpenSQLite opens (and creates) the database file at path.
@@ -229,6 +239,70 @@ func (s *SQLite) SaveValue(ctx context.Context, key string, data []byte) error {
 		return fmt.Errorf("sqlite: save %s: %w", key, err)
 	}
 	return nil
+}
+
+// LoadCache implements Store.
+func (s *SQLite) LoadCache(ctx context.Context) ([]CacheRow, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT kind, guild_id, id, epoch, seq, data FROM cache_objects`)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: load cache: %w", err)
+	}
+	defer rows.Close()
+	var out []CacheRow
+	for rows.Next() {
+		var r CacheRow
+		var gid, id int64
+		if err := rows.Scan(&r.Kind, &gid, &id, &r.Epoch, &r.Seq, &r.Data); err != nil {
+			return nil, err
+		}
+		r.GuildID, r.ID = uint64(gid), uint64(id)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// SaveCache implements Store.
+func (s *SQLite) SaveCache(ctx context.Context, rows []CacheRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("sqlite: save cache: %w", err)
+	}
+	defer tx.Rollback()
+	up, err := tx.PrepareContext(ctx, `INSERT INTO cache_objects (kind, id, guild_id, epoch, seq, data)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT (kind, id) DO UPDATE SET
+			guild_id = excluded.guild_id, epoch = excluded.epoch, seq = excluded.seq, data = excluded.data`)
+	if err != nil {
+		return err
+	}
+	defer up.Close()
+	del, err := tx.PrepareContext(ctx, `DELETE FROM cache_objects WHERE kind = ? AND id = ?`)
+	if err != nil {
+		return err
+	}
+	defer del.Close()
+	delGuild, err := tx.PrepareContext(ctx, `DELETE FROM cache_objects WHERE guild_id = ?`)
+	if err != nil {
+		return err
+	}
+	defer delGuild.Close()
+	for _, r := range rows {
+		switch {
+		case r.Data != nil:
+			_, err = up.ExecContext(ctx, r.Kind, int64(r.ID), int64(r.GuildID), r.Epoch, r.Seq, r.Data)
+		case r.Kind == CacheGuild:
+			_, err = delGuild.ExecContext(ctx, int64(r.ID))
+		default:
+			_, err = del.ExecContext(ctx, r.Kind, int64(r.ID))
+		}
+		if err != nil {
+			return fmt.Errorf("sqlite: save cache %s %d: %w", r.Kind, r.ID, err)
+		}
+	}
+	return tx.Commit()
 }
 
 // Close implements Store.

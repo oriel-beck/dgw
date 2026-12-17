@@ -31,6 +31,28 @@ type Service struct {
 	UpdatedAt time.Time
 }
 
+// CacheRow is one object of the guild cache: a guild, channel, role or
+// active thread, with the position (epoch, seq) of the event that last
+// changed it.
+type CacheRow struct {
+	Kind    string // CacheGuild, CacheChannel, CacheRole or CacheThread
+	GuildID uint64
+	ID      uint64
+	Epoch   int64
+	Seq     int64
+	// Data is the object's JSON. Nil deletes the row; a deleted guild
+	// deletes every row of the guild.
+	Data []byte
+}
+
+// Cache row kinds.
+const (
+	CacheGuild   = "guild"
+	CacheChannel = "channel"
+	CacheRole    = "role"
+	CacheThread  = "thread"
+)
+
 // Store is the saved state.
 type Store interface {
 	// LoadShards returns every saved shard session.
@@ -54,5 +76,9 @@ type Store interface {
 	LoadValue(ctx context.Context, key string) (data []byte, ok bool, err error)
 	// SaveValue writes a small value.
 	SaveValue(ctx context.Context, key string, data []byte) error
+	// LoadCache returns every saved guild cache row.
+	LoadCache(ctx context.Context) ([]CacheRow, error)
+	// SaveCache writes the rows in one batch, in order (see CacheRow.Data).
+	SaveCache(ctx context.Context, rows []CacheRow) error
 	Close() error
 }

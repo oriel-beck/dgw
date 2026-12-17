@@ -16,6 +16,7 @@ func Run(t *testing.T, open func(t *testing.T) store.Store) {
 	t.Run("epochs", func(t *testing.T) { testEpochs(t, open(t)) })
 	t.Run("services", func(t *testing.T) { testServices(t, open(t)) })
 	t.Run("values", func(t *testing.T) { testValues(t, open(t)) })
+	t.Run("cache", func(t *testing.T) { testCache(t, open(t)) })
 }
 
 func testShards(t *testing.T, s store.Store) {
@@ -125,5 +126,46 @@ func testValues(t *testing.T, s store.Store) {
 	}
 	if got, ok, err := s.LoadValue(ctx, "k"); !ok || err != nil || string(got) != "two" {
 		t.Fatalf("got %q %v %v", got, ok, err)
+	}
+}
+
+func testCache(t *testing.T, s store.Store) {
+	ctx := context.Background()
+	defer s.Close()
+	const big = uint64(1) << 62 // snowflakes fit in int64
+	rows := []store.CacheRow{
+		{Kind: store.CacheGuild, GuildID: 1, ID: 1, Epoch: 5, Seq: 1, Data: []byte(`{"id":"1"}`)},
+		{Kind: store.CacheChannel, GuildID: 1, ID: 10, Epoch: 5, Seq: 2, Data: []byte(`{"id":"10"}`)},
+		{Kind: store.CacheRole, GuildID: 1, ID: 11, Epoch: 5, Seq: 3, Data: []byte(`{"id":"11"}`)},
+		{Kind: store.CacheGuild, GuildID: big, ID: big, Epoch: 5, Seq: 4, Data: []byte(`{}`)},
+		{Kind: store.CacheThread, GuildID: big, ID: big + 1, Epoch: 5, Seq: 5, Data: []byte(`{}`)},
+	}
+	if err := s.SaveCache(ctx, rows); err != nil {
+		t.Fatal(err)
+	}
+	// Update one, delete one, delete a whole guild.
+	if err := s.SaveCache(ctx, []store.CacheRow{
+		{Kind: store.CacheChannel, GuildID: 1, ID: 10, Epoch: 6, Seq: 1, Data: []byte(`{"id":"10","name":"x"}`)},
+		{Kind: store.CacheRole, GuildID: 1, ID: 11},
+		{Kind: store.CacheGuild, GuildID: big, ID: big},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.LoadCache(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[uint64]store.CacheRow{}
+	for _, r := range got {
+		byID[r.ID] = r
+	}
+	if len(got) != 2 {
+		t.Fatalf("rows: %+v", got)
+	}
+	if c := byID[10]; c.Epoch != 6 || c.Seq != 1 || string(c.Data) != `{"id":"10","name":"x"}` || c.GuildID != 1 || c.Kind != store.CacheChannel {
+		t.Fatalf("channel: %+v", c)
+	}
+	if g := byID[1]; g.Kind != store.CacheGuild || string(g.Data) != `{"id":"1"}` {
+		t.Fatalf("guild: %+v", g)
 	}
 }
