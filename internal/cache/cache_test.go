@@ -1,0 +1,190 @@
+package cache
+
+import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"sort"
+	"testing"
+
+	"github.com/oriel-beck/dgw/internal/store"
+)
+
+func names(t *testing.T, es []Entry) []string {
+	t.Helper()
+	var out []string
+	for _, e := range es {
+		var d struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(e.Data, &d); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, d.ID+":"+d.Name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func eq(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// guildID 4194304 is shard 1 of 2 (4194304 >> 22 = 1).
+const guildCreate = `{"id":"4194304","name":"g","member_count":3,
+	"channels":[{"id":"10","name":"general","type":0},{"id":"11","name":"voice","type":2}],
+	"roles":[{"id":"4194304","name":"@everyone"}],
+	"threads":[{"id":"20","name":"t","parent_id":"10","guild_id":"4194304","thread_metadata":{"archived":false}}],
+	"members":[{"user":{"id":"1"}}],"presences":[],"voice_states":[]}`
+
+func TestApply(t *testing.T) {
+	c := New(nil, nil)
+	pos := func(s int64) Pos { return Pos{7, s} }
+	c.Apply("GUILD_CREATE", json.RawMessage(guildCreate), pos(1))
+	g, ok := c.Guild(4194304)
+	if !ok {
+		t.Fatal("guild missing")
+	}
+	var base map[string]any
+	_ = json.Unmarshal(g.Guild.Data, &base)
+	if base["name"] != "g" || base["members"] != nil || base["channels"] != nil || g.Guild.Pos != pos(1) {
+		t.Fatalf("base: %s %v", g.Guild.Data, g.Guild.Pos)
+	}
+	if got := names(t, g.Channels); !eq(got, []string{"10:general", "11:voice"}) {
+		t.Fatalf("channels: %v", got)
+	}
+
+	c.Apply("CHANNEL_UPDATE", json.RawMessage(`{"id":"10","guild_id":"4194304","name":"chat"}`), pos(2))
+	c.Apply("CHANNEL_CREATE", json.RawMessage(`{"id":"12","guild_id":"4194304","name":"new"}`), pos(3))
+	c.Apply("CHANNEL_CREATE", json.RawMessage(`{"id":"99","name":"dm","type":1}`), pos(4))
+	c.Apply("GUILD_ROLE_CREATE", json.RawMessage(`{"guild_id":"4194304","role":{"id":"30","name":"mod"}}`), pos(5))
+	c.Apply("GUILD_ROLE_DELETE", json.RawMessage(`{"guild_id":"4194304","role_id":"4194304"}`), pos(6))
+	c.Apply("THREAD_CREATE", json.RawMessage(`{"id":"21","guild_id":"4194304","parent_id":"12","name":"t2"}`), pos(7))
+	c.Apply("GUILD_UPDATE", json.RawMessage(`{"id":"4194304","name":"renamed"}`), pos(8))
+	g, _ = c.Guild(4194304)
+	if got := names(t, g.Channels); !eq(got, []string{"10:chat", "11:voice", "12:new"}) {
+		t.Fatalf("channels: %v", got)
+	}
+	if got := names(t, g.Roles); !eq(got, []string{"30:mod"}) {
+		t.Fatalf("roles: %v", got)
+	}
+	if got := names(t, g.Threads); !eq(got, []string{"20:t", "21:t2"}) {
+		t.Fatalf("threads: %v", got)
+	}
+	if g.Guild.Pos != pos(8) || !json.Valid(g.Guild.Data) {
+		t.Fatalf("guild: %+v", g.Guild)
+	}
+	for _, ch := range g.Channels {
+		if names(t, []Entry{ch})[0] == "10:chat" && ch.Pos != pos(2) {
+			t.Fatalf("channel pos %v", ch.Pos)
+		}
+	}
+
+	// Deleting a channel drops its threads; archiving drops a thread.
+	c.Apply("CHANNEL_DELETE", json.RawMessage(`{"id":"12","guild_id":"4194304"}`), pos(9))
+	c.Apply("THREAD_UPDATE", json.RawMessage(`{"id":"20","guild_id":"4194304","parent_id":"10","thread_metadata":{"archived":true}}`), pos(10))
+	g, _ = c.Guild(4194304)
+	if len(g.Threads) != 0 || len(g.Channels) != 2 {
+		t.Fatalf("after deletes: %+v", g)
+	}
+
+	// A sync for channel 10 replaces its threads only.
+	c.Apply("THREAD_CREATE", json.RawMessage(`{"id":"22","guild_id":"4194304","parent_id":"11","name":"keep"}`), pos(11))
+	c.Apply("THREAD_LIST_SYNC", json.RawMessage(`{"guild_id":"4194304","channel_ids":["10"],
+		"threads":[{"id":"23","parent_id":"10","name":"synced"}]}`), pos(12))
+	g, _ = c.Guild(4194304)
+	if got := names(t, g.Threads); !eq(got, []string{"22:keep", "23:synced"}) {
+		t.Fatalf("threads after sync: %v", got)
+	}
+
+	c.Apply("GUILD_DELETE", json.RawMessage(`{"id":"4194304","unavailable":true}`), pos(13))
+	if g, ok := c.Guild(4194304); !ok || !g.Unavailable {
+		t.Fatalf("outage: %+v %v", g, ok)
+	}
+	c.Apply("GUILD_DELETE", json.RawMessage(`{"id":"4194304"}`), pos(14))
+	if _, ok := c.Guild(4194304); ok {
+		t.Fatal("left guild still cached")
+	}
+}
+
+func TestReady(t *testing.T) {
+	c := New(nil, nil)
+	for _, id := range []string{"4194304", "8388608", "12582912"} { // shards 1, 0, 1 of 2
+		c.Apply("GUILD_CREATE", json.RawMessage(`{"id":"`+id+`"}`), Pos{1, 1})
+	}
+	c.Ready(1, 2, json.RawMessage(`{"user":{"id":"5","username":"bot"},"application":{"id":"6"},
+		"guilds":[{"id":"4194304","unavailable":true}]}`))
+	if got := len(c.GuildIDs(nil)); got != 2 {
+		t.Fatalf("guilds: %v", c.GuildIDs(nil))
+	}
+	if _, ok := c.Guild(8388608); !ok {
+		t.Fatal("other shard's guild dropped")
+	}
+	if _, ok := c.Guild(12582912); ok {
+		t.Fatal("left guild kept")
+	}
+	var self struct {
+		User        struct{ Username string } `json:"user"`
+		Application struct{ ID string }       `json:"application"`
+	}
+	if err := json.Unmarshal(c.Self(), &self); err != nil || self.User.Username != "bot" || self.Application.ID != "6" {
+		t.Fatalf("self: %s %v", c.Self(), err)
+	}
+}
+
+func TestSaveAndLoad(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "s.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	c := New(st, nil)
+	c.Ready(0, 1, json.RawMessage(`{"user":{"id":"5"},"application":{"id":"6"},"guilds":[]}`))
+	c.Apply("GUILD_CREATE", json.RawMessage(guildCreate), Pos{1, 1})
+	c.Apply("GUILD_CREATE", json.RawMessage(`{"id":"8388608","channels":[{"id":"40","name":"x"}]}`), Pos{1, 2})
+	if err := c.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Single-row changes after the first save.
+	c.Apply("CHANNEL_UPDATE", json.RawMessage(`{"id":"10","guild_id":"4194304","name":"chat"}`), Pos{1, 3})
+	c.Apply("GUILD_ROLE_DELETE", json.RawMessage(`{"guild_id":"4194304","role_id":"4194304"}`), Pos{1, 4})
+	c.Apply("GUILD_DELETE", json.RawMessage(`{"id":"8388608"}`), Pos{1, 5})
+	if err := c.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	d := New(st, nil)
+	if err := d.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	want, _ := c.Guild(4194304)
+	got, ok := d.Guild(4194304)
+	if !ok {
+		t.Fatal("not loaded")
+	}
+	if !eq(names(t, got.Channels), names(t, want.Channels)) || len(got.Roles) != 0 ||
+		!eq(names(t, got.Threads), names(t, want.Threads)) || string(got.Guild.Data) != string(want.Guild.Data) {
+		t.Fatalf("loaded %+v, want %+v", got, want)
+	}
+	for _, ch := range got.Channels {
+		if names(t, []Entry{ch})[0] == "10:chat" && ch.Pos != (Pos{1, 3}) {
+			t.Fatalf("pos %v", ch.Pos)
+		}
+	}
+	if _, ok := d.Guild(8388608); ok {
+		t.Fatal("deleted guild loaded")
+	}
+	if string(d.Self()) != string(c.Self()) {
+		t.Fatalf("self %s", d.Self())
+	}
+}
