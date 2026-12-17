@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/oriel-beck/dgw/spec"
 )
@@ -21,6 +22,8 @@ const (
 	TypeRegister   = "register"
 	TypeHeartbeat  = "heartbeat"
 	TypeUnregister = "unregister"
+	// TypeCommand sends a gateway command (opcode 3 or 8).
+	TypeCommand = "command"
 )
 
 // Reply statuses.
@@ -30,6 +33,8 @@ const (
 	StatusApprovalNeeded = "approval_needed"
 	StatusRejected       = "rejected"
 	StatusRemoved        = "removed"
+	// StatusOK answers a command that was sent.
+	StatusOK = "ok"
 )
 
 // Rejection codes.
@@ -42,6 +47,11 @@ const (
 	// not know (it expired, or the service was removed). The instance
 	// registers again.
 	CodeUnknownInstance = "UNKNOWN_INSTANCE"
+	// CodeRateLimited: the shard has sent CommandsPerMinute commands in the
+	// last minute. RetryAfterMs says when to retry.
+	CodeRateLimited = "RATE_LIMITED"
+	// CodeNotConnected: the shard's session is not connected right now.
+	CodeNotConnected = "SHARD_NOT_CONNECTED"
 )
 
 // Modes and orderings.
@@ -68,6 +78,9 @@ type Request struct {
 	Partitions    int             `json:"partitions,omitempty"`
 	Queue         *QueueOptions   `json:"queue,omitempty"`
 	RemoveService bool            `json:"removeService,omitempty"`
+	// Op and D are a command's opcode and payload.
+	Op int             `json:"op,omitempty"`
+	D  json.RawMessage `json:"d,omitempty"`
 }
 
 // QueueOptions change a service's queue limits.
@@ -99,13 +112,20 @@ type Reply struct {
 	// it (REST_PROXY_SECRET unset). Instances send "Authorization: Bot
 	// <secret>".
 	RestSecret string `json:"restSecret,omitempty"`
+	// Nonce is the nonce dgw gave a request guild members command. Its
+	// chunks follow on the reply queue with the same correlation ID and
+	// type GUILD_MEMBERS_CHUNK.
+	Nonce string `json:"nonce,omitempty"`
+	// RetryAfterMs comes with RATE_LIMITED.
+	RetryAfterMs int64 `json:"retryAfterMs,omitempty"`
 }
 
 // rejection is a request control refuses.
 type rejection struct {
-	code    string
-	msg     string
-	missing []string
+	code       string
+	msg        string
+	missing    []string
+	retryAfter time.Duration
 }
 
 func (r *rejection) Error() string { return r.code + ": " + r.msg }
@@ -116,7 +136,8 @@ func reject(code, format string, args ...any) *rejection {
 
 func (r *rejection) reply() Reply {
 	return Reply{Status: StatusRejected, Code: r.code, Message: r.msg, Queues: []string{},
-		Partitions: []int{}, MissingIntents: orEmpty(r.missing), BlockedIntents: []string{}}
+		Partitions: []int{}, MissingIntents: orEmpty(r.missing), BlockedIntents: []string{},
+		RetryAfterMs: r.retryAfter.Milliseconds()}
 }
 
 func orEmpty[T any](s []T) []T {
@@ -155,7 +176,7 @@ func decode(body []byte) (Request, *rejection) {
 		return r, reject(CodeBadRequest, "protocol version %d is not supported; use %d", r.V, Version)
 	}
 	switch r.Type {
-	case TypeRegister, TypeHeartbeat, TypeUnregister:
+	case TypeRegister, TypeHeartbeat, TypeUnregister, TypeCommand:
 	default:
 		return r, reject(CodeBadRequest, "unknown request type %q", r.Type)
 	}

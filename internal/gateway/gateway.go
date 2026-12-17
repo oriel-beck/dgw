@@ -149,7 +149,7 @@ func Run(ctx context.Context, cfg Config) error {
 	names := broker.Names{Namespace: cfg.Namespace}
 	shards := make([]*shard.Shard, count)
 	ccfg := control.Config{AMQPURL: cfg.AMQPURL, Names: names, Store: cfg.Store, Intents: cfg.Intents,
-		Allowed: cfg.AllowedIntents, Policy: cfg.IntentPolicy, Fleet: fleet(shards),
+		Allowed: cfg.AllowedIntents, Policy: cfg.IntentPolicy, Fleet: fleet(shards), Commands: fleet(shards),
 		AppIntents: func(ctx context.Context) (uint64, error) {
 			app, err := api.Application(ctx)
 			if err != nil {
@@ -208,7 +208,7 @@ func Run(ctx context.Context, cfg Config) error {
 			SaveNew: func(ctx context.Context, st store.ShardState) error {
 				return cfg.Store.SaveShards(ctx, []store.ShardState{st})
 			},
-			Session: cfg.Session, Logger: log, State: state,
+			Session: cfg.Session, Logger: log, State: state, OnChunk: ctl.OnChunk,
 		}
 		if cfg.Shard != nil {
 			cfg.Shard(&scfg)
@@ -352,6 +352,12 @@ func (f fleet) ShardIntents() []uint64 {
 
 func (f fleet) Handover(ctx context.Context, id int, intents uint64) error {
 	return f[id].Handover(ctx, intents)
+}
+
+func (f fleet) Shards() int { return len(f) }
+
+func (f fleet) Send(ctx context.Context, id, op int, d json.RawMessage) error {
+	return f[id].Send(ctx, op, d)
 }
 
 // loginBudget tracks Discord's login budget between reads of

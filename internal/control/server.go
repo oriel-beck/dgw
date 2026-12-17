@@ -67,7 +67,10 @@ type Config struct {
 	ShardsReady func() (ready, total int)
 	// RestURL is the REST proxy's base URL, passed to instances. RestSecret,
 	// if set, is passed too (only for a secret dgw generated itself).
-	RestURL, RestSecret    string
+	RestURL, RestSecret string
+	// Commands sends gateway commands. Without it, command requests are
+	// refused.
+	Commands               Commander
 	MinBackoff, MaxBackoff time.Duration
 	ConnectionName         string
 	Logger                 *slog.Logger
@@ -86,6 +89,8 @@ type Server struct {
 	// read at appChecked.
 	appPriv    uint64
 	appChecked time.Time
+	limiter    commandLimiter
+	chunks     *chunkRouter
 }
 
 // New loads the saved services.
@@ -151,7 +156,8 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		cfg.Logger = slog.Default()
 	}
 	s := &Server{cfg: cfg, log: cfg.Logger.With("component", "control"), services: map[string]*service{}, now: time.Now,
-		results: make(chan outcome, 1)}
+		results: make(chan outcome, 1), limiter: commandLimiter{sent: map[int][]time.Time{}},
+		chunks: newChunkRouter(time.Now)}
 	saved, err := cfg.Store.LoadServices(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("control: load services: %w", err)
@@ -268,11 +274,21 @@ func (s *Server) serve(ctx context.Context) (healthy bool, err error) {
 			s.evaluate(ctx)
 		case o := <-s.results:
 			s.finish(ctx, ch, o)
+		case c := <-s.chunks.out:
+			pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err := ch.PublishWithContext(pctx, "", c.to.replyTo, false, false, amqp.Publishing{
+				ContentType: "application/json", CorrelationId: c.to.correlationID,
+				Type: "GUILD_MEMBERS_CHUNK", Body: c.data,
+			})
+			cancel()
+			if err != nil {
+				return true, err
+			}
 		case d, ok := <-reqs:
 			if !ok {
 				return true, errors.New("request channel closed")
 			}
-			reply := s.handle(ctx, d.Body)
+			reply := s.handle(ctx, d.Body, d.ReplyTo, d.CorrelationId)
 			if d.ReplyTo != "" {
 				if err := s.reply(ctx, ch, d, reply); err != nil {
 					return true, err
@@ -296,7 +312,7 @@ func (s *Server) reply(ctx context.Context, ch *amqp.Channel, d amqp.Delivery, r
 }
 
 // handle answers one request.
-func (s *Server) handle(ctx context.Context, body []byte) Reply {
+func (s *Server) handle(ctx context.Context, body []byte, replyTo, correlationID string) Reply {
 	r, rej := decode(body)
 	if rej != nil {
 		s.log.Info("request rejected", "code", rej.code, "err", rej.msg)
@@ -313,6 +329,8 @@ func (s *Server) handle(ctx context.Context, body []byte) Reply {
 		reply, err = s.heartbeat(r)
 	case TypeUnregister:
 		reply, err = s.unregister(ctx, r)
+	case TypeCommand:
+		reply, err = s.command(ctx, r, replyTo, correlationID)
 	}
 	if err != nil {
 		s.log.Info("request rejected", "type", r.Type, "service", r.Service, "instance", r.InstanceID, "code", err.code, "err", err.msg)
