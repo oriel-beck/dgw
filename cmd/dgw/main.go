@@ -1,8 +1,9 @@
 // Command dgw is a self-hosted Discord gateway that publishes events to
 // RabbitMQ.
 //
-//	dgw all       run every role in one process (standalone)
-//	dgw version   print the version
+//	dgw all                       run every role in one process (standalone)
+//	dgw intents status|approve    show or approve a pending intent change
+//	dgw version                   print the version
 package main
 
 import (
@@ -21,14 +22,19 @@ import (
 	"github.com/oriel-beck/dgw/internal/store"
 )
 
+// stdin is read for confirmations; tests replace it.
+var stdin io.Reader = os.Stdin
+
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
 
 const usage = `usage: dgw <command>
 
 commands:
-  all       run the gateway in one process (standalone)
-  version   print the version
+  all                     run the gateway in one process (standalone)
+  intents status          show the intents and any change waiting for approval
+  intents approve [--yes] approve the waiting change (shows its cost first)
+  version                 print the version
 
 Settings come from the environment. Required: DISCORD_TOKEN (or
 DISCORD_TOKEN_FILE) and AMQP_URL. Sessions are saved in SQLITE_PATH
@@ -40,6 +46,9 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "intents" {
+		return runIntents(args[1:], stdin, stdout, stderr)
+	}
 	if len(args) != 1 {
 		fmt.Fprint(stderr, usage)
 		return 2
