@@ -476,7 +476,7 @@ func (s *Server) save(ctx context.Context, sv *service) {
 func (s *Server) active(sv *service, id string) Reply {
 	r := Reply{Queues: []string{},
 		HeartbeatSeconds: max(1, int(s.cfg.HeartbeatInterval/time.Second)),
-		RestURL: s.cfg.RestURL, RestSecret: s.cfg.RestSecret}
+		RestURL:          s.cfg.RestURL, RestSecret: s.cfg.RestSecret}
 	if in := sv.Instances[id]; in != nil {
 		s.statusFor(&r, in.Intents)
 	}
