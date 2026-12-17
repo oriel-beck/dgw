@@ -63,6 +63,10 @@ type Config struct {
 	// ApplicationID and BotUserID identify the bot. Defaults 1000 and 1001.
 	ApplicationID uint64
 	BotUserID     uint64
+	// Latency, if set, delays every payload sent on a session's connection
+	// by the returned duration, keeping their order. It is called once per
+	// identify or resume.
+	Latency func(sessionID string, shardID int) time.Duration
 	// Guilds the bot is in. Each is sent as GUILD_CREATE after READY to the
 	// shard that owns it.
 	Guilds []Guild

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -198,5 +199,39 @@ func TestCommandsRecorded(t *testing.T) {
 	cmds := s.Commands()
 	if len(cmds) != 2 || cmds[0].Op != 3 || cmds[1].Op != 8 || cmds[1].SessionID != ready.SessionID {
 		t.Fatalf("commands %+v", cmds)
+	}
+}
+
+// Latency delays one session's payloads without reordering them.
+func TestLatency(t *testing.T) {
+	var n atomic.Int32
+	s := New(Config{IdentifyInterval: time.Millisecond, Latency: func(string, int) time.Duration {
+		if n.Add(1) == 1 {
+			return 300 * time.Millisecond // the first session is slow
+		}
+		return 0
+	}})
+	defer s.Close()
+	slow, _ := login(t, s, false, mask(t, "GUILD_MESSAGES"))
+	fast, _ := login(t, s, false, mask(t, "GUILD_MESSAGES"))
+	start := time.Now()
+	for _, id := range []string{"1", "2", "3"} {
+		s.Dispatch(Event{Name: "MESSAGE_CREATE", GuildID: guildOnShard(0, 1), Data: msg(id)})
+	}
+	for _, id := range []string{"1", "2", "3"} {
+		if p := fast.nextDispatch(); !jsonHas(p.D, "id", id) {
+			t.Fatalf("fast got %s", p.Raw)
+		}
+	}
+	if d := time.Since(start); d > 200*time.Millisecond {
+		t.Fatalf("fast session took %v", d)
+	}
+	for _, id := range []string{"1", "2", "3"} {
+		if p := slow.nextDispatch(); !jsonHas(p.D, "id", id) {
+			t.Fatalf("slow got %s", p.Raw)
+		}
+	}
+	if d := time.Since(start); d < 300*time.Millisecond {
+		t.Fatalf("slow session took only %v", d)
 	}
 }

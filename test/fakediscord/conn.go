@@ -21,6 +21,7 @@ import (
 // outItem is one entry in a connection's write queue: a payload, or a close.
 type outItem struct {
 	payload []byte
+	at      time.Time // when it was queued
 	close   bool
 	code    int // 0 with close = drop without a close frame
 	reason  string
@@ -42,6 +43,7 @@ type conn struct {
 	lastBeat     atomic.Int64 // unix nanos
 
 	session *session    // guarded by Server.mu
+	latency atomic.Int64 // delivery delay in nanoseconds (Config.Latency)
 	sends   []time.Time // read loop only
 }
 
@@ -105,7 +107,7 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 // is dropped.
 func (c *conn) enqueue(p []byte) {
 	select {
-	case c.out <- outItem{payload: p}:
+	case c.out <- outItem{payload: p, at: time.Now()}:
 	default:
 		c.serverClosed.Store(true)
 		c.ws.CloseNow()
@@ -148,6 +150,14 @@ func (c *conn) writer() {
 				go c.ws.Close(websocket.StatusCode(it.code), it.reason)
 			})
 			return
+		}
+		if d := time.Duration(c.latency.Load()); d > 0 {
+			// Payloads keep their order: each waits for the ones before.
+			select {
+			case <-time.After(time.Until(it.at.Add(d))):
+			case <-c.done:
+				return
+			}
 		}
 		typ, data := websocket.MessageText, it.payload
 		if enc != nil {
@@ -333,6 +343,7 @@ func (c *conn) identify(raw json.RawMessage) {
 	ss := &session{id: newSessionID(), shardID: shardID, shardCount: shardCount, intents: *d.Intents, conn: c}
 	s.sessions[ss.id] = ss
 	c.session = ss
+	c.setLatency(ss)
 
 	var unavailable []map[string]any
 	var mine []Guild
@@ -424,6 +435,7 @@ func (c *conn) resume(raw json.RawMessage) {
 	}
 	ss.conn = c
 	c.session = ss
+	c.setLatency(ss)
 	s.stats.Resumes++
 	if !c.onResume {
 		s.stats.ResumesOffURL++
@@ -434,4 +446,11 @@ func (c *conn) resume(raw json.RawMessage) {
 		}
 	}
 	s.deliverLocked(ss, "RESUMED", []byte(`{}`))
+}
+
+// setLatency applies Config.Latency to the connection. Server.mu is held.
+func (c *conn) setLatency(ss *session) {
+	if f := c.s.cfg.Latency; f != nil {
+		c.latency.Store(int64(f(ss.id, ss.shardID)))
+	}
 }
