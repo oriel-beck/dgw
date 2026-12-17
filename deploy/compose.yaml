@@ -1,0 +1,61 @@
+# Standalone dgw: RabbitMQ and dgw, plus the echo bot with --profile echo.
+#
+#   cp deploy/.env.example deploy/.env      # then put your bot token in it
+#   docker compose -f deploy/compose.yaml up -d
+#   docker compose -f deploy/compose.yaml --profile echo up -d   # with the echo bot
+#
+# Bots on this compose network connect to amqp://dgw:${RABBITMQ_PASSWORD}@rabbitmq:5672/;
+# dgw sends them the REST proxy's URL and secret when they register.
+name: dgw
+
+services:
+  rabbitmq:
+    image: rabbitmq:4.4.2-alpine
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: dgw
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-dgw}
+    volumes:
+      - rabbitmq:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 6
+      start_period: 30s
+
+  dgw:
+    build:
+      context: ..
+    image: dgw:local
+    restart: unless-stopped
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      DISCORD_TOKEN: ${DISCORD_TOKEN:?put DISCORD_TOKEN in deploy/.env}
+      AMQP_URL: amqp://dgw:${RABBITMQ_PASSWORD:-dgw}@rabbitmq:5672/
+      REST_URL: http://dgw:8833/api/v10
+    volumes:
+      - dgw:/data
+    # Health, readiness and Prometheus metrics: /healthz, /readyz, /metrics
+    # on port 8833 (no secret). Uncomment to reach them from the host:
+    # ports:
+    #   - "127.0.0.1:8833:8833"
+
+  echo:
+    profiles: [echo]
+    build:
+      context: ..
+      dockerfile: examples/echo/Dockerfile
+    image: dgw-echo:local
+    restart: unless-stopped
+    depends_on:
+      dgw:
+        condition: service_started
+    environment:
+      AMQP_URL: amqp://dgw:${RABBITMQ_PASSWORD:-dgw}@rabbitmq:5672/
+
+volumes:
+  rabbitmq:
+  dgw:
