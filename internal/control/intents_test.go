@@ -100,7 +100,7 @@ func TestActiveIntentsNoChange(t *testing.T) {
 // The milestone 6 check: 20 registrations within a second cause one
 // change (one login per shard).
 func TestRegistrationsBatched(t *testing.T) {
-	h, f := intentHarness(t, 2, plenty, func(c *Config) { c.ChangeDelay, c.ChangeDelayMax = time.Second, 3 * time.Second })
+	h, f := intentHarness(t, 2, plenty, func(c *Config) { c.ChangeDelay, c.ChangeDelayMax = time.Second, 3*time.Second })
 	names := []string{"GUILD_MESSAGES", "DIRECT_MESSAGES", "GUILD_MESSAGE_REACTIONS", "GUILD_MODERATION"}
 	// The services exist already (creating one takes a while); their new
 	// instances ask for more intents.
