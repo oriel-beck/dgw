@@ -54,3 +54,6 @@ gofmt -l . && go vet ./...
 ```
 
 Integration tests that need RabbitMQ/PostgreSQL use testcontainers (Docker).
+The end-to-end tests in `test/e2e` also run TypeScript client processes:
+they need Node.js >= 22.18 and `npm ci` in `clients/typescript` (they skip
+otherwise). Client checks: `npm run typecheck && npm test` there.
