@@ -61,6 +61,7 @@ func (s *Session) connect() (healthy bool, err error) {
 
 	c := &wsConn{s: s, ws: ws}
 	defer c.finish()
+	defer s.live.CompareAndSwap(c, nil)
 
 	// On a stop, close with the chosen code; Read then returns.
 	go func() {
@@ -172,8 +173,10 @@ func (c *wsConn) run(ctx context.Context, rs ResumeState, resuming bool) (health
 					return healthy, err
 				}
 				healthy = true
+				s.live.Store(c)
 			case "RESUMED":
 				healthy = true
+				s.live.Store(c)
 				s.log.Info("session resumed", "session", c.sessionID, "seq", env.Seq)
 				s.state(State{Kind: StateResumed, SessionID: c.sessionID, ResumeURL: rs.ResumeURL, Intents: rs.Intents, Seq: env.Seq})
 			}

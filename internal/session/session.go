@@ -10,6 +10,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -202,6 +203,8 @@ type Session struct {
 	stopCode int
 
 	lastSeq atomic.Int64
+	// live is the connection while it is logged in or resumed.
+	live    atomic.Pointer[wsConn]
 	stop    chan struct{}
 	stopped sync.Once
 }
@@ -236,6 +239,23 @@ func (s *Session) State() ResumeState {
 
 // QueuedBytes returns the size of the events waiting for the handler.
 func (s *Session) QueuedBytes() int { return s.q.size() }
+
+// ErrNotConnected means the session has no live connection now.
+var ErrNotConnected = errors.New("session: not connected")
+
+// Send sends a command: opcode 3 (presence update) or 8 (request guild
+// members). Discord closes a connection that sends more than 120 payloads a
+// minute, heartbeats included: callers must limit commands.
+func (s *Session) Send(ctx context.Context, op int, d json.RawMessage) error {
+	if op != 3 && op != 8 {
+		return fmt.Errorf("session: opcode %d is not a command", op)
+	}
+	c := s.live.Load()
+	if c == nil {
+		return ErrNotConnected
+	}
+	return c.send(ctx, op, d)
+}
 
 // Close stops the session with the close code. ShutdownCode keeps it
 // resumable; 1000 ends it on Discord's side. Run then returns.

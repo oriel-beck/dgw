@@ -538,3 +538,32 @@ func TestRetriesFailedLogins(t *testing.T) {
 		t.Fatalf("stats %+v", st)
 	}
 }
+
+// Commands go out on the live connection; other opcodes and a session
+// without a connection are refused.
+func TestSend(t *testing.T) {
+	h := start(t, fakediscord.Config{Guilds: []fakediscord.Guild{{ID: 1 << 22, Members: 3}}}, nil)
+	h.waitState(StateReady)
+	if err := h.s.Send(context.Background(), 2, json.RawMessage(`{}`)); err == nil {
+		t.Fatal("opcode 2 sent")
+	}
+	if err := h.s.Send(context.Background(), 8, json.RawMessage(`{"guild_id":"4194304","query":"","limit":0,"nonce":"x"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if ev := h.nextEvent(); ev.Name != "GUILD_MEMBERS_CHUNK" {
+		t.Fatalf("got %s", ev.Name)
+	}
+	presence := json.RawMessage(`{"since":null,"activities":[],"status":"idle","afk":false}`)
+	if err := h.s.Send(context.Background(), 3, presence); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the commands", func() bool { return len(h.srv.Commands()) == 2 })
+	if c := h.srv.Commands()[1]; c.Op != 3 || string(c.Data) != string(presence) {
+		t.Fatalf("command %+v", c)
+	}
+	_ = h.srv.Disconnect(h.sessionID(), 4000)
+	h.waitState(StateDisconnected)
+	waitFor(t, "no live connection", func() bool {
+		return errors.Is(h.s.Send(context.Background(), 3, presence), ErrNotConnected)
+	})
+}
