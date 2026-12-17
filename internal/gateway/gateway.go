@@ -4,6 +4,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 	"github.com/oriel-beck/dgw/internal/session"
 	"github.com/oriel-beck/dgw/internal/shard"
 	"github.com/oriel-beck/dgw/internal/store"
+	"github.com/oriel-beck/dgw/spec"
 )
 
 // Config configures the gateway.
@@ -25,8 +27,14 @@ type Config struct {
 	APIURL    string
 	AMQPURL   string
 	Namespace string
-	// Intents for every shard. Fixed for now; registrations set them later.
+	// Intents are always requested, registered or not. Registrations add
+	// to them.
 	Intents uint64
+	// AllowedIntents limit registrations. Zero: every normal intent plus
+	// the privileged ones enabled for the application.
+	AllowedIntents uint64
+	// IntentPolicy is auto (default), approve or locked.
+	IntentPolicy string
 	// Shards overrides the shard count Discord recommends.
 	Shards int
 	// IdentifyInterval is the time between logins in one bucket. Default 5s.
@@ -79,6 +87,16 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("GET /gateway/bot: %w", err)
 	}
+	allowed := cfg.AllowedIntents
+	if allowed == 0 {
+		app, err := api.Application(ctx)
+		if err != nil {
+			return fmt.Errorf("GET /applications/@me: %w", err)
+		}
+		allowed = spec.Known()&^spec.Privileged() | app.PrivilegedIntents()
+	}
+	budget := &loginBudget{store: cfg.Store, log: log}
+	budget.set(gb.SessionStartLimit)
 	saved, err := cfg.Store.LoadShards(ctx)
 	if err != nil {
 		return fmt.Errorf("load saved sessions: %w", err)
@@ -97,6 +115,18 @@ func Run(ctx context.Context, cfg Config) error {
 	names := broker.Names{Namespace: cfg.Namespace}
 	shards := make([]*shard.Shard, count)
 	ccfg := control.Config{AMQPURL: cfg.AMQPURL, Names: names, Store: cfg.Store, Intents: cfg.Intents,
+		Allowed: allowed, Policy: cfg.IntentPolicy, Fleet: fleet(shards),
+		IdentifyInterval: cfg.IdentifyInterval,
+		Budget: func(ctx context.Context) (control.Budget, error) {
+			gb, err := api.GatewayBot(ctx)
+			if err != nil {
+				return control.Budget{}, err
+			}
+			budget.set(gb.SessionStartLimit)
+			l := gb.SessionStartLimit
+			return control.Budget{Total: l.Total, Remaining: l.Remaining,
+				ResetAfter: time.Duration(l.ResetAfter) * time.Millisecond, MaxConcurrency: l.MaxConcurrency}, nil
+		},
 		ShardsReady: func() (int, int) {
 			n := 0
 			for _, sh := range shards {
@@ -115,6 +145,15 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	pub := broker.NewPublisher(broker.PublisherConfig{URL: cfg.AMQPURL, Names: names, MaxPendingBytes: cfg.MaxPendingBytes, Logger: log})
 	limiter := NewIdentifyLimiter(gb.SessionStartLimit.MaxConcurrency, cfg.IdentifyInterval)
+	waitIdentify := func(ctx context.Context, shardID int) error {
+		if err := limiter.Wait(ctx, shardID); err != nil {
+			return err
+		}
+		budget.spend(ctx)
+		return nil
+	}
+	firstIntents := ctl.Desired()
+	log.Info("intents", "first_login", spec.Names(firstIntents), "allowed", spec.Names(allowed))
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -122,8 +161,8 @@ func Run(ctx context.Context, cfg Config) error {
 	var wg sync.WaitGroup
 	for id := 0; id < count; id++ {
 		sh := shard.New(shard.Config{
-			ID: id, Count: count, Token: cfg.Token, GatewayURL: gb.URL, Intents: cfg.Intents,
-			Names: names, Publisher: pub, WaitIdentify: limiter.Wait,
+			ID: id, Count: count, Token: cfg.Token, GatewayURL: gb.URL, Intents: firstIntents,
+			Names: names, Publisher: pub, WaitIdentify: waitIdentify,
 			Saved: savedByID[id], NextEpoch: cfg.Store.NextEpoch, QueueBytes: cfg.QueueBytes,
 			SaveNew: func(ctx context.Context, st store.ShardState) error {
 				return cfg.Store.SaveShards(ctx, []store.ShardState{st})
@@ -241,4 +280,52 @@ func (s *saver) save(ctx context.Context) error {
 		s.last[st.ShardID] = st
 	}
 	return nil
+}
+
+// fleet lets control change the shards' intents.
+type fleet []*shard.Shard
+
+func (f fleet) ShardIntents() []uint64 {
+	out := make([]uint64, len(f))
+	for i, sh := range f {
+		out[i] = sh.Intents()
+	}
+	return out
+}
+
+func (f fleet) Relogin(ctx context.Context, id int, intents, fallback uint64) error {
+	return f[id].Relogin(ctx, intents, fallback)
+}
+
+// loginBudget tracks Discord's login budget between reads of
+// GET /gateway/bot and saves it on every login.
+type loginBudget struct {
+	mu    sync.Mutex
+	store store.Store
+	log   *slog.Logger
+	limit discord.SessionStartLimit
+	at    time.Time
+}
+
+func (b *loginBudget) set(l discord.SessionStartLimit) {
+	b.mu.Lock()
+	b.limit, b.at = l, time.Now()
+	b.mu.Unlock()
+}
+
+// spend counts one login and saves the budget.
+func (b *loginBudget) spend(ctx context.Context) {
+	b.mu.Lock()
+	b.limit.Remaining--
+	data, _ := json.Marshal(map[string]any{"total": b.limit.Total, "remaining": b.limit.Remaining,
+		"resetAt":        b.at.Add(time.Duration(b.limit.ResetAfter) * time.Millisecond).UnixMilli(),
+		"maxConcurrency": b.limit.MaxConcurrency})
+	remaining := b.limit.Remaining
+	b.mu.Unlock()
+	if err := b.store.SaveValue(ctx, "login_budget", data); err != nil {
+		b.log.Warn("saving the login budget failed", "err", err)
+	}
+	if remaining < 100 {
+		b.log.Warn("few logins left today", "remaining", remaining)
+	}
 }

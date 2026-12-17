@@ -3,8 +3,10 @@ package discord
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
+	"github.com/oriel-beck/dgw/spec"
 	"github.com/oriel-beck/dgw/test/fakediscord"
 )
 
@@ -31,5 +33,21 @@ func TestClient(t *testing.T) {
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) || apiErr.Status != 401 {
 		t.Fatalf("err %v", err)
+	}
+}
+
+func TestPrivilegedIntents(t *testing.T) {
+	for _, tc := range []struct {
+		flags uint64
+		want  []string
+	}{
+		{0, nil},
+		{FlagGatewayGuildMembersLimited | FlagGatewayMessageContent, []string{"GUILD_MEMBERS", "MESSAGE_CONTENT"}},
+		{FlagGatewayPresence, []string{"GUILD_PRESENCES"}},
+	} {
+		got := spec.Names(Application{Flags: tc.flags}.PrivilegedIntents())
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("flags %b: %v, want %v", tc.flags, got, tc.want)
+		}
 	}
 }

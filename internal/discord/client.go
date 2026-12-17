@@ -105,3 +105,33 @@ func (c *Client) get(ctx context.Context, path string, out any) error {
 	}
 	return nil
 }
+
+// Application flags that enable privileged intents (GATEWAY_*; the
+// _LIMITED variants are for unverified bots under 100 servers).
+const (
+	FlagGatewayPresence              = 1 << 12
+	FlagGatewayPresenceLimited       = 1 << 13
+	FlagGatewayGuildMembers          = 1 << 14
+	FlagGatewayGuildMembersLimited   = 1 << 15
+	FlagGatewayMessageContent        = 1 << 18
+	FlagGatewayMessageContentLimited = 1 << 19
+	intentGuildMembers               = 1 << 1
+	intentGuildPresences             = 1 << 8
+	intentMessageContent             = 1 << 15
+)
+
+// PrivilegedIntents returns the privileged intents the application flags
+// enable.
+func (a Application) PrivilegedIntents() uint64 {
+	var m uint64
+	if a.Flags&(FlagGatewayPresence|FlagGatewayPresenceLimited) != 0 {
+		m |= intentGuildPresences
+	}
+	if a.Flags&(FlagGatewayGuildMembers|FlagGatewayGuildMembersLimited) != 0 {
+		m |= intentGuildMembers
+	}
+	if a.Flags&(FlagGatewayMessageContent|FlagGatewayMessageContentLimited) != 0 {
+		m |= intentMessageContent
+	}
+	return m
+}
