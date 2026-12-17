@@ -1,0 +1,271 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	amqp "github.com/rabbitmq/amqp091-go"
+
+	"github.com/oriel-beck/dgw/internal/broker"
+	"github.com/oriel-beck/dgw/internal/session"
+	"github.com/oriel-beck/dgw/internal/testutil"
+	"github.com/oriel-beck/dgw/spec"
+	"github.com/oriel-beck/dgw/test/fakediscord"
+)
+
+var rabbit *testutil.Rabbit
+
+func TestMain(m *testing.M) { testutil.RunWithRabbit(m, &rabbit) }
+
+func logger() *slog.Logger {
+	if os.Getenv("DGW_TEST_LOG") != "" {
+		return slog.New(slog.NewTextHandler(os.Stderr, nil))
+	}
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+// env is a running gateway against a fake Discord, with a queue bound to
+// every event.
+type env struct {
+	t    *testing.T
+	srv  *fakediscord.Server
+	msgs <-chan amqp.Delivery
+	ch   *amqp.Channel
+	done chan error
+}
+
+func startGateway(t *testing.T, ns string, fcfg fakediscord.Config, intents ...string) *env {
+	t.Helper()
+	testutil.NeedRabbit(t, rabbit)
+	if fcfg.HeartbeatInterval == 0 {
+		fcfg.HeartbeatInterval = 200 * time.Millisecond
+	}
+	srv := fakediscord.New(fcfg)
+	t.Cleanup(srv.Close)
+
+	conn, err := amqp.Dial(rabbit.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := broker.Names{Namespace: ns}
+	if err := broker.DeclareExchanges(ch, names); err != nil {
+		t.Fatal(err)
+	}
+	q := ns + ".test"
+	if _, err := ch.QueueDeclare(q, true, false, false, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := ch.QueueBind(q, "#", names.Events(), false, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	mask, err := spec.ParseNames(intents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	e := &env{t: t, srv: srv, ch: ch, done: make(chan error, 1)}
+	go func() {
+		e.done <- Run(ctx, Config{
+			Token: srv.Token(), APIURL: srv.URL() + "/api/v10", AMQPURL: rabbit.URL, Namespace: ns,
+			Intents: mask, IdentifyInterval: 10 * time.Millisecond, Logger: logger(),
+			Session: func(c *session.Config) { c.MinBackoff = 20 * time.Millisecond },
+		})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-e.done:
+		case <-time.After(20 * time.Second):
+			t.Error("gateway did not stop")
+		}
+	})
+	waitFor(t, "sessions", func() bool {
+		n := 0
+		for _, s := range srv.Sessions() {
+			if s.Connected {
+				n++
+			}
+		}
+		return n == max(fcfg.Shards, 1)
+	})
+	e.consume(q)
+	return e
+}
+
+func (e *env) consume(q string) {
+	msgs, err := e.ch.Consume(q, "", false, false, false, false, nil)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.msgs = msgs
+}
+
+func (e *env) next() amqp.Delivery {
+	e.t.Helper()
+	select {
+	case d := <-e.msgs:
+		_ = d.Ack(false)
+		return d
+	case <-time.After(15 * time.Second):
+		e.t.Fatal("no message")
+	}
+	return amqp.Delivery{}
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// The milestone 3 check: guild, direct-message and global events arrive
+// under the right routing keys, with their properties.
+func TestRoutingKeysEndToEnd(t *testing.T) {
+	e := startGateway(t, "e2e", fakediscord.Config{},
+		"GUILDS", "GUILD_MESSAGES", "DIRECT_MESSAGES", "MESSAGE_CONTENT")
+	sid := e.srv.Sessions()[0].ID
+
+	const guild = "81384788765712384"     // slot 2
+	const dmChannel = "41771983423143937" // slot 38
+	cases := []struct {
+		ev      fakediscord.Event
+		wantKey string
+	}{
+		{fakediscord.Event{Name: "MESSAGE_CREATE", GuildID: 81384788765712384,
+			Data: json.RawMessage(`{"id":"10","guild_id":"` + guild + `","channel_id":"5","content":"guild"}`)},
+			"MESSAGE_CREATE.guild.2." + guild},
+		{fakediscord.Event{Name: "MESSAGE_CREATE", Scope: spec.ScopeDM,
+			Data: json.RawMessage(`{"id":"11","channel_id":"` + dmChannel + `","content":"dm"}`)},
+			"MESSAGE_CREATE.dm.38." + dmChannel},
+		{fakediscord.Event{Name: "GUILD_UPDATE", GuildID: 81384788765712384,
+			Data: json.RawMessage(`{"id":"` + guild + `","name":"renamed"}`)},
+			"GUILD_UPDATE.guild.2." + guild},
+		{fakediscord.Event{Name: "USER_UPDATE",
+			Data: json.RawMessage(`{"id":"1001","username":"fakebot"}`)},
+			"USER_UPDATE.global.0.0"},
+		{fakediscord.Event{Name: "INTERACTION_CREATE", GuildID: 81384788765712384,
+			Data: json.RawMessage(`{"id":"12","guild_id":"` + guild + `","channel_id":"5","type":2}`)},
+			"INTERACTION_CREATE.guild.2." + guild},
+		{fakediscord.Event{Name: "SOME_FUTURE_EVENT",
+			Data: json.RawMessage(`{"x": [1, 2]}`)},
+			"SOME_FUTURE_EVENT.global.0.0"},
+	}
+	for i, c := range cases {
+		e.srv.Dispatch(c.ev)
+		d := e.next()
+		if d.RoutingKey != c.wantKey {
+			t.Errorf("%s: routing key %s, want %s", c.ev.Name, d.RoutingKey, c.wantKey)
+		}
+		if d.Exchange != "e2e.events" || d.Type != c.ev.Name || string(d.Body) != string(c.ev.Data.(json.RawMessage)) {
+			t.Errorf("%s: exchange %s type %s body %s", c.ev.Name, d.Exchange, d.Type, d.Body)
+		}
+		seq := i + 2 // READY is 1
+		if d.MessageId != fmt.Sprintf("%s:%d", sid, seq) || d.DeliveryMode != amqp.Persistent ||
+			d.ContentType != "application/json" || time.Since(d.Timestamp) > time.Minute {
+			t.Errorf("%s: properties %+v", c.ev.Name, d)
+		}
+		pos, _ := d.Headers["x-dgw-pos"].(string)
+		if d.Headers["x-dgw-v"] != int32(1) || d.Headers["x-dgw-shard"] != "0/1" || !strings.HasSuffix(pos, fmt.Sprintf("-%d", seq)) {
+			t.Errorf("%s: headers %v", c.ev.Name, d.Headers)
+		}
+	}
+}
+
+// With several shards each guild's events come from its own shard.
+func TestShardsPublish(t *testing.T) {
+	e := startGateway(t, "shards", fakediscord.Config{Shards: 4, MaxConcurrency: 4}, "GUILD_MESSAGES")
+	for shard := 0; shard < 4; shard++ {
+		gid := uint64(shard+4) << 22 // shard = (gid >> 22) % 4
+		e.srv.Dispatch(fakediscord.Event{Name: "MESSAGE_CREATE", GuildID: gid,
+			Data: map[string]any{"id": fmt.Sprint(shard), "guild_id": fmt.Sprint(gid)}})
+		d := e.next()
+		if want := fmt.Sprintf("%d/4", shard); d.Headers["x-dgw-shard"] != want {
+			t.Fatalf("guild on shard %d published by %v", shard, d.Headers["x-dgw-shard"])
+		}
+		if want := fmt.Sprintf("MESSAGE_CREATE.guild.%d.%d", (shard+4)%64, gid); d.RoutingKey != want {
+			t.Fatalf("key %s, want %s", d.RoutingKey, want)
+		}
+	}
+}
+
+// RabbitMQ closing the gateway's connection loses nothing: every event
+// arrives at least once.
+func TestBrokerReconnect(t *testing.T) {
+	e := startGateway(t, "reconnect", fakediscord.Config{}, "GUILD_MESSAGES")
+	// The test's own connection is closed too. Its consumer acks
+	// manually, so anything it had not acked goes back to the durable
+	// queue, which is read again afterwards.
+	const n = 400
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		for i := 0; i < n; i++ {
+			e.srv.Dispatch(fakediscord.Event{Name: "MESSAGE_CREATE", GuildID: 1 << 22,
+				Data: map[string]any{"id": fmt.Sprint(i), "guild_id": "4194304"}})
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	time.Sleep(time.Second)
+	rabbit.CloseConnections(t)
+	<-sent
+
+	conn, err := amqp.Dial(rabbit.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ch, _ := conn.Channel()
+	msgs, err := ch.Consume("reconnect.test", "", true, false, false, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	deadline := time.After(30 * time.Second)
+	for len(seen) < n {
+		select {
+		case d := <-msgs:
+			var m struct {
+				ID string `json:"id"`
+			}
+			_ = json.Unmarshal(d.Body, &m)
+			seen[m.ID] = true
+		case <-deadline:
+			t.Fatalf("got %d of %d events", len(seen), n)
+		}
+	}
+}
+
+// A refused session stops the gateway with Discord's error.
+func TestDisallowedIntentStops(t *testing.T) {
+	testutil.NeedRabbit(t, rabbit)
+	srv := fakediscord.New(fakediscord.Config{NoPrivileged: true})
+	defer srv.Close()
+	mask, _ := spec.ParseNames([]string{"GUILD_MEMBERS"})
+	err := Run(context.Background(), Config{
+		Token: srv.Token(), APIURL: srv.URL() + "/api/v10", AMQPURL: rabbit.URL, Namespace: "refused",
+		Intents: mask, Logger: logger(),
+	})
+	var ce *session.CloseError
+	if !errors.As(err, &ce) || ce.Code != 4014 {
+		t.Fatalf("Run returned %v", err)
+	}
+}
