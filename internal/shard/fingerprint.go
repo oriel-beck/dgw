@@ -16,8 +16,9 @@ import (
 //   - Interactions: the interaction ID.
 //   - Everything else: a hash of the name and the payload with sorted keys.
 //
-// Two different events may share a fingerprint (an embed update repeats a
-// message's ID and edited_timestamp); fpSet counts repeats for that.
+// Two different events may share a fingerprint (a reaction added, removed
+// and added again; an embed update repeating a message's ID and
+// edited_timestamp), so handovers count repeats.
 func fingerprint(name string, data []byte) string {
 	switch name {
 	case "MESSAGE_CREATE", "MESSAGE_UPDATE":
@@ -66,9 +67,8 @@ func canonical(data []byte) []byte {
 // fpSet counts fingerprints seen in a time window.
 type fpSet struct {
 	window time.Duration
-	counts map[string]int // occurrences not yet taken
-	taken  map[string]int // taken occurrences still in order
-	order  []fpEntry      // oldest first
+	counts map[string]int
+	order  []fpEntry // oldest first
 }
 
 type fpEntry struct {
@@ -77,45 +77,19 @@ type fpEntry struct {
 }
 
 func newFPSet(window time.Duration) *fpSet {
-	return &fpSet{window: window, counts: map[string]int{}, taken: map[string]int{}}
+	return &fpSet{window: window, counts: map[string]int{}}
 }
 
 // add records one occurrence and forgets those older than the window.
 func (s *fpSet) add(fp string, now time.Time) {
 	s.counts[fp]++
 	s.order = append(s.order, fpEntry{fp, now})
-	s.expire(now)
-}
-
-// take removes the oldest occurrence of fp and reports whether there was
-// one. The entry stays in order until it expires.
-func (s *fpSet) take(fp string) bool {
-	if s.counts[fp] == 0 {
-		return false
-	}
-	dec(s.counts, fp)
-	s.taken[fp]++
-	return true
-}
-
-func dec(m map[string]int, k string) {
-	if m[k]--; m[k] <= 0 {
-		delete(m, k)
-	}
-}
-
-func (s *fpSet) expire(now time.Time) {
-	if s.window <= 0 {
-		return
-	}
 	i := 0
 	for ; i < len(s.order) && now.Sub(s.order[i].at) > s.window; i++ {
-		// Occurrences are taken oldest first, so an expiring entry is a
-		// taken one if any of its fingerprint are.
-		if fp := s.order[i].fp; s.taken[fp] > 0 {
-			dec(s.taken, fp)
+		if fp := s.order[i].fp; s.counts[fp] <= 1 {
+			delete(s.counts, fp)
 		} else {
-			dec(s.counts, fp)
+			s.counts[fp]--
 		}
 	}
 	if i > 0 {

@@ -44,37 +44,48 @@ func TestFingerprint(t *testing.T) {
 	}
 }
 
-func TestFPSetCountsRepeats(t *testing.T) {
-	now := time.Unix(1000, 0)
-	s := newFPSet(20 * time.Second)
-	// Add, remove and re-add a reaction: the add appears twice.
-	s.add("add", now)
-	s.add("remove", now)
-	s.add("add", now)
-	if !s.take("add") || !s.take("remove") || !s.take("add") || s.take("add") {
-		t.Fatal("repeats not counted")
-	}
-}
-
 func TestFPSetWindow(t *testing.T) {
 	t0 := time.Unix(1000, 0)
 	s := newFPSet(20 * time.Second)
 	s.add("a", t0)
+	s.add("b", t0)
 	s.add("a", t0.Add(10*time.Second))
-	if !s.take("a") { // takes the oldest
-		t.Fatal("take")
+	if s.counts["a"] != 2 || s.counts["b"] != 1 {
+		t.Fatalf("counts %v", s.counts)
 	}
-	// The taken one expires; the newer one must survive.
-	s.add("b", t0.Add(21*time.Second))
-	if !s.take("a") {
-		t.Fatal("the newer occurrence expired with the taken one")
+	s.add("c", t0.Add(25*time.Second))
+	if s.counts["a"] != 1 || s.counts["b"] != 0 || len(s.order) != 2 {
+		t.Fatalf("after 25s: %v", s.counts)
 	}
-	s.add("c", t0.Add(40*time.Second))
-	if s.take("b") != true || s.take("a") {
-		t.Fatal("window")
+	if _, ok := s.counts["b"]; ok {
+		t.Fatal("expired fingerprint kept")
 	}
-	s.add("d", t0.Add(70*time.Second))
-	if s.take("c") || len(s.order) != 1 || len(s.taken) != 0 {
-		t.Fatalf("not forgotten: %+v", s)
+}
+
+func TestAnchor(t *testing.T) {
+	old := []fpEntry{{fp: "h:r"}, {fp: "m:MESSAGE_CREATE:1:null"}, {fp: "h:r"}, {fp: "m:MESSAGE_CREATE:2:null"}}
+	buf := func(fps ...string) []buffered {
+		var b []buffered
+		for _, fp := range fps {
+			b = append(b, buffered{fp: fp})
+		}
+		return b
+	}
+	cases := []struct {
+		buf  []buffered
+		want int
+	}{
+		// A reaction can't anchor: it may be an older identical one.
+		{buf("h:r", "m:MESSAGE_CREATE:2:null"), 3},
+		{buf("m:MESSAGE_CREATE:1:null", "h:r"), 1},
+		// A message the old session doesn't have yet is skipped.
+		{buf("m:MESSAGE_CREATE:9:null", "m:MESSAGE_CREATE:2:null"), 3},
+		{buf("h:r"), 4},
+		{nil, 4},
+	}
+	for i, c := range cases {
+		if got := anchor(old, c.buf); got != c.want {
+			t.Errorf("case %d: %d, want %d", i, got, c.want)
+		}
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -77,8 +78,8 @@ const (
 	StepOpened   HandoverStep = "opened"   // the new session is starting
 	StepReady    HandoverStep = "ready"    // it is READY; its GUILD_CREATE burst runs
 	StepSwitched HandoverStep = "switched" // events come from the new session; it is not saved yet
-	StepSaved    HandoverStep = "saved"    // the new session is saved; the old one is still open
-	StepClosed   HandoverStep = "closed"   // the old session is closed
+	StepSaved    HandoverStep = "saved"    // the new session is saved; both are compared
+	StepClosed   HandoverStep = "closed"   // the comparison is over; the old session is closed
 )
 
 // Shard runs a shard's session and publishes its events. During a
@@ -156,12 +157,16 @@ type buffered struct {
 	done func() // marks it done in the new session's tracker
 }
 
-// compare drops events of the new session the old one published, for a
-// while after the switch.
+// compare runs for CompareWindow after a switch, with both sessions open.
+// Each fingerprint is published as many times as the session that saw it
+// more often saw it: an event of either session is published only when its
+// count goes past the other session's. Counting both ways matters for
+// events with identical payloads (a reaction removed twice): a one-way
+// match could pair the new session's copy with an older one it never got,
+// while the old session's copy arrives after the switch.
 type compare struct {
-	l     *line
-	set   *fpSet
-	until time.Time
+	old, new *line
+	o, n     map[string]int
 }
 
 // New creates a shard.
@@ -271,12 +276,13 @@ var errNotRunning = errors.New("shard: not running")
 //  3. Wait for the new session's READY and its GUILD_CREATE burst (at most
 //     BurstTimeout after READY). The burst is not published.
 //  4. Buffer the new session's other events, the last BufferWindow of them.
-//  5. Switch: publish from the new session only.
-//  6. Publish the buffered events the old session had not published, and
-//     drop new events it had published for another CompareWindow.
-//  7. Save the new session, then close the old one with 1000.
+//  5. Switch: the new session becomes the published and saved one.
+//  6. Publish the buffered events the old session had not published, then
+//     compare both sessions for CompareWindow (see compare).
+//  7. Save the new session; after the comparison close the old one with
+//     1000.
 //
-// It returns once the switch is done. If the new session fails before the
+// It returns once the switch is done and the new session saved. If the new session fails before the
 // switch, the old one stays and Handover returns the error: a
 // *session.CloseError if Discord refused the session (4013 or 4014). A crash
 // before step 7 leaves the old session saved; it is resumed and control
@@ -456,28 +462,28 @@ func (sh *Shard) handle(l *line, ev session.Event) {
 func (sh *Shard) publish(l *line, ev session.Event) {
 	sh.mu.Lock()
 	t := l.track
-	if l != sh.cur {
-		// The old session after a switch.
+	c := sh.cmp
+	var fp string
+	switch {
+	case c != nil && (l == c.old || l == c.new):
+		fp = fingerprint(ev.Name, ev.Data)
+		mine, other := c.n, c.o
+		if l == c.old {
+			mine, other = c.o, c.n
+		}
+		if mine[fp]++; mine[fp] <= other[fp] {
+			sh.mu.Unlock()
+			t.skip(ev.Seq) // the other session published it
+			return
+		}
+	case l != sh.cur:
+		// An old session after its comparison.
 		sh.mu.Unlock()
 		t.skip(ev.Seq)
 		return
 	}
-	var fp string
 	now := time.Now()
-	if c := sh.cmp; c != nil {
-		switch {
-		case c.l != l || now.After(c.until):
-			sh.cmp = nil
-		default:
-			fp = fingerprint(ev.Name, ev.Data)
-			if c.set.take(fp) {
-				sh.mu.Unlock()
-				t.skip(ev.Seq) // the old session published it
-				return
-			}
-		}
-	}
-	if ho := sh.ho; ho != nil {
+	if ho := sh.ho; ho != nil && l == sh.cur {
 		if fp == "" {
 			fp = fingerprint(ev.Name, ev.Data)
 		}
@@ -577,18 +583,21 @@ func (sh *Shard) switchOver(ho *handover, why string) {
 	sh.ho = nil
 	old, l := sh.cur, ho.cand
 	sh.cur = l
+	c := &compare{old: old, new: l, o: map[string]int{}, n: map[string]int{}}
+	for _, e := range ho.old.order[anchor(ho.old.order, ho.buf):] {
+		c.o[e.fp]++
+	}
 	var pub []buffered
 	for _, b := range ho.buf {
-		if ho.old.take(b.fp) {
-			b.done()
+		if c.n[b.fp]++; c.n[b.fp] <= c.o[b.fp] {
+			b.done() // the old session published it
 		} else {
 			pub = append(pub, b)
 		}
 	}
 	dropped := len(ho.buf) - len(pub)
 	ho.buf = nil
-	ho.old.window = 0 // keep the rest for the comparison
-	sh.cmp = &compare{l: l, set: ho.old, until: time.Now().Add(sh.cfg.CompareWindow)}
+	sh.cmp = c
 	epoch := l.epoch
 	sh.mu.Unlock()
 	for _, b := range pub {
@@ -603,11 +612,46 @@ func (sh *Shard) switchOver(ho *handover, why string) {
 		}
 	}
 	sh.step(StepSaved)
-	old.sess.Close(1000)
-	sh.step(StepClosed)
-	sh.log.Info("handover done", "why", why, "intents", ho.intents, "buffered_published", len(pub),
+	sh.log.Info("handover: switched", "why", why, "intents", ho.intents, "buffered_published", len(pub),
 		"buffered_dropped", dropped, "burst_skipped", ho.skipped)
+	time.AfterFunc(sh.cfg.CompareWindow, func() {
+		sh.mu.Lock()
+		if sh.cmp == c {
+			sh.cmp = nil
+		}
+		sh.mu.Unlock()
+		old.sess.Close(1000)
+		sh.step(StepClosed)
+		sh.log.Info("handover done: old session closed")
+	})
 	ho.finish(nil)
+}
+
+// anchor returns where the new session's events start in what the old
+// session published. Both sessions get the shard's events in the same
+// order, so the first buffered event that is certainly unique (a new
+// message or an interaction) and that the old session published marks the
+// spot: what the old session published before it, the new session never
+// got. Without such an event it returns len(old), so all buffered events
+// are published (when unsure, publish).
+func anchor(old []fpEntry, buf []buffered) int {
+	unique := func(fp string) bool {
+		return strings.HasPrefix(fp, "m:MESSAGE_CREATE:") || strings.HasPrefix(fp, "i:")
+	}
+	at := map[string]int{}
+	for i, e := range old {
+		if unique(e.fp) {
+			if _, ok := at[e.fp]; !ok {
+				at[e.fp] = i
+			}
+		}
+	}
+	for _, b := range buf {
+		if i, ok := at[b.fp]; ok && unique(b.fp) {
+			return i
+		}
+	}
+	return len(old)
 }
 
 // onReady starts a new session: a new tracker and a higher epoch, so later

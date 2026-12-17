@@ -275,6 +275,7 @@ func TestHandover(t *testing.T) {
 	var mu sync.Mutex
 	sh := runWith(t, srv, rec, func(c *Config) {
 		c.Intents = gm
+		c.CompareWindow = 50 * time.Millisecond
 		c.SaveNew = func(_ context.Context, st store.ShardState) error {
 			mu.Lock()
 			defer mu.Unlock()
@@ -282,7 +283,7 @@ func TestHandover(t *testing.T) {
 			return nil
 		}
 	})
-	waitFor(t, sh.Connected)
+	waitFor(t, func() bool { return sh.Connected() && sh.State().SessionID != "" })
 	old := sh.State().SessionID
 	if err := sh.Handover(context.Background(), gmdm); err != nil {
 		t.Fatal(err)
@@ -320,7 +321,7 @@ func TestHandoverRefused(t *testing.T) {
 	gm, _ := spec.ParseNames([]string{"GUILD_MESSAGES"})
 	members, _ := spec.ParseNames([]string{"GUILD_MEMBERS"})
 	sh := runWith(t, srv, rec, func(c *Config) { c.Intents = gm })
-	waitFor(t, sh.Connected)
+	waitFor(t, func() bool { return sh.Connected() && sh.State().SessionID != "" })
 	old := sh.State()
 	err := sh.Handover(context.Background(), gm|members)
 	var ce *session.CloseError
@@ -328,7 +329,7 @@ func TestHandoverRefused(t *testing.T) {
 		t.Fatalf("handover: %v", err)
 	}
 	if sh.Intents() != gm || sh.State().SessionID != old.SessionID || !sh.Connected() {
-		t.Fatalf("after: %+v", sh.State())
+		t.Fatalf("after: %+v (was %s), connected %v", sh.State(), old.SessionID, sh.Connected())
 	}
 	srv.Dispatch(fakediscord.Event{Name: "MESSAGE_CREATE", GuildID: 1 << 22, Data: map[string]any{"id": "1", "guild_id": "4194304"}})
 	if m := rec.next(t); m.Publishing.Type != "MESSAGE_CREATE" {
