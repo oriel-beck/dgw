@@ -96,6 +96,9 @@ func TestApply(t *testing.T) {
 	if len(g.Threads) != 0 || len(g.Channels) != 2 {
 		t.Fatalf("after deletes: %+v", g)
 	}
+	if g.AsOf != pos(10) {
+		t.Fatalf("asOf %v, want the last delete's position", g.AsOf)
+	}
 
 	// A sync for channel 10 replaces its threads only.
 	c.Apply("THREAD_CREATE", json.RawMessage(`{"id":"22","guild_id":"4194304","parent_id":"11","name":"keep"}`), pos(11))

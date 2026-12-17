@@ -66,13 +66,21 @@ type object struct {
 type guild struct {
 	base        object
 	unavailable bool
-	channels    map[uint64]object
-	roles       map[uint64]object
-	threads     map[uint64]object
+	// last is the position of the last event applied to the guild.
+	last     Pos
+	channels map[uint64]object
+	roles    map[uint64]object
+	threads  map[uint64]object
 }
 
 func newGuild() *guild {
 	return &guild{channels: map[uint64]object{}, roles: map[uint64]object{}, threads: map[uint64]object{}}
+}
+
+func (g *guild) touch(pos Pos) {
+	if g.last.Less(pos) {
+		g.last = pos
+	}
 }
 
 func (g *guild) objects(kind string) map[uint64]object {
@@ -159,6 +167,7 @@ func (c *Cache) Load(ctx context.Context) error {
 			c.guilds[r.GuildID] = g
 		}
 		o := object{pos: Pos{r.Epoch, r.Seq}, data: r.Data}
+		g.touch(o.pos)
 		if r.Kind == store.CacheGuild {
 			g.base = o
 			continue
@@ -247,6 +256,7 @@ func (c *Cache) Apply(name string, data json.RawMessage, pos Pos) {
 			id := snowflake(d.ID)
 			if g := c.guilds[id]; g != nil && d.Unavailable {
 				g.unavailable = true
+				g.touch(pos)
 			} else {
 				c.deleteGuild(id)
 			}
@@ -260,11 +270,11 @@ func (c *Cache) Apply(name string, data json.RawMessage, pos Pos) {
 		}
 		if err = json.Unmarshal(data, &d); err == nil {
 			gid, id := snowflake(d.GuildID), snowflake(d.ID)
-			c.remove(store.CacheChannel, gid, id)
+			c.remove(store.CacheChannel, gid, id, pos)
 			if g := c.guilds[gid]; g != nil {
 				for tid, t := range g.threads {
 					if t.parent == id {
-						c.remove(store.CacheThread, gid, tid)
+						c.remove(store.CacheThread, gid, tid, pos)
 					}
 				}
 			}
@@ -283,7 +293,7 @@ func (c *Cache) Apply(name string, data json.RawMessage, pos Pos) {
 			RoleID  string `json:"role_id"`
 		}
 		if err = json.Unmarshal(data, &d); err == nil {
-			c.remove(store.CacheRole, snowflake(d.GuildID), snowflake(d.RoleID))
+			c.remove(store.CacheRole, snowflake(d.GuildID), snowflake(d.RoleID), pos)
 		}
 	case "THREAD_CREATE", "THREAD_UPDATE":
 		var d struct {
@@ -296,7 +306,7 @@ func (c *Cache) Apply(name string, data json.RawMessage, pos Pos) {
 		if err = json.Unmarshal(data, &d); err == nil {
 			if d.Metadata.Archived {
 				// Only active threads are kept.
-				c.remove(store.CacheThread, snowflake(d.GuildID), snowflake(d.ID))
+				c.remove(store.CacheThread, snowflake(d.GuildID), snowflake(d.ID), pos)
 			} else {
 				err = c.set(store.CacheThread, data, pos)
 			}
@@ -307,7 +317,7 @@ func (c *Cache) Apply(name string, data json.RawMessage, pos Pos) {
 			GuildID string `json:"guild_id"`
 		}
 		if err = json.Unmarshal(data, &d); err == nil {
-			c.remove(store.CacheThread, snowflake(d.GuildID), snowflake(d.ID))
+			c.remove(store.CacheThread, snowflake(d.GuildID), snowflake(d.ID), pos)
 		}
 	case "THREAD_LIST_SYNC":
 		err = c.threadListSync(data, pos)
@@ -359,7 +369,7 @@ func (c *Cache) guildCreate(data json.RawMessage, pos Pos) error {
 	if err != nil {
 		return err
 	}
-	g.base = object{pos: pos, data: base}
+	g.base, g.last = object{pos: pos, data: base}, pos
 	gid := snowflake(id)
 	c.guilds[gid] = g
 	c.dirtyGuilds[gid] = true
@@ -387,6 +397,7 @@ func (c *Cache) guildUpdate(data json.RawMessage, pos Pos) error {
 		return err
 	}
 	g.base, g.unavailable = object{pos: pos, data: base}, false
+	g.touch(pos)
 	c.dirty[key{store.CacheGuild, snowflake(id), snowflake(id)}] = true
 	return nil
 }
@@ -405,6 +416,7 @@ func (c *Cache) threadListSync(data json.RawMessage, pos Pos) error {
 	if g == nil {
 		return nil
 	}
+	g.touch(pos)
 	// Without channel_ids the sync covers the whole guild.
 	parents := map[uint64]bool{}
 	for _, p := range d.ChannelIDs {
@@ -412,7 +424,7 @@ func (c *Cache) threadListSync(data json.RawMessage, pos Pos) error {
 	}
 	for tid, t := range g.threads {
 		if len(parents) == 0 || parents[t.parent] {
-			c.remove(store.CacheThread, gid, tid)
+			c.remove(store.CacheThread, gid, tid, pos)
 		}
 	}
 	for _, t := range d.Threads {
@@ -458,15 +470,17 @@ func (c *Cache) setIn(kind string, gid uint64, data json.RawMessage, pos Pos) er
 	}
 	id := snowflake(d.ID)
 	g.objects(kind)[id] = o
+	g.touch(pos)
 	c.dirty[key{kind, gid, id}] = true
 	return nil
 }
 
-func (c *Cache) remove(kind string, gid, id uint64) {
+func (c *Cache) remove(kind string, gid, id uint64, pos Pos) {
 	g := c.guilds[gid]
 	if g == nil {
 		return
 	}
+	g.touch(pos)
 	if _, ok := g.objects(kind)[id]; ok {
 		delete(g.objects(kind), id)
 		c.dirty[key{kind, gid, id}] = true
@@ -574,16 +588,19 @@ type Entry struct {
 
 // Guild is one guild as served over HTTP.
 type Guild struct {
-	ID          string  `json:"id"`
-	Unavailable bool    `json:"unavailable,omitempty"`
-	Guild       Entry   `json:"guild"`
-	Channels    []Entry `json:"channels"`
-	Roles       []Entry `json:"roles"`
-	Threads     []Entry `json:"threads"`
+	ID          string `json:"id"`
+	Unavailable bool   `json:"unavailable,omitempty"`
+	// AsOf is the position of the last event applied to the guild: an
+	// object missing here whose position is at most AsOf is gone.
+	AsOf     Pos     `json:"asOf"`
+	Guild    Entry   `json:"guild"`
+	Channels []Entry `json:"channels"`
+	Roles    []Entry `json:"roles"`
+	Threads  []Entry `json:"threads"`
 }
 
 func (g *guild) export(id uint64) Guild {
-	out := Guild{ID: strconv.FormatUint(id, 10), Unavailable: g.unavailable,
+	out := Guild{ID: strconv.FormatUint(id, 10), Unavailable: g.unavailable, AsOf: g.last,
 		Guild:    Entry{g.base.pos, g.base.data},
 		Channels: entries(g.channels), Roles: entries(g.roles), Threads: entries(g.threads)}
 	return out
