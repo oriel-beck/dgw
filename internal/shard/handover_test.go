@@ -1,0 +1,268 @@
+package shard
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand/v2"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/oriel-beck/dgw/internal/broker"
+	"github.com/oriel-beck/dgw/internal/session"
+	"github.com/oriel-beck/dgw/spec"
+	"github.com/oriel-beck/dgw/test/fakediscord"
+)
+
+// counting is a publisher that confirms at once and keeps every event.
+type counting struct {
+	mu   sync.Mutex
+	msgs []broker.Message
+}
+
+func (c *counting) Publish(_ context.Context, m broker.Message) error {
+	c.mu.Lock()
+	c.msgs = append(c.msgs, m)
+	c.mu.Unlock()
+	if m.Confirmed != nil {
+		m.Confirmed()
+	}
+	return nil
+}
+
+func (c *counting) snapshot() []broker.Message {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]broker.Message(nil), c.msgs...)
+}
+
+// settle waits until nothing was published for d.
+func (c *counting) settle(d time.Duration) {
+	last := -1
+	for {
+		c.mu.Lock()
+		n := len(c.msgs)
+		c.mu.Unlock()
+		if n == last {
+			return
+		}
+		last = n
+		time.Sleep(d)
+	}
+}
+
+func mustIntents(names ...string) uint64 {
+	m, err := spec.ParseNames(names)
+	if err != nil {
+		panic(err)
+	}
+	return m
+}
+
+// eventKey identifies a dispatched event in what was published. Message
+// content is left out: it depends on MESSAGE_CONTENT.
+func eventKey(name string, data []byte) string {
+	var m map[string]any
+	if err := json.Unmarshal(data, &m); err != nil {
+		return name + string(data)
+	}
+	delete(m, "content")
+	b, _ := json.Marshal(m)
+	return name + string(b)
+}
+
+// sent is one dispatched event.
+type sent struct {
+	key   string
+	name  string
+	scope spec.Scope
+	at    time.Time
+}
+
+// traffic dispatches a mix of events at a fixed rate: guild messages and
+// edits, reactions added, removed and added again (identical payloads),
+// direct messages and typing.
+type traffic struct {
+	srv  *fakediscord.Server
+	rng  *rand.Rand
+	mu   sync.Mutex
+	sent []sent
+	n    int
+}
+
+func (tr *traffic) one() {
+	tr.n++
+	n := strconv.Itoa(tr.n)
+	g := uint64(1+tr.rng.IntN(3)) << 22
+	gs := strconv.FormatUint(g, 10)
+	var ev fakediscord.Event
+	switch r := tr.rng.IntN(10); {
+	case r < 4:
+		ev = fakediscord.Event{Name: "MESSAGE_CREATE", GuildID: g,
+			Data: map[string]any{"id": n, "guild_id": gs, "channel_id": "5", "content": "m" + n}}
+	case r < 5:
+		ev = fakediscord.Event{Name: "MESSAGE_UPDATE", GuildID: g,
+			Data: map[string]any{"id": strconv.Itoa(1 + tr.rng.IntN(tr.n)), "guild_id": gs, "channel_id": "5",
+				"edited_timestamp": time.Unix(int64(tr.n), 0).UTC().Format(time.RFC3339), "content": "e" + n}}
+	case r < 7:
+		// The same few reactions over and over.
+		name := "MESSAGE_REACTION_ADD"
+		if tr.rng.IntN(2) == 0 {
+			name = "MESSAGE_REACTION_REMOVE"
+		}
+		ev = fakediscord.Event{Name: name, GuildID: g, Data: map[string]any{"message_id": "1", "guild_id": gs,
+			"channel_id": "5", "user_id": strconv.Itoa(tr.rng.IntN(2)), "emoji": map[string]any{"name": "x", "id": nil}}}
+	case r < 9:
+		ev = fakediscord.Event{Name: "MESSAGE_CREATE", Scope: spec.ScopeDM,
+			Data: map[string]any{"id": n, "channel_id": "6", "content": "d" + n}}
+	default:
+		ev = fakediscord.Event{Name: "TYPING_START", GuildID: g,
+			Data: map[string]any{"guild_id": gs, "channel_id": "5", "user_id": n}}
+	}
+	scope := ev.Scope
+	if scope == "" {
+		scope = spec.ScopeGuild
+	}
+	d, _ := json.Marshal(ev.Data)
+	tr.mu.Lock()
+	tr.sent = append(tr.sent, sent{key: eventKey(ev.Name, d), name: ev.Name, scope: scope, at: time.Now()})
+	tr.mu.Unlock()
+	tr.srv.Dispatch(ev)
+}
+
+// run dispatches at rate events per second until stop is closed.
+func (tr *traffic) run(rate int, stop <-chan struct{}) {
+	tick := time.NewTicker(time.Second / time.Duration(rate))
+	defer tick.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-tick.C:
+			tr.one()
+		}
+	}
+}
+
+// The milestone 7 check: a handover under 200 events per second loses
+// nothing, over 50 seeded runs. Each run picks the guilds (some
+// unavailable, which makes the switch wait for the burst timeout), each
+// session's latency, the new intents (some removed) and when the handover
+// starts. Lost means an event both sessions should get, or one only the new
+// session should get sent after the switch, that was never published.
+func TestHandoverLosesNothing(t *testing.T) {
+	const runs, rate = 50, 200
+	var dups, total, switches atomic.Int64
+	for seed := range uint64(runs) {
+		t.Run(fmt.Sprint("seed=", seed), func(t *testing.T) {
+			t.Parallel()
+			d, n := handoverRun(t, seed, rate)
+			dups.Add(int64(d))
+			total.Add(int64(n))
+			switches.Add(1)
+		})
+	}
+	t.Cleanup(func() {
+		t.Logf("%d handovers, %d events checked, %d published twice", switches.Load(), total.Load(), dups.Load())
+	})
+}
+
+func handoverRun(t *testing.T, seed uint64, rate int) (dups, checked int) {
+	rng := rand.New(rand.NewPCG(seed, 7))
+	var guilds []fakediscord.Guild
+	for i := range rng.IntN(4) {
+		guilds = append(guilds, fakediscord.Guild{ID: uint64(i+1) << 22, Unavailable: rng.IntN(4) == 0})
+	}
+	lat := []time.Duration{time.Duration(rng.IntN(40)) * time.Millisecond, time.Duration(rng.IntN(40)) * time.Millisecond}
+	var logins atomic.Int32
+	srv := fakediscord.New(fakediscord.Config{IdentifyInterval: time.Millisecond, Guilds: guilds,
+		Latency: func(string, int) time.Duration { return lat[min(int(logins.Add(1))-1, 1)] }})
+	defer srv.Close()
+
+	from := mustIntents("GUILDS", "GUILD_MESSAGES", "GUILD_MESSAGE_REACTIONS", "DIRECT_MESSAGES")
+	to := from | mustIntents("MESSAGE_CONTENT", "GUILD_MESSAGE_TYPING")
+	if rng.IntN(3) == 0 {
+		to &^= mustIntents("DIRECT_MESSAGES")
+	}
+	if rng.IntN(4) == 0 {
+		to &^= mustIntents("GUILDS") // no burst at all
+	}
+	pub := &counting{}
+	sh := New(Config{
+		Token: srv.Token(), GatewayURL: srv.GatewayURL(), Intents: from,
+		Names: broker.Names{Namespace: "dgw"}, Publisher: pub,
+		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Session: func(c *session.Config) { c.MinBackoff = 10 * time.Millisecond },
+		// The plan's windows scaled down 10x, so a run takes seconds.
+		BurstTimeout: 1500 * time.Millisecond, BufferWindow: time.Second,
+		FingerprintWindow: 2 * time.Second, CompareWindow: time.Second,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() { _ = sh.Run(ctx); close(runDone) }()
+	defer func() { cancel(); <-runDone }()
+	waitFor(t, sh.Connected)
+
+	tr := &traffic{srv: srv, rng: rand.New(rand.NewPCG(seed, 8))}
+	stop := make(chan struct{})
+	trDone := make(chan struct{})
+	go func() { tr.run(rate, stop); close(trDone) }()
+	time.Sleep(time.Duration(200+rng.IntN(500)) * time.Millisecond)
+	started := time.Now()
+	if err := sh.Handover(context.Background(), to); err != nil {
+		t.Fatalf("seed %d: handover: %v", seed, err)
+	}
+	switched := time.Now()
+	time.Sleep(time.Duration(300+rng.IntN(1200)) * time.Millisecond)
+	close(stop)
+	<-trDone
+	pub.settle(200 * time.Millisecond)
+
+	if sh.Intents() != to {
+		t.Fatalf("seed %d: intents %d, want %d", seed, sh.Intents(), to)
+	}
+	got := map[string]int{}
+	creates := 0
+	for _, m := range pub.snapshot() {
+		if m.Publishing.Type == "GUILD_CREATE" {
+			creates++
+			continue
+		}
+		got[eventKey(m.Publishing.Type, m.Publishing.Body)]++
+	}
+	// Only the first session's burst is published, never the new one's.
+	available := 0
+	for _, g := range guilds {
+		if !g.Unavailable {
+			available++
+		}
+	}
+	if creates != available {
+		t.Errorf("seed %d: %d GUILD_CREATE published, want %d", seed, creates, available)
+	}
+	want := map[string]int{}
+	tr.mu.Lock()
+	for _, s := range tr.sent {
+		inOld, inNew := spec.Allowed(s.name, s.scope, from), spec.Allowed(s.name, s.scope, to)
+		if (inOld && inNew) || (inNew && s.at.After(switched)) {
+			want[s.key]++
+			checked++
+		}
+	}
+	tr.mu.Unlock()
+	for k, w := range want {
+		if got[k] < w {
+			t.Errorf("seed %d: %s published %d times, sent %d (handover %v after the start, took %v)",
+				seed, k, got[k], w, started.Sub(started), switched.Sub(started))
+		}
+		if got[k] > w {
+			dups += got[k] - w
+		}
+	}
+	return dups, checked
+}
