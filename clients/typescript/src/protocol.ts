@@ -60,7 +60,10 @@ export interface Reply {
   partitions: number[];
   /** Interactions queue, consumed by every instance. */
   interactionsQueue?: string;
+  /** Intents not active on every shard yet (status pending or approval_needed). */
   missingIntents: string[];
+  /** Intents Discord refused; their events will not arrive. */
+  blockedIntents: string[];
   shardsReady?: string;
   heartbeatSeconds?: number;
   restUrl?: string;

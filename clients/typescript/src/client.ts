@@ -177,6 +177,11 @@ export class Bot {
   /** The last reply from dgw. */
   lastReply: Reply | undefined;
 
+  /** active, or pending / approval_needed while dgw adds missing intents. */
+  get status(): Reply['status'] | undefined {
+    return this.lastReply?.status;
+  }
+
   private readonly opts: ConnectOptions;
   private readonly log: Logger;
   private readonly n: ReturnType<typeof names>;
@@ -379,7 +384,14 @@ export class Bot {
 
   /** Starts and stops consumers to match the reply. */
   private async apply(reply: Reply) {
+    const prev = this.lastReply;
     this.lastReply = reply;
+    if (reply.blockedIntents?.length && reply.blockedIntents.join() !== prev?.blockedIntents?.join()) {
+      this.error(new DgwError('INTENT_NOT_ALLOWED', `Discord refused intents ${reply.blockedIntents.join(', ')}; their events will not arrive`, reply));
+    }
+    if (reply.status !== prev?.status) {
+      this.log.info('status', { status: reply.status, missingIntents: reply.missingIntents });
+    }
     const conn = this.conn;
     if (!conn || this.closed) return;
     const want = new Set(reply.queues);
