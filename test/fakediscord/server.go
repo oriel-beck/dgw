@@ -184,6 +184,7 @@ type session struct {
 	conn           *conn
 	disconnectedAt time.Time
 	invalid        bool
+	presence       json.RawMessage // from identify
 }
 
 type dispatch struct {
@@ -259,6 +260,8 @@ type SessionInfo struct {
 	Seq        int64
 	Connected  bool
 	Resumable  bool
+	// Presence is the presence sent with identify, if any.
+	Presence json.RawMessage
 }
 
 // Sessions lists every session, ordered by shard then ID.
@@ -271,7 +274,7 @@ func (s *Server) Sessions() []SessionInfo {
 		out = append(out, SessionInfo{
 			ID: ss.id, ShardID: ss.shardID, ShardCount: ss.shardCount,
 			Intents: ss.intents, Seq: ss.seq, Connected: ss.conn != nil,
-			Resumable: s.resumableLocked(ss, now),
+			Resumable: s.resumableLocked(ss, now), Presence: ss.presence,
 		})
 	}
 	sort.Slice(out, func(a, b int) bool {

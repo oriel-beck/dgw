@@ -39,6 +39,9 @@ type Config struct {
 	NoCompression bool
 	// Presence is an optional initial presence for identify.
 	Presence any
+	// PresenceFunc, if set, is asked at every identify and wins over
+	// Presence unless it returns nil.
+	PresenceFunc func() json.RawMessage
 
 	// Resume, if set, makes the first connection resume this session.
 	Resume *ResumeState

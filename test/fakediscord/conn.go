@@ -275,9 +275,10 @@ func (c *conn) rateLimited() bool {
 }
 
 type identifyData struct {
-	Token   string  `json:"token"`
-	Intents *uint64 `json:"intents"`
-	Shard   []int   `json:"shard"`
+	Token    string          `json:"token"`
+	Intents  *uint64         `json:"intents"`
+	Shard    []int           `json:"shard"`
+	Presence json.RawMessage `json:"presence"`
 }
 
 func (c *conn) identify(raw json.RawMessage) {
@@ -343,7 +344,8 @@ func (c *conn) identify(raw json.RawMessage) {
 	s.remaining--
 	s.stats.Identifies++
 
-	ss := &session{id: newSessionID(), shardID: shardID, shardCount: shardCount, intents: *d.Intents, conn: c}
+	ss := &session{id: newSessionID(), shardID: shardID, shardCount: shardCount, intents: *d.Intents, conn: c,
+		presence: d.Presence}
 	s.sessions[ss.id] = ss
 	c.session = ss
 	c.setLatency(ss)

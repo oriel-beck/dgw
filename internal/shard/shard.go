@@ -119,6 +119,10 @@ type Shard struct {
 	running int             // lines whose session is running
 	exits   chan lineExit
 
+	// presence is the last presence sent with Send, used again by every
+	// new login.
+	presence atomic.Pointer[json.RawMessage]
+
 	// pubCtx is cancelled when Run has given up on publishing.
 	pubCtx    context.Context
 	pubCancel context.CancelFunc
@@ -224,6 +228,12 @@ func New(cfg Config) *Shard {
 		WaitIdentify:  cfg.WaitIdentify,
 		MaxQueueBytes: cfg.QueueBytes,
 		Logger:        cfg.Logger,
+	}
+	sh.scfg.PresenceFunc = func() json.RawMessage {
+		if p := sh.presence.Load(); p != nil {
+			return *p
+		}
+		return nil
 	}
 	if cfg.Session != nil {
 		cfg.Session(&sh.scfg)
@@ -356,6 +366,17 @@ func (sh *Shard) abort(ho *handover, err error) {
 	ho.cand.sess.Close(1000)
 	sh.log.Error("handover failed; keeping the old session", "err", err)
 	ho.finish(err)
+}
+
+// Send sends a gateway command (opcode 3 or 8) on the publishing session.
+// A presence is also kept for later logins, which would otherwise reset
+// it.
+func (sh *Shard) Send(ctx context.Context, op int, d json.RawMessage) error {
+	if op == 3 {
+		p := append(json.RawMessage(nil), d...)
+		sh.presence.Store(&p)
+	}
+	return sh.current().sess.Send(ctx, op, d)
 }
 
 // Intents returns the intents of the publishing session. During a

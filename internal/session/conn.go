@@ -239,6 +239,11 @@ func (c *wsConn) identifyData() map[string]any {
 	if s.cfg.Presence != nil {
 		d["presence"] = s.cfg.Presence
 	}
+	if s.cfg.PresenceFunc != nil {
+		if p := s.cfg.PresenceFunc(); p != nil {
+			d["presence"] = p
+		}
+	}
 	return d
 }
 

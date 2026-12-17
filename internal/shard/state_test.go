@@ -1,6 +1,7 @@
 package shard
 
 import (
+	"context"
 	"encoding/json"
 	"sync"
 	"testing"
@@ -126,4 +127,47 @@ func TestChunksForDgwNotPublished(t *testing.T) {
 	}
 	// Both are confirmed, so the session's resume point moves past them.
 	waitFor(t, func() bool { return sh.Confirmed() == 3 })
+}
+
+// A presence sent with Send is used again by the next login, which would
+// otherwise reset it.
+func TestPresenceKeptForNewLogin(t *testing.T) {
+	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, IdentifyInterval: 1})
+	defer srv.Close()
+	rec := &recorder{auto: true, ch: make(chan broker.Message, 100)}
+	sh := runWith(t, srv, rec, func(c *Config) { c.NextEpoch = counter(1) })
+	waitFor(t, func() bool { return sh.Connected() && sh.State().SessionID != "" })
+	first := sh.State().SessionID
+	if p := srv.Sessions()[0].Presence; p != nil {
+		t.Fatalf("first login sent presence %s", p)
+	}
+	presence := json.RawMessage(`{"since":null,"activities":[{"name":"x","type":0}],"status":"dnd","afk":false}`)
+	if err := sh.Send(context.Background(), 3, presence); err != nil {
+		t.Fatal(err)
+	}
+	if err := sh.Send(context.Background(), 1, nil); err == nil {
+		t.Fatal("opcode 1 sent")
+	}
+	waitFor(t, func() bool { return len(srv.Commands()) == 1 })
+	if c := srv.Commands()[0]; c.Op != 3 || string(c.Data) != string(presence) {
+		t.Fatalf("command %+v", c)
+	}
+	// Lose the session: the new login carries the presence.
+	srv.InvalidateSession(first)
+	if err := srv.SendInvalidSession(first, false); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { id := sh.State().SessionID; return id != "" && id != first && sh.Connected() })
+	found := false
+	for _, s := range srv.Sessions() {
+		if s.ID == sh.State().SessionID {
+			found = true
+			if string(s.Presence) != string(presence) {
+				t.Fatalf("new login presence %s", s.Presence)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("new session not found")
+	}
 }
