@@ -16,7 +16,7 @@ import (
 const DefaultAPIURL = "https://discord.com/api/v10"
 
 // UserAgent is sent with every request, in the format Discord asks for.
-const UserAgent = "DiscordBot (https://github.com/dgw, 0.1)"
+const UserAgent = "DiscordBot (dgw, 0.1)"
 
 // Client calls Discord's REST API with the bot token.
 type Client struct {
