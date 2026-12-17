@@ -1,0 +1,25 @@
+# Secrets and local config
+.env
+.env.*
+!.env.example
+
+# State files
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+data/
+
+# Build output
+/bin/
+/dist/
+*.test
+*.out
+coverage.*
+
+# Claude Code local settings
+.claude/settings.local.json
+
+# Node (TypeScript client)
+node_modules/

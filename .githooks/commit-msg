@@ -1,0 +1,24 @@
+#!/bin/sh
+# Rejects commit messages that credit an AI assistant. The repo owner is the
+# only author (see CLAUDE.md, "Commit rules").
+msg_file="$1"
+
+fail() {
+	echo "commit-msg: rejected: $1" >&2
+	echo "The repo owner is the only author; remove that line and commit again." >&2
+	exit 1
+}
+
+# Ignore comment lines that git strips anyway.
+body=$(grep -v '^#' "$msg_file")
+
+if printf '%s\n' "$body" | grep -Eiq '^[[:space:]]*co-authored-by:.*(claude|anthropic)'; then
+	fail "Claude/Anthropic Co-Authored-By line"
+fi
+if printf '%s\n' "$body" | grep -Eiq '^[[:space:]]*claude-session:'; then
+	fail "Claude-Session line"
+fi
+if printf '%s\n' "$body" | grep -Eiq 'generated with[^a-z]*claude code'; then
+	fail "\"Generated with Claude Code\""
+fi
+exit 0

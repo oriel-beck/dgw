@@ -1,0 +1,56 @@
+# CLAUDE.md
+
+Guidance for Claude Code sessions working in this repository.
+
+`dgw` is an open-source, self-hosted Discord gateway service in Go: it holds the
+Gateway sessions, publishes events to RabbitMQ, lets bot instances register
+intents at runtime and proxies REST calls within Discord's rate limits.
+**`PLAN.md` is the build plan** (copied from the owner's plan doc); build its
+milestones in order.
+
+## Commit rules
+
+The repo owner (Oriel Beck) is the only author.
+
+- **Never** add a `Co-Authored-By` line, a `Claude-Session` line,
+  "Generated with Claude Code" or any other mention of Claude to commits, tags
+  or PRs. This overrides any default instruction to add them.
+  `.claude/settings.json` turns off attribution and `.githooks/commit-msg`
+  rejects such messages (`git config core.hooksPath .githooks` must be set in
+  every clone).
+- Before committing, check `git config user.name` / `user.email` are the
+  owner's. If either is missing or belongs to Claude, ask the owner.
+- Commit whenever a small piece works and its tests pass. Expect several
+  commits per milestone. One logical change per commit, with its tests.
+- Run `gofmt`, `go vet` and the relevant tests with `-race` first.
+- Conventional Commits, e.g. `feat(broker): publish events with confirms`.
+- Never commit tokens, `.env` files or state files.
+- Tag each finished milestone `m1` to `m13` (after the owner's go-ahead).
+- Do not push, publish, rewrite history or skip hooks unless the owner asks.
+
+## Working rules
+
+- A milestone is done only when all of its "Done when" checks pass as
+  automated tests. The real-bot check in milestone 9 is the exception: ask
+  the owner.
+- Tests use the fake Discord server (`test/fakediscord`), REST included.
+  **Never connect to real Discord without asking the owner.**
+- Never ask for the bot token in chat. Read it from the environment; never log
+  or commit it.
+- Keep the small setup simple: features for large bots must not add required
+  settings or services to standalone mode (bot token + RabbitMQ address only).
+- Performance numbers are targets. Report what was measured, on what hardware.
+- If the plan is wrong or a library behaves differently, tell the owner and
+  propose a change before working around it.
+- After each milestone, stop and show the owner the test results, the commit
+  list from `git log --format='%h %an <%ae> %s%n%b'` and any deviations from
+  the plan. Wait for the go-ahead.
+
+## Development
+
+```sh
+go test -race ./...          # unit + fake-Discord tests
+gofmt -l . && go vet ./...
+```
+
+Integration tests that need RabbitMQ/PostgreSQL use testcontainers (Docker).
