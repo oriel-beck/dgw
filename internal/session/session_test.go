@@ -509,3 +509,32 @@ func TestBackpressure(t *testing.T) {
 		t.Fatalf("stats %+v", st)
 	}
 }
+
+// Resuming a saved session that Discord no longer knows falls back to a
+// login and reports the lost session.
+func TestResumeOfExpiredSessionLogsIn(t *testing.T) {
+	saved := ResumeState{SessionID: "gone", ResumeURL: "", Seq: 40}
+	h := start(t, fakediscord.Config{}, func(c *Config) { c.Resume = &saved })
+	if lost := h.waitState(StateSessionLost); lost.SessionID != "gone" {
+		t.Fatalf("lost %+v", lost)
+	}
+	h.waitState(StateReady)
+	h.send("1")
+	h.expectMessages("1")
+	if st := h.srv.Stats(); st.FailedResumes != 1 || st.Identifies != 1 {
+		t.Fatalf("stats %+v", st)
+	}
+}
+
+// Connections that fail before READY are retried with backoff.
+func TestRetriesFailedLogins(t *testing.T) {
+	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, IdentifyInterval: time.Millisecond})
+	t.Cleanup(srv.Close)
+	srv.FailNextIdentify(4000)
+	srv.FailNextIdentify(4008)
+	h := startOn(t, srv, nil)
+	h.waitState(StateReady)
+	if st := srv.Stats(); st.Connections != 3 || st.Identifies != 1 {
+		t.Fatalf("stats %+v", st)
+	}
+}
