@@ -70,3 +70,43 @@ func (n Names) Control() string { return n.Namespace + ".control" }
 
 // Status is the topic exchange for status announcements.
 func (n Names) Status() string { return n.Namespace + ".status" }
+
+// ControlQueue holds requests sent to the control exchange with
+// ControlKey.
+func (n Names) ControlQueue() string { return n.Namespace + ".control.requests" }
+
+// ControlKey is the routing key for requests on the control exchange.
+const ControlKey = "request"
+
+// ServiceExchange is a service's own topic exchange. The events exchange
+// feeds it the events the service wants; it splits them over the
+// service's queues by slot. INTERACTION_CREATE bypasses it.
+func (n Names) ServiceExchange(service string) string { return n.Namespace + ".s." + service }
+
+// PartitionQueue is partition p of a service.
+func (n Names) PartitionQueue(service string, p int) string {
+	return n.Namespace + ".q." + service + "." + strconv.Itoa(p)
+}
+
+// InteractionsQueue holds a service's interactions only.
+func (n Names) InteractionsQueue(service string) string {
+	return n.Namespace + ".q." + service + ".interactions"
+}
+
+// InstanceQueue is one instance's queue in broadcast mode.
+func (n Names) InstanceQueue(service, instanceID string) string {
+	return n.Namespace + ".q." + service + ".i." + instanceID
+}
+
+// SlotKeys returns the binding keys that send partition p of n its share
+// of the 64 slots: slot s goes to partition s % n.
+func SlotKeys(p, n int) []string {
+	if n <= 1 {
+		return []string{"#"}
+	}
+	var keys []string
+	for s := p; s < Slots; s += n {
+		keys = append(keys, "*.*."+strconv.Itoa(s)+".*")
+	}
+	return keys
+}

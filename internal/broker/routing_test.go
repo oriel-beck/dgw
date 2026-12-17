@@ -36,3 +36,30 @@ func TestNames(t *testing.T) {
 		t.Fatalf("%s %s %s", n.Events(), n.Control(), n.Status())
 	}
 }
+
+func TestSlotKeys(t *testing.T) {
+	if k := SlotKeys(0, 1); len(k) != 1 || k[0] != "#" {
+		t.Fatalf("one partition: %v", k)
+	}
+	seen := map[string]int{}
+	for p := 0; p < 8; p++ {
+		keys := SlotKeys(p, 8)
+		if len(keys) != 8 {
+			t.Fatalf("partition %d: %d keys", p, len(keys))
+		}
+		for _, k := range keys {
+			seen[k]++
+		}
+	}
+	if len(seen) != Slots {
+		t.Fatalf("%d distinct slots", len(seen))
+	}
+	if k := SlotKeys(2, 8); k[0] != "*.*.2.*" || k[1] != "*.*.10.*" {
+		t.Fatalf("keys %v", k)
+	}
+	n := Names{Namespace: "dgw"}
+	if n.PartitionQueue("mod", 3) != "dgw.q.mod.3" || n.InstanceQueue("mod", "x") != "dgw.q.mod.i.x" ||
+		n.InteractionsQueue("mod") != "dgw.q.mod.interactions" || n.ServiceExchange("mod") != "dgw.s.mod" {
+		t.Fatal("names")
+	}
+}
