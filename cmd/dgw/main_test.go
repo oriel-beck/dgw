@@ -54,7 +54,8 @@ var (
 	buildErr  error
 )
 
-// build compiles the binary once, with the race detector.
+// build compiles the binary once, with the race detector and the test-only
+// crash hook (crash_dgwtest.go).
 func build(t *testing.T) string {
 	t.Helper()
 	buildOnce.Do(func() {
@@ -64,7 +65,7 @@ func build(t *testing.T) string {
 			return
 		}
 		binPath = filepath.Join(dir, "dgw")
-		if out, err := exec.Command("go", "build", "-race", "-o", binPath, ".").CombinedOutput(); err != nil {
+		if out, err := exec.Command("go", "build", "-race", "-tags", "dgwtest", "-o", binPath, ".").CombinedOutput(); err != nil {
 			buildErr = fmt.Errorf("build: %v\n%s", err, out)
 		}
 	})
@@ -147,13 +148,7 @@ func newHarness(t *testing.T, ns string) *harness {
 // start runs the binary and waits until its session is connected.
 func (h *harness) start() *exec.Cmd {
 	h.t.Helper()
-	cmd := exec.Command(h.bin, "all")
-	cmd.Env = h.env
-	cmd.Stdout, cmd.Stderr = &h.out, &h.out
-	if err := cmd.Start(); err != nil {
-		h.t.Fatal(err)
-	}
-	h.t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	cmd := h.launch()
 	h.waitFor("a connected session", func() bool {
 		for _, s := range h.srv.Sessions() {
 			if s.Connected {
@@ -165,6 +160,19 @@ func (h *harness) start() *exec.Cmd {
 	if n := h.srv.Stats().Identifies; n != 1 {
 		h.t.Fatalf("%d logins; a restart must resume the saved session", n)
 	}
+	return cmd
+}
+
+// launch runs the binary with extra environment variables.
+func (h *harness) launch(env ...string) *exec.Cmd {
+	h.t.Helper()
+	cmd := exec.Command(h.bin, "all")
+	cmd.Env = append(append([]string(nil), h.env...), env...)
+	cmd.Stdout, cmd.Stderr = &h.out, &h.out
+	if err := cmd.Start(); err != nil {
+		h.t.Fatal(err)
+	}
+	h.t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 	return cmd
 }
 

@@ -57,7 +57,9 @@ type Config struct {
 	Control func(*control.Config)
 	// Session lets tests adjust each session's config.
 	Session func(*session.Config)
-	Logger  *slog.Logger
+	// Shard lets tests adjust each shard's config.
+	Shard  func(*shard.Config)
+	Logger *slog.Logger
 }
 
 // Run starts every shard and returns when ctx is done (nil) or a shard is
@@ -160,7 +162,7 @@ func Run(ctx context.Context, cfg Config) error {
 	errs := make(chan error, count)
 	var wg sync.WaitGroup
 	for id := 0; id < count; id++ {
-		sh := shard.New(shard.Config{
+		scfg := shard.Config{
 			ID: id, Count: count, Token: cfg.Token, GatewayURL: gb.URL, Intents: firstIntents,
 			Names: names, Publisher: pub, WaitIdentify: waitIdentify,
 			Saved: savedByID[id], NextEpoch: cfg.Store.NextEpoch, QueueBytes: cfg.QueueBytes,
@@ -168,7 +170,11 @@ func Run(ctx context.Context, cfg Config) error {
 				return cfg.Store.SaveShards(ctx, []store.ShardState{st})
 			},
 			Session: cfg.Session, Logger: log,
-		})
+		}
+		if cfg.Shard != nil {
+			cfg.Shard(&scfg)
+		}
+		sh := shard.New(scfg)
 		shards[id] = sh
 		wg.Add(1)
 		go func() {

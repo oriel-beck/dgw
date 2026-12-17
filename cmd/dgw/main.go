@@ -45,6 +45,10 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
+// testHooks adjust the gateway config. Only test builds (-tags dgwtest)
+// add any; see crash_dgwtest.go.
+var testHooks []func(*gateway.Config)
+
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "intents" {
 		return runIntents(args[1:], stdin, stdout, stderr)
@@ -87,12 +91,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer st.Close()
-	err = gateway.Run(ctx, gateway.Config{
+	gcfg := gateway.Config{
 		Token: cfg.Token, APIURL: cfg.APIURL, AMQPURL: cfg.AMQPURL, Namespace: cfg.Namespace,
 		Intents: cfg.Intents, AllowedIntents: cfg.AllowedIntents, IntentPolicy: cfg.IntentPolicy,
 		Shards: cfg.Shards, Store: st, Logger: log,
 		Control: func(c *control.Config) { c.QueueType, c.ServiceTTL = cfg.QueueType, cfg.ServiceTTL },
-	})
+	}
+	for _, hook := range testHooks {
+		hook(&gcfg)
+	}
+	err = gateway.Run(ctx, gcfg)
 	if err != nil && !errors.Is(err, context.Canceled) {
 		log.Error("dgw stopped", "err", err)
 		return 1
