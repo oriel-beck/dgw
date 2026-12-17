@@ -39,6 +39,11 @@ var migrations = []string{
 		data       BLOB    NOT NULL,
 		updated_at INTEGER NOT NULL
 	);`,
+	`CREATE TABLE kv (
+		key        TEXT PRIMARY KEY,
+		data       BLOB    NOT NULL,
+		updated_at INTEGER NOT NULL
+	);`,
 }
 
 // OpenSQLite opens (and creates) the database file at path.
@@ -200,6 +205,30 @@ func (s *SQLite) SaveService(ctx context.Context, name string, data []byte) erro
 func (s *SQLite) DeleteService(ctx context.Context, name string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM services WHERE name = ?`, name)
 	return err
+}
+
+// LoadValue implements Store.
+func (s *SQLite) LoadValue(ctx context.Context, key string) ([]byte, bool, error) {
+	var data []byte
+	err := s.db.QueryRowContext(ctx, `SELECT data FROM kv WHERE key = ?`, key).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("sqlite: load %s: %w", key, err)
+	}
+	return data, true, nil
+}
+
+// SaveValue implements Store.
+func (s *SQLite) SaveValue(ctx context.Context, key string, data []byte) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO kv (key, data, updated_at) VALUES (?, ?, ?)
+		ON CONFLICT (key) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
+		key, data, time.Now().UnixMilli())
+	if err != nil {
+		return fmt.Errorf("sqlite: save %s: %w", key, err)
+	}
+	return nil
 }
 
 // Close implements Store.

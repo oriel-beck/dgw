@@ -15,6 +15,7 @@ func Run(t *testing.T, open func(t *testing.T) store.Store) {
 	t.Run("shards", func(t *testing.T) { testShards(t, open(t)) })
 	t.Run("epochs", func(t *testing.T) { testEpochs(t, open(t)) })
 	t.Run("services", func(t *testing.T) { testServices(t, open(t)) })
+	t.Run("values", func(t *testing.T) { testValues(t, open(t)) })
 }
 
 func testShards(t *testing.T, s store.Store) {
@@ -109,5 +110,20 @@ func testServices(t *testing.T, s store.Store) {
 	}
 	if got, _ := s.LoadServices(ctx); len(got) != 1 || got[0].Name != "app" {
 		t.Fatalf("after delete: %+v", got)
+	}
+}
+
+func testValues(t *testing.T, s store.Store) {
+	ctx := context.Background()
+	if _, ok, err := s.LoadValue(ctx, "k"); ok || err != nil {
+		t.Fatalf("missing value: %v %v", ok, err)
+	}
+	for _, v := range []string{"one", "two"} {
+		if err := s.SaveValue(ctx, "k", []byte(v)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, ok, err := s.LoadValue(ctx, "k"); !ok || err != nil || string(got) != "two" {
+		t.Fatalf("got %q %v %v", got, ok, err)
 	}
 }

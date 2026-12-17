@@ -49,5 +49,10 @@ type Store interface {
 	SaveService(ctx context.Context, name string, data []byte) error
 	// DeleteService forgets a service.
 	DeleteService(ctx context.Context, name string) error
+	// LoadValue returns a small saved value (approvals, the login budget).
+	// ok is false if it was never saved.
+	LoadValue(ctx context.Context, key string) (data []byte, ok bool, err error)
+	// SaveValue writes a small value.
+	SaveValue(ctx context.Context, key string, data []byte) error
 	Close() error
 }
