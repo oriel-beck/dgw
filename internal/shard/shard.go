@@ -7,6 +7,7 @@ package shard
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -34,15 +35,15 @@ type Config struct {
 	ID, Count  int
 	Token      string
 	GatewayURL string
-	// Intents for a new login.
+	// Intents for the first login (a saved session is resumed with its
+	// own intents; Relogin changes them).
 	Intents   uint64
 	Names     broker.Names
 	Publisher Publisher
 	// WaitIdentify grants logins (see session.Config).
 	WaitIdentify func(ctx context.Context, shardID int) error
 	// Saved is the session saved by an earlier run, if any. It is resumed
-	// when its intents include Intents; otherwise the shard logs in again
-	// and announces a gap.
+	// whatever its intents; control changes them afterwards if needed.
 	Saved *store.ShardState
 	// NextEpoch returns the epoch for a new login. If nil, the current time
 	// in milliseconds is used (tests).
@@ -65,12 +66,19 @@ type Shard struct {
 	sess  *session.Session
 	label string // x-dgw-shard
 
-	mu        sync.Mutex
-	sessionID string
-	resumeURL string
-	intents   uint64
-	epoch     int64
-	track     *tracker
+	scfg session.Config // template for new sessions
+
+	mu sync.Mutex
+	// sessIntents are the intents of the current session (logged in or
+	// resumed with).
+	sessIntents uint64
+	// next is a requested re-login; waiter is the one waiting for READY.
+	next, waiter *relogin
+	sessionID    string
+	resumeURL    string
+	intents      uint64
+	epoch        int64
+	track        *tracker
 
 	connected atomic.Bool
 
@@ -118,21 +126,72 @@ func New(cfg Config) *Shard {
 		case sv.ShardID != cfg.ID || sv.ShardCount != cfg.Count:
 			sh.log.Warn("saved session is for another shard layout; logging in", "saved", fmt.Sprintf("%d/%d", sv.ShardID, sv.ShardCount))
 			sh.pendingGap = sv
-		case cfg.Intents&^sv.Intents != 0:
-			// Milestone 6 resumes first and hands over without a gap.
-			sh.log.Warn("saved session lacks wanted intents; logging in", "saved_intents", sv.Intents, "intents", cfg.Intents)
-			sh.pendingGap = sv
 		default:
 			sh.sessionID, sh.resumeURL, sh.intents, sh.epoch = sv.SessionID, sv.ResumeURL, sv.Intents, sv.Epoch
 			sh.track = newTracker(sv.Seq)
 			scfg.Resume = &session.ResumeState{SessionID: sv.SessionID, ResumeURL: sv.ResumeURL, Seq: sv.Seq, Intents: sv.Intents}
 		}
 	}
+	sh.sessIntents = cfg.Intents
+	if scfg.Resume != nil {
+		sh.sessIntents = scfg.Resume.Intents
+	}
 	if cfg.Session != nil {
 		cfg.Session(&scfg)
 	}
+	sh.scfg = scfg
 	sh.sess = session.New(scfg)
 	return sh
+}
+
+// relogin is a request to log in again with other intents.
+type relogin struct {
+	intents, fallback uint64
+	done              chan error
+}
+
+// ErrBusy means a re-login is already in progress.
+var ErrBusy = errors.New("shard: a re-login is already in progress")
+
+// Relogin ends the session (close code 1000), announces events.gap and
+// logs in with intents. It returns once the new session is ready. If
+// Discord refuses the new session (4013 or 4014) the shard logs in again
+// with fallback and Relogin returns the *session.CloseError.
+//
+// A plain close loses the events in between; milestone 7 replaces it with
+// a handover.
+func (sh *Shard) Relogin(ctx context.Context, intents, fallback uint64) error {
+	req := &relogin{intents: intents, fallback: fallback, done: make(chan error, 1)}
+	sh.mu.Lock()
+	if sh.next != nil || sh.waiter != nil {
+		sh.mu.Unlock()
+		return ErrBusy
+	}
+	sh.next = req
+	sess := sh.sess
+	sh.mu.Unlock()
+	sess.Close(1000)
+	select {
+	case err := <-req.done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Intents returns the intents of the current session.
+func (sh *Shard) Intents() uint64 {
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	return sh.sessIntents
+}
+
+// startLocked replaces the session with a new login. sh.mu is held.
+func (sh *Shard) startLocked(intents uint64, waiter *relogin) {
+	scfg := sh.scfg
+	scfg.Intents, scfg.Resume = intents, nil
+	sh.sessIntents, sh.waiter = intents, waiter
+	sh.sess = session.New(scfg)
 }
 
 // Run runs the session until ctx is done or Discord refuses it. When it
@@ -141,7 +200,48 @@ func New(cfg Config) *Shard {
 func (sh *Shard) Run(ctx context.Context) error {
 	defer sh.pubCancel()
 	defer sh.connected.Store(false)
-	return sh.sess.Run(ctx)
+	for {
+		sh.mu.Lock()
+		sess := sh.sess
+		sh.mu.Unlock()
+		err := sess.Run(ctx)
+
+		sh.mu.Lock()
+		req, waiter := sh.next, sh.waiter
+		sh.next, sh.waiter = nil, nil
+		if ctx.Err() != nil {
+			sh.mu.Unlock()
+			for _, r := range []*relogin{req, waiter} {
+				if r != nil {
+					r.done <- ctx.Err()
+				}
+			}
+			return err
+		}
+		switch {
+		case req != nil:
+			// The old session ended on request: log in with the new intents.
+			oldID, oldSeq := sh.sessionID, sh.track.Confirmed()
+			sh.startLocked(req.intents, req)
+			sh.mu.Unlock()
+			if oldID != "" {
+				sh.announceGap(oldID, oldSeq, "intents changed: logged in again")
+			}
+			sh.log.Info("logging in with new intents", "intents", req.intents)
+		case waiter != nil:
+			// The new login failed before READY: go back.
+			if err == nil {
+				err = errors.New("session ended before READY")
+			}
+			sh.startLocked(waiter.fallback, nil)
+			sh.mu.Unlock()
+			sh.log.Error("Discord refused the new intents; logging in with the previous ones", "err", err)
+			waiter.done <- err
+		default:
+			sh.mu.Unlock()
+			return err
+		}
+	}
 }
 
 // Confirmed returns the current session's confirmed sequence.
@@ -222,10 +322,15 @@ func (sh *Shard) onReady(ev session.Event) {
 	t := newTracker(0)
 	t.skip(ev.Seq)
 	sh.mu.Lock()
-	sh.sessionID, sh.resumeURL, sh.intents, sh.epoch, sh.track = ready.SessionID, ready.ResumeGatewayURL, sh.cfg.Intents, epoch, t
+	sh.sessionID, sh.resumeURL, sh.intents, sh.epoch, sh.track = ready.SessionID, ready.ResumeGatewayURL, sh.sessIntents, epoch, t
 	gap := sh.pendingGap
 	sh.pendingGap = nil
+	waiter := sh.waiter
+	sh.waiter = nil
 	sh.mu.Unlock()
+	if waiter != nil {
+		defer func() { waiter.done <- nil }()
+	}
 	if sh.cfg.SaveNew != nil {
 		if err := sh.cfg.SaveNew(sh.pubCtx, sh.State()); err != nil {
 			sh.log.Error("saving the new session failed; it is saved again shortly", "err", err)
