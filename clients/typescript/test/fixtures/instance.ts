@@ -24,7 +24,7 @@ bot.on('*', async (data, meta) => {
   if (delay > 0) await sleep(delay);
 });
 bot.onError((err) => console.error(`${label}: ${err.message}`));
-console.log(`ready ${JSON.stringify(bot.queues)}`);
+console.log(`ready ${JSON.stringify(bot.queues)} ${bot.status}`);
 
 process.on('SIGTERM', () => {
   void bot.close().then(() => process.exit(0));

@@ -166,6 +166,7 @@ func startDGW(t *testing.T, intents ...string) *env {
 
 // instance is one client process.
 type instance struct {
+	ready string // the "ready ..." line
 	label string
 	cmd   *exec.Cmd
 	out   *lockedBuffer
@@ -222,6 +223,7 @@ func (e *env) start(label, service, intents string, extra ...string) *instance {
 	select {
 	case line := <-ready:
 		e.t.Logf("%s %s", label, line)
+		in.ready = line
 	case <-time.After(30 * time.Second):
 		e.t.Fatalf("%s did not register; stderr:\n%s", label, in.out.String())
 	}
@@ -430,4 +432,24 @@ func TestNoDirectMessages(t *testing.T) {
 	if n := len(e.sink.ids("dms", "")); n != len(dmIDs) {
 		t.Errorf("dms got %d events; want only the %d direct messages", n, len(dmIDs))
 	}
+}
+
+// A client asking for an intent dgw does not have yet is told it is
+// pending, and gets the events once dgw has logged in again with it.
+func TestNewIntentArrives(t *testing.T) {
+	e := startDGW(t, "GUILDS")
+	in := e.start("n1", "newintent", "GUILDS,GUILD_MESSAGES")
+	if !strings.HasSuffix(in.ready, " pending") {
+		t.Fatalf("registered as %q; want pending", in.ready)
+	}
+	waitFor(t, "the shard to log in with GUILD_MESSAGES", func() bool {
+		want, _ := spec.ParseNames([]string{"GUILDS", "GUILD_MESSAGES"})
+		for _, s := range e.srv.Sessions() {
+			if s.Connected && s.Intents == want {
+				return true
+			}
+		}
+		return false
+	})
+	e.waitIDs("newintent", []string{e.guildMessage(1, 0)})
 }
