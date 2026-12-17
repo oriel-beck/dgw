@@ -1,0 +1,30 @@
+{
+  "name": "@dgw/client",
+  "version": "0.1.0",
+  "description": "Client for dgw, a self-hosted Discord gateway that publishes events to RabbitMQ",
+  "private": true,
+  "license": "UNLICENSED",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist",
+    "src"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
+  },
+  "dependencies": {
+    "amqplib": "2.4.4",
+    "discord-api-types": "0.38.64"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript": "7.0.2"
+  }
+}
