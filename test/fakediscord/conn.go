@@ -368,6 +368,9 @@ func (c *conn) identify(raw json.RawMessage) {
 	s.deliverLocked(ss, "READY", ready)
 	if spec.Allowed("GUILD_CREATE", spec.ScopeGuild, ss.intents) {
 		for _, g := range mine {
+			if g.Unavailable {
+				continue
+			}
 			s.deliverLocked(ss, "GUILD_CREATE", guildPayload(g))
 		}
 	}

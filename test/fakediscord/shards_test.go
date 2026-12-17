@@ -235,3 +235,17 @@ func TestLatency(t *testing.T) {
 		t.Fatalf("slow session took only %v", d)
 	}
 }
+
+// An unavailable guild is in READY but gets no GUILD_CREATE.
+func TestUnavailableGuild(t *testing.T) {
+	s := New(Config{Guilds: []Guild{{ID: 1 << 22, Unavailable: true}, {ID: 2 << 22}}})
+	defer s.Close()
+	c, ready := login(t, s, false, mask(t, "GUILDS"))
+	if len(ready.Guilds) != 2 {
+		t.Fatalf("READY guilds %v", ready.Guilds)
+	}
+	if p := c.nextDispatch(); p.T != "GUILD_CREATE" || !jsonHas(p.D, "id", fmt.Sprint(2<<22)) {
+		t.Fatalf("got %s", p.Raw)
+	}
+	c.expectNothing(50 * time.Millisecond)
+}

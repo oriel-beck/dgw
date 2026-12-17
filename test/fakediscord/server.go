@@ -78,6 +78,9 @@ type Guild struct {
 	// Data is the GUILD_CREATE payload. If nil, a minimal guild is used. The
 	// "id" field is always set.
 	Data map[string]any
+	// Unavailable guilds are listed in READY but never get a GUILD_CREATE,
+	// as in an outage.
+	Unavailable bool
 }
 
 func (c *Config) defaults() {
