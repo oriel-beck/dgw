@@ -136,7 +136,7 @@ func newHarness(t *testing.T, ns string) *harness {
 	h.env = append(os.Environ(),
 		"DISCORD_TOKEN="+token, "AMQP_URL="+rabbit.URL, "NAMESPACE="+ns,
 		"DISCORD_API_URL="+h.srv.URL()+"/api/v10", "INTENTS=GUILD_MESSAGES,MESSAGE_CONTENT",
-		"LOG_LEVEL=debug", "SQLITE_PATH="+filepath.Join(t.TempDir(), "dgw.db"))
+		"LOG_LEVEL=debug", "SQLITE_PATH="+filepath.Join(t.TempDir(), "dgw.db"), "REST_LISTEN=127.0.0.1:0")
 	t.Cleanup(func() {
 		if t.Failed() {
 			t.Logf("dgw output:\n%s", h.out.String())

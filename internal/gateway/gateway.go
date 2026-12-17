@@ -8,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"sync"
 	"time"
 
 	"github.com/oriel-beck/dgw/internal/broker"
 	"github.com/oriel-beck/dgw/internal/control"
 	"github.com/oriel-beck/dgw/internal/discord"
+	"github.com/oriel-beck/dgw/internal/rest"
 	"github.com/oriel-beck/dgw/internal/session"
 	"github.com/oriel-beck/dgw/internal/shard"
 	"github.com/oriel-beck/dgw/internal/store"
@@ -58,7 +60,15 @@ type Config struct {
 	// Session lets tests adjust each session's config.
 	Session func(*session.Config)
 	// Shard lets tests adjust each shard's config.
-	Shard  func(*shard.Config)
+	Shard func(*shard.Config)
+
+	// REST proxy (see config.Config). RESTListen "" picks a free port on
+	// 127.0.0.1 (tests); REST lets tests adjust the proxy config.
+	RESTListen, RESTURL, RESTSecret string
+	RESTGlobalPerSecond             int
+	RESTMaxBody, RESTMaxTotalBody   int64
+	REST                            func(*rest.Config)
+
 	Logger *slog.Logger
 }
 
@@ -84,8 +94,17 @@ func Run(ctx context.Context, cfg Config) error {
 		return errors.New("gateway: no store")
 	}
 	log := cfg.Logger
+	if cfg.APIURL == "" {
+		cfg.APIURL = discord.DefaultAPIURL
+	}
 
-	api := &discord.Client{BaseURL: cfg.APIURL, Token: cfg.Token}
+	// The REST proxy first: dgw's own calls go through its limits too.
+	rs, err := startREST(ctx, cfg, log)
+	if err != nil {
+		return err
+	}
+	defer rs.stop(cfg.ShutdownTimeout)
+	api := &discord.Client{BaseURL: cfg.APIURL, Token: cfg.Token, HTTP: &http.Client{Transport: rs.proxy.Transport()}}
 	gb, err := api.GatewayBot(ctx)
 	if err != nil {
 		return fmt.Errorf("GET /gateway/bot: %w", err)
@@ -118,7 +137,7 @@ func Run(ctx context.Context, cfg Config) error {
 			}
 			return app.PrivilegedIntents(), nil
 		},
-		IdentifyInterval: cfg.IdentifyInterval,
+		IdentifyInterval: cfg.IdentifyInterval, RestURL: rs.url, RestSecret: rs.shared,
 		Budget: func(ctx context.Context) (control.Budget, error) {
 			gb, err := api.GatewayBot(ctx)
 			if err != nil {
