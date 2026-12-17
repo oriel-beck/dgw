@@ -70,6 +70,8 @@ type Config struct {
 	// Guilds the bot is in. Each is sent as GUILD_CREATE after READY to the
 	// shard that owns it.
 	Guilds []Guild
+	// REST sets the REST API's rate limits.
+	REST RESTConfig
 }
 
 // Guild is a guild the bot is in.
@@ -165,6 +167,7 @@ type Server struct {
 	failNext     []int
 	stats        Stats
 	commands     []Command
+	rest         *restState
 }
 
 type session struct {
@@ -196,6 +199,7 @@ func New(cfg Config) *Server {
 		remaining:    cfg.SessionStartTotal,
 		privileged:   cfg.Privileged,
 		appPriv:      cfg.Privileged,
+		rest:         newRESTState(cfg.REST),
 	}
 	s.hs = httptest.NewServer(http.HandlerFunc(s.serveHTTP))
 	return s
@@ -564,6 +568,8 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			"flags": flags,
 			"bot":   s.botUser(),
 		})
+	case strings.HasPrefix(r.URL.Path, "/api/v10/"):
+		s.serveREST(w, r)
 	default:
 		writeJSON(w, 404, map[string]any{"message": "404: Not Found", "code": 0})
 	}
