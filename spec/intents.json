@@ -1,5 +1,11 @@
 {
-  "$comment": "Gateway intents and the events each one enables, per scope. Source: Discord Gateway docs, 'List of Intents', read 2026-12-17. Events not listed under any intent are always sent.",
+  "$comment": "Gateway intents and the events each one enables, per scope. Source: Discord Gateway docs, 'List of Intents' and 'Receive Events', read 2026-12-17. Events not listed under any intent are always sent; 'always' lists them (READY and RESUMED are left out: dgw handles them and does not publish them).",
+  "always": [
+    "APPLICATION_COMMAND_PERMISSIONS_UPDATE", "CHANNEL_INFO",
+    "ENTITLEMENT_CREATE", "ENTITLEMENT_UPDATE", "ENTITLEMENT_DELETE",
+    "GUILD_MEMBERS_CHUNK", "INTERACTION_CREATE", "RATE_LIMITED", "SOUNDBOARD_SOUNDS",
+    "SUBSCRIPTION_CREATE", "SUBSCRIPTION_UPDATE", "SUBSCRIPTION_DELETE",
+    "USER_UPDATE", "VOICE_SERVER_UPDATE"],
   "intents": [
     {"name": "GUILDS", "bit": 0, "scopes": {"guild": [
       "GUILD_CREATE", "GUILD_UPDATE", "GUILD_DELETE",

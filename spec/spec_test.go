@@ -1,6 +1,9 @@
 package spec
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 func TestRequired(t *testing.T) {
 	gm, _ := ByName("GUILD_MESSAGES")
@@ -58,5 +61,41 @@ func TestMasks(t *testing.T) {
 	}
 	if Known()&(1<<40) != 0 {
 		t.Error("bit 40 is not a known intent")
+	}
+}
+
+func TestBindings(t *testing.T) {
+	gm, _ := ParseNames([]string{"GUILD_MESSAGES"})
+	dm, _ := ParseNames([]string{"DIRECT_MESSAGES"})
+	got := Bindings(gm|dm, []string{"MESSAGE_CREATE", "INTERACTION_CREATE", "NEW_THING", "MESSAGE_CREATE"})
+	want := []Binding{{"INTERACTION_CREATE", AnyScope}, {"MESSAGE_CREATE", ScopeDM}, {"MESSAGE_CREATE", ScopeGuild}, {"NEW_THING", AnyScope}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v", got)
+	}
+	// Only GUILD_MESSAGES: no direct messages.
+	for _, b := range Bindings(gm, nil) {
+		if b.Scope == ScopeDM {
+			t.Fatalf("dm binding %v", b)
+		}
+		if b.Event == "GUILD_CREATE" {
+			t.Fatal("GUILD_CREATE needs GUILDS")
+		}
+	}
+	all := map[string]bool{}
+	for _, b := range Bindings(gm, nil) {
+		all[b.Event] = true
+	}
+	for _, ev := range []string{"MESSAGE_CREATE", "INTERACTION_CREATE", "USER_UPDATE", "MESSAGE_DELETE_BULK"} {
+		if !all[ev] {
+			t.Errorf("missing %s", ev)
+		}
+	}
+}
+
+func TestUncovered(t *testing.T) {
+	gm, _ := ParseNames([]string{"GUILD_MESSAGES"})
+	got := Uncovered(gm, []string{"MESSAGE_CREATE", "GUILD_MEMBER_ADD", "INTERACTION_CREATE", "NEW_THING"})
+	if !reflect.DeepEqual(got, []string{"GUILD_MEMBER_ADD"}) {
+		t.Fatalf("got %v", got)
 	}
 }

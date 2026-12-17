@@ -41,6 +41,7 @@ var (
 	required   = map[Scope]map[string]uint64{}
 	privileged uint64
 	known      uint64
+	always     = map[string]bool{}
 )
 
 func init() {
@@ -51,9 +52,13 @@ func init() {
 			Privileged bool               `json:"privileged"`
 			Scopes     map[Scope][]string `json:"scopes"`
 		} `json:"intents"`
+		Always []string `json:"always"`
 	}
 	if err := json.Unmarshal(intentsJSON, &doc); err != nil {
 		panic("spec: bad intents.json: " + err.Error())
+	}
+	for _, ev := range doc.Always {
+		always[ev] = true
 	}
 	for _, d := range doc.Intents {
 		in := Intent{Name: d.Name, Bit: d.Bit, Privileged: d.Privileged, Events: d.Scopes}
@@ -124,6 +129,102 @@ func Names(mask uint64) []string {
 	for _, in := range Intents() {
 		if mask&in.Mask() != 0 {
 			out = append(out, in.Name)
+		}
+	}
+	return out
+}
+
+// Always reports whether event is sent without any intent, in any scope.
+func Always(event string) bool { return always[event] }
+
+// KnownEvent reports whether event is in the spec, under an intent or as an
+// always-sent event.
+func KnownEvent(event string) bool {
+	if always[event] {
+		return true
+	}
+	for _, m := range required {
+		if m[event] != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// AnyScope in a Binding means the event is wanted in every scope.
+const AnyScope Scope = "*"
+
+// Binding is one event in one scope that a service receives.
+type Binding struct {
+	Event string
+	Scope Scope
+}
+
+// Bindings returns the events and scopes a service with the given intents
+// receives. With no events it is everything the intents allow, plus the
+// always-sent events. Listed events narrow that; an event unknown to the
+// spec passes through in every scope, so new Discord events need no
+// release. The result is sorted.
+func Bindings(intents uint64, events []string) []Binding {
+	var out []Binding
+	add := func(ev string) {
+		if always[ev] || !KnownEvent(ev) {
+			out = append(out, Binding{ev, AnyScope})
+			return
+		}
+		for _, scope := range []Scope{ScopeGuild, ScopeDM, ScopeGlobal} {
+			if m := required[scope][ev]; m != 0 && intents&m != 0 {
+				out = append(out, Binding{ev, scope})
+			}
+		}
+	}
+	if len(events) == 0 {
+		seen := map[string]bool{}
+		for ev := range always {
+			seen[ev] = true
+		}
+		for _, m := range required {
+			for ev := range m {
+				seen[ev] = true
+			}
+		}
+		for ev := range seen {
+			add(ev)
+		}
+	} else {
+		seen := map[string]bool{}
+		for _, ev := range events {
+			if !seen[ev] {
+				seen[ev] = true
+				add(ev)
+			}
+		}
+	}
+	sort.Slice(out, func(a, b int) bool {
+		if out[a].Event != out[b].Event {
+			return out[a].Event < out[b].Event
+		}
+		return out[a].Scope < out[b].Scope
+	})
+	return out
+}
+
+// Uncovered returns the listed events that the intents never deliver: known
+// events whose intents are all missing.
+func Uncovered(intents uint64, events []string) []string {
+	var out []string
+	for _, ev := range events {
+		if always[ev] || !KnownEvent(ev) {
+			continue
+		}
+		covered := false
+		for _, m := range required {
+			if m[ev]&intents != 0 {
+				covered = true
+			}
+		}
+		if !covered {
+			out = append(out, ev)
 		}
 	}
 	return out
