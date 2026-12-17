@@ -1,0 +1,107 @@
+// Package discord is a minimal client for the few Discord REST calls dgw
+// makes for itself. Bots' own REST calls go through the REST proxy.
+package discord
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// DefaultAPIURL is Discord's REST API base.
+const DefaultAPIURL = "https://discord.com/api/v10"
+
+// UserAgent is sent with every request, in the format Discord asks for.
+const UserAgent = "DiscordBot (https://github.com/dgw, 0.1)"
+
+// Client calls Discord's REST API with the bot token.
+type Client struct {
+	// BaseURL defaults to DefaultAPIURL.
+	BaseURL string
+	Token   string
+	HTTP    *http.Client
+}
+
+// GatewayBot is the response of GET /gateway/bot.
+type GatewayBot struct {
+	URL               string            `json:"url"`
+	Shards            int               `json:"shards"`
+	SessionStartLimit SessionStartLimit `json:"session_start_limit"`
+}
+
+// SessionStartLimit is the login budget.
+type SessionStartLimit struct {
+	Total          int `json:"total"`
+	Remaining      int `json:"remaining"`
+	ResetAfter     int `json:"reset_after"` // milliseconds
+	MaxConcurrency int `json:"max_concurrency"`
+}
+
+// Application is the part of GET /applications/@me dgw uses.
+type Application struct {
+	ID    string `json:"id"`
+	Flags uint64 `json:"flags"`
+}
+
+// APIError is a non-2xx response.
+type APIError struct {
+	Status int
+	Body   string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("discord API: HTTP %d: %s", e.Status, e.Body)
+}
+
+// GatewayBot calls GET /gateway/bot.
+func (c *Client) GatewayBot(ctx context.Context) (GatewayBot, error) {
+	var gb GatewayBot
+	err := c.get(ctx, "/gateway/bot", &gb)
+	if err == nil && gb.SessionStartLimit.MaxConcurrency < 1 {
+		gb.SessionStartLimit.MaxConcurrency = 1
+	}
+	return gb, err
+}
+
+// Application calls GET /applications/@me.
+func (c *Client) Application(ctx context.Context) (Application, error) {
+	var app Application
+	return app, c.get(ctx, "/applications/@me", &app)
+}
+
+func (c *Client) get(ctx context.Context, path string, out any) error {
+	base := c.BaseURL
+	if base == "" {
+		base = DefaultAPIURL
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(base, "/")+path, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bot "+c.Token)
+	req.Header.Set("User-Agent", UserAgent)
+	hc := c.HTTP
+	if hc == nil {
+		hc = &http.Client{Timeout: 30 * time.Second}
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return fmt.Errorf("discord API %s: %w", path, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode/100 != 2 {
+		return &APIError{Status: resp.StatusCode, Body: string(body)}
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return fmt.Errorf("discord API %s: %w", path, err)
+	}
+	return nil
+}
