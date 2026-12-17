@@ -1,0 +1,421 @@
+package control
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/rand/v2"
+	"strconv"
+	"time"
+
+	amqp "github.com/rabbitmq/amqp091-go"
+
+	"github.com/oriel-beck/dgw/internal/broker"
+	"github.com/oriel-beck/dgw/internal/store"
+	"github.com/oriel-beck/dgw/spec"
+)
+
+// Config configures the control server.
+type Config struct {
+	AMQPURL string
+	Names   broker.Names
+	Store   store.Store
+	// Intents are what the shards run with. Until intents are dynamic,
+	// a registration may ask only for these.
+	Intents uint64
+	// QueueType is "classic" (default) or "quorum".
+	QueueType string
+	// HeartbeatInterval is what instances are told (default 15s);
+	// InstanceTimeout removes a silent instance (default 60s); ServiceTTL
+	// removes a service and its queues once it has had no instances that
+	// long (default 24h).
+	HeartbeatInterval time.Duration
+	InstanceTimeout   time.Duration
+	ServiceTTL        time.Duration
+	// ExpiryInterval is how often expiry is checked. Default 1s.
+	ExpiryInterval time.Duration
+	// ShardsReady returns how many shards are connected, of how many.
+	ShardsReady func() (ready, total int)
+	// RestURL is passed to instances (empty until the REST proxy exists).
+	RestURL                string
+	MinBackoff, MaxBackoff time.Duration
+	ConnectionName         string
+	Logger                 *slog.Logger
+}
+
+// Server answers control requests. It keeps all state in one goroutine.
+type Server struct {
+	cfg      Config
+	log      *slog.Logger
+	services map[string]*service
+	topo     *topology
+	now      func() time.Time
+}
+
+// New loads the saved services.
+func New(ctx context.Context, cfg Config) (*Server, error) {
+	if cfg.QueueType == "" {
+		cfg.QueueType = "classic"
+	}
+	if cfg.QueueType != "classic" && cfg.QueueType != "quorum" {
+		return nil, fmt.Errorf("control: queue type %q: want classic or quorum", cfg.QueueType)
+	}
+	if cfg.HeartbeatInterval <= 0 {
+		cfg.HeartbeatInterval = 15 * time.Second
+	}
+	if cfg.InstanceTimeout <= 0 {
+		cfg.InstanceTimeout = 60 * time.Second
+	}
+	if cfg.ServiceTTL <= 0 {
+		cfg.ServiceTTL = 24 * time.Hour
+	}
+	if cfg.ExpiryInterval <= 0 {
+		cfg.ExpiryInterval = time.Second
+	}
+	if cfg.MinBackoff <= 0 {
+		cfg.MinBackoff = 200 * time.Millisecond
+	}
+	if cfg.MaxBackoff <= 0 {
+		cfg.MaxBackoff = 15 * time.Second
+	}
+	if cfg.ConnectionName == "" {
+		cfg.ConnectionName = "dgw control"
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	s := &Server{cfg: cfg, log: cfg.Logger.With("component", "control"), services: map[string]*service{}, now: time.Now}
+	saved, err := cfg.Store.LoadServices(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("control: load services: %w", err)
+	}
+	for _, r := range saved {
+		sv, err := unmarshalService(r.Data, s.now())
+		if err != nil {
+			s.log.Error("ignoring a saved service that cannot be read", "service", r.Name, "err", err)
+			continue
+		}
+		s.services[sv.Name] = sv
+	}
+	return s, nil
+}
+
+// Run serves requests until ctx is done, reconnecting to RabbitMQ as
+// needed. Events keep flowing while control is down; only registrations
+// wait.
+func (s *Server) Run(ctx context.Context) error {
+	failures := 0
+	for {
+		healthy, err := s.serve(ctx)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if healthy {
+			failures = 0
+		}
+		failures++
+		wait := min(s.cfg.MaxBackoff, s.cfg.MinBackoff<<min(failures-1, 16))
+		wait = wait/2 + rand.N(wait/2+1)
+		s.log.Warn("control disconnected from RabbitMQ; retrying", "in", wait.Round(time.Millisecond), "err", err)
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return nil
+		}
+	}
+}
+
+// serve runs one connection. healthy reports whether it got as far as
+// consuming requests.
+func (s *Server) serve(ctx context.Context) (healthy bool, err error) {
+	conn, err := amqp.DialConfig(s.cfg.AMQPURL, amqp.Config{
+		Properties: amqp.Table{"connection_name": s.cfg.ConnectionName},
+	})
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	ch, err := conn.Channel()
+	if err != nil {
+		return false, err
+	}
+	if err := broker.DeclareExchanges(ch, s.cfg.Names); err != nil {
+		return false, err
+	}
+	q := s.cfg.Names.ControlQueue()
+	// Requests are answered within seconds or not at all; an old one is
+	// useless to the instance that sent it.
+	if _, err := ch.QueueDeclare(q, true, false, false, false, amqp.Table{"x-message-ttl": int64(30000)}); err != nil {
+		return false, err
+	}
+	if err := ch.QueueBind(q, broker.ControlKey, s.cfg.Names.Control(), false, nil); err != nil {
+		return false, err
+	}
+	s.topo = &topology{conn: conn, names: s.cfg.Names, queueType: s.cfg.QueueType}
+	now := s.now()
+	for _, sv := range s.services {
+		// Heartbeats could not arrive while control was disconnected.
+		for _, in := range sv.Instances {
+			in.lastSeen = now
+		}
+		if err := s.topo.ensure(sv); err != nil {
+			s.log.Error("declaring a saved service failed", "service", sv.Name, "err", err)
+			if !errors.Is(err, errConflict) {
+				return false, err
+			}
+		}
+	}
+	if err := ch.Qos(50, 0, false); err != nil {
+		return false, err
+	}
+	reqs, err := ch.Consume(q, "", false, true, false, false, nil)
+	if err != nil {
+		return false, err
+	}
+	s.log.Info("control ready", "services", len(s.services))
+	tick := time.NewTicker(s.cfg.ExpiryInterval)
+	defer tick.Stop()
+	closed := conn.NotifyClose(make(chan *amqp.Error, 1))
+	for {
+		select {
+		case <-ctx.Done():
+			return true, nil
+		case e := <-closed:
+			if e == nil {
+				return true, errors.New("connection closed")
+			}
+			return true, e
+		case <-tick.C:
+			s.expire(ctx)
+		case d, ok := <-reqs:
+			if !ok {
+				return true, errors.New("request channel closed")
+			}
+			reply := s.handle(ctx, d.Body)
+			if d.ReplyTo != "" {
+				if err := s.reply(ctx, ch, d, reply); err != nil {
+					return true, err
+				}
+			}
+			_ = d.Ack(false)
+		}
+	}
+}
+
+func (s *Server) reply(ctx context.Context, ch *amqp.Channel, d amqp.Delivery, r Reply) error {
+	body, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return ch.PublishWithContext(pctx, "", d.ReplyTo, false, false, amqp.Publishing{
+		ContentType: "application/json", CorrelationId: d.CorrelationId, Body: body,
+	})
+}
+
+// handle answers one request.
+func (s *Server) handle(ctx context.Context, body []byte) Reply {
+	r, rej := decode(body)
+	if rej != nil {
+		s.log.Info("request rejected", "code", rej.code, "err", rej.msg)
+		return rej.reply()
+	}
+	var (
+		reply Reply
+		err   *rejection
+	)
+	switch r.Type {
+	case TypeRegister:
+		reply, err = s.register(ctx, r)
+	case TypeHeartbeat:
+		reply, err = s.heartbeat(r)
+	case TypeUnregister:
+		reply, err = s.unregister(ctx, r)
+	}
+	if err != nil {
+		s.log.Info("request rejected", "type", r.Type, "service", r.Service, "instance", r.InstanceID, "code", err.code, "err", err.msg)
+		return err.reply()
+	}
+	return reply
+}
+
+func (s *Server) register(ctx context.Context, r Request) (Reply, *rejection) {
+	start := s.now()
+	g, rej := validateRegister(r)
+	if rej != nil {
+		return Reply{}, rej
+	}
+	if missing := g.intents &^ s.cfg.Intents; missing != 0 {
+		rej := reject(CodeIntentNotAllowed, "dgw runs with fixed intents (INTENTS); these are not among them")
+		rej.missing = intentNames(missing)
+		return Reply{}, rej
+	}
+	sv, exists := s.services[g.service]
+	if exists && sv.conflicts(g) {
+		return Reply{}, reject(CodeQueueConfigConflict,
+			"service %s exists with other queue settings (mode %s, ordering %s, %d partitions, TTL %ds, %d bytes); remove it first",
+			sv.Name, sv.Mode, sv.Ordering, sv.Partitions, sv.TTLMs/1000, sv.MaxBytes)
+	}
+	if !exists {
+		sv = newService(g)
+	}
+	in := sv.Instances[g.instance]
+	if in == nil {
+		in = &instance{Registered: s.now().UnixMilli()}
+	}
+	prev := sv.Instances[g.instance]
+	in.Intents, in.Events, in.lastSeen = g.intents, g.events, s.now()
+	sv.Instances[g.instance] = in
+	sv.EmptySince = 0
+
+	undo := func() {
+		if !exists {
+			return
+		}
+		if prev == nil {
+			delete(sv.Instances, g.instance)
+		}
+	}
+	// An existing service was declared when control connected.
+	if !exists {
+		if err := s.topo.ensure(sv); err != nil {
+			undo()
+			if errors.Is(err, errConflict) {
+				return Reply{}, reject(CodeQueueConfigConflict, "%v", err)
+			}
+			return Reply{}, reject(CodeBadRequest, "declaring queues failed: %v", err)
+		}
+	}
+	if sv.Mode == ModeBroadcast {
+		if err := s.topo.instance(sv, g.instance); err != nil {
+			undo()
+			return Reply{}, reject(CodeQueueConfigConflict, "%v", err)
+		}
+	}
+	keys, interactions, _ := sv.wanted()
+	if err := s.topo.bind(sv, keys, interactions); err != nil {
+		undo()
+		return Reply{}, reject(CodeBadRequest, "binding failed: %v", err)
+	}
+	s.services[sv.Name] = sv
+	in.lastSeen = s.now() // declaring may have taken a while
+	s.save(ctx, sv)
+	s.log.Info("instance registered", "service", sv.Name, "instance", g.instance,
+		"instances", len(sv.Instances), "intents", spec.Names(g.intents), "took", s.now().Sub(start).Round(time.Millisecond))
+	return s.active(sv, g.instance), nil
+}
+
+func (s *Server) heartbeat(r Request) (Reply, *rejection) {
+	sv := s.services[r.Service]
+	if sv == nil || sv.Instances[r.InstanceID] == nil {
+		return Reply{}, reject(CodeUnknownInstance, "register again")
+	}
+	sv.Instances[r.InstanceID].lastSeen = s.now()
+	return s.active(sv, r.InstanceID), nil
+}
+
+func (s *Server) unregister(ctx context.Context, r Request) (Reply, *rejection) {
+	removed := Reply{Status: StatusRemoved, Queues: []string{}, Partitions: []int{}, MissingIntents: []string{}}
+	sv := s.services[r.Service]
+	if sv == nil {
+		return removed, nil
+	}
+	if r.RemoveService {
+		s.removeService(ctx, sv, "removed by instance "+r.InstanceID)
+		return removed, nil
+	}
+	if sv.Instances[r.InstanceID] == nil {
+		return removed, nil
+	}
+	s.dropInstance(ctx, sv, r.InstanceID, true)
+	return removed, nil
+}
+
+// dropInstance removes an instance and updates the bindings.
+func (s *Server) dropInstance(ctx context.Context, sv *service, id string, deleteQueue bool) {
+	delete(sv.Instances, id)
+	if sv.Mode == ModeBroadcast && deleteQueue {
+		if err := s.topo.removeInstance(sv, id); err != nil {
+			s.log.Error("deleting an instance queue failed", "service", sv.Name, "instance", id, "err", err)
+		}
+	}
+	if len(sv.Instances) == 0 {
+		sv.EmptySince = s.now().UnixMilli()
+	} else {
+		keys, interactions, _ := sv.wanted()
+		if err := s.topo.bind(sv, keys, interactions); err != nil {
+			s.log.Error("updating bindings failed", "service", sv.Name, "err", err)
+		}
+	}
+	s.save(ctx, sv)
+	s.log.Info("instance removed", "service", sv.Name, "instance", id, "instances", len(sv.Instances))
+}
+
+func (s *Server) removeService(ctx context.Context, sv *service, why string) {
+	if err := s.topo.remove(sv); err != nil {
+		s.log.Error("deleting a service's queues failed", "service", sv.Name, "err", err)
+		return
+	}
+	delete(s.services, sv.Name)
+	if err := s.cfg.Store.DeleteService(ctx, sv.Name); err != nil {
+		s.log.Error("forgetting a service failed", "service", sv.Name, "err", err)
+	}
+	s.log.Info("service removed", "service", sv.Name, "reason", why)
+}
+
+// expire removes silent instances, and services empty for ServiceTTL.
+func (s *Server) expire(ctx context.Context) {
+	now := s.now()
+	for _, sv := range s.services {
+		for id, in := range sv.Instances {
+			if now.Sub(in.lastSeen) > s.cfg.InstanceTimeout {
+				s.log.Warn("instance stopped sending heartbeats", "service", sv.Name, "instance", id)
+				// A broadcast queue keeps what arrives until it expires
+				// unused, in case the instance comes back.
+				s.dropInstance(ctx, sv, id, false)
+			}
+		}
+		if len(sv.Instances) == 0 && sv.EmptySince != 0 &&
+			now.Sub(time.UnixMilli(sv.EmptySince)) > s.cfg.ServiceTTL {
+			s.removeService(ctx, sv, "no instances for "+s.cfg.ServiceTTL.String())
+		}
+	}
+}
+
+func (s *Server) save(ctx context.Context, sv *service) {
+	if err := s.cfg.Store.SaveService(ctx, sv.Name, sv.marshal()); err != nil {
+		s.log.Error("saving a service failed", "service", sv.Name, "err", err)
+	}
+}
+
+// active is the reply for a live instance: what it should consume now.
+func (s *Server) active(sv *service, id string) Reply {
+	r := Reply{Status: StatusActive, Queues: []string{}, MissingIntents: []string{},
+		HeartbeatSeconds: max(1, int(s.cfg.HeartbeatInterval/time.Second)), RestURL: s.cfg.RestURL}
+	r.Partitions = sv.partitionsFor(id)
+	if sv.Mode == ModeBroadcast {
+		r.Queues = append(r.Queues, s.cfg.Names.InstanceQueue(sv.Name, id))
+	}
+	for _, p := range r.Partitions {
+		r.Queues = append(r.Queues, s.cfg.Names.PartitionQueue(sv.Name, p))
+	}
+	if sv.Interactions {
+		r.InteractionsQueue = s.cfg.Names.InteractionsQueue(sv.Name)
+	}
+	if s.cfg.ShardsReady != nil {
+		ready, total := s.cfg.ShardsReady()
+		r.ShardsReady = strconv.Itoa(ready) + "/" + strconv.Itoa(total)
+	}
+	return r
+}
+
+func intentNames(mask uint64) []string {
+	names := spec.Names(mask)
+	if unknown := mask &^ spec.Known(); unknown != 0 {
+		names = append(names, strconv.FormatUint(unknown, 10))
+	}
+	return names
+}

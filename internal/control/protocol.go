@@ -1,0 +1,231 @@
+// Package control handles registrations: instances ask for events, and
+// control creates their queues and bindings, assigns partitions and expires
+// instances and services that go quiet.
+package control
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+
+	"github.com/oriel-beck/dgw/spec"
+)
+
+// Version is the protocol version, "v" in every request.
+const Version = 1
+
+// Request types.
+const (
+	TypeRegister   = "register"
+	TypeHeartbeat  = "heartbeat"
+	TypeUnregister = "unregister"
+)
+
+// Reply statuses.
+const (
+	StatusActive         = "active"
+	StatusPending        = "pending"
+	StatusApprovalNeeded = "approval_needed"
+	StatusRejected       = "rejected"
+	StatusRemoved        = "removed"
+)
+
+// Rejection codes.
+const (
+	CodeIntentNotAllowed    = "INTENT_NOT_ALLOWED"
+	CodeEventNotCovered     = "EVENT_NOT_COVERED"
+	CodeQueueConfigConflict = "QUEUE_CONFIG_CONFLICT"
+	CodeBadRequest          = "BAD_REQUEST"
+	// CodeUnknownInstance answers a heartbeat from an instance control does
+	// not know (it expired, or the service was removed). The instance
+	// registers again.
+	CodeUnknownInstance = "UNKNOWN_INSTANCE"
+)
+
+// Modes and orderings.
+const (
+	ModeShared     = "shared"
+	ModeBroadcast  = "broadcast"
+	OrderingGuild  = "guild"
+	OrderingNone   = "none"
+	MaxPartitions  = 64
+	defaultTTLSecs = 600
+	defaultMaxSize = 1 << 30
+)
+
+// Request is a message on the control exchange.
+type Request struct {
+	Type          string          `json:"type"`
+	V             int             `json:"v"`
+	Service       string          `json:"service"`
+	InstanceID    string          `json:"instanceId"`
+	Intents       json.RawMessage `json:"intents,omitempty"`
+	Events        []string        `json:"events,omitempty"`
+	Mode          string          `json:"mode,omitempty"`
+	Ordering      string          `json:"ordering,omitempty"`
+	Partitions    int             `json:"partitions,omitempty"`
+	Queue         *QueueOptions   `json:"queue,omitempty"`
+	RemoveService bool            `json:"removeService,omitempty"`
+}
+
+// QueueOptions change a service's queue limits.
+type QueueOptions struct {
+	MessageTTLSeconds int64 `json:"messageTtlSeconds,omitempty"`
+	MaxBytes          int64 `json:"maxBytes,omitempty"`
+}
+
+// Reply answers a request.
+type Reply struct {
+	Status  string `json:"status"`
+	Code    string `json:"code,omitempty"`
+	Message string `json:"message,omitempty"`
+	// Queues are the event queues this instance consumes now.
+	Queues []string `json:"queues"`
+	// Partitions are the partition numbers behind Queues (shared mode).
+	Partitions []int `json:"partitions"`
+	// InteractionsQueue, if set, holds the service's interactions; every
+	// instance consumes it.
+	InteractionsQueue string   `json:"interactionsQueue,omitempty"`
+	MissingIntents    []string `json:"missingIntents"`
+	ShardsReady       string   `json:"shardsReady,omitempty"`
+	HeartbeatSeconds  int      `json:"heartbeatSeconds,omitempty"`
+	RestURL           string   `json:"restUrl,omitempty"`
+}
+
+// rejection is a request control refuses.
+type rejection struct {
+	code    string
+	msg     string
+	missing []string
+}
+
+func (r *rejection) Error() string { return r.code + ": " + r.msg }
+
+func reject(code, format string, args ...any) *rejection {
+	return &rejection{code: code, msg: fmt.Sprintf(format, args...)}
+}
+
+func (r *rejection) reply() Reply {
+	return Reply{Status: StatusRejected, Code: r.code, Message: r.msg, Queues: []string{},
+		Partitions: []int{}, MissingIntents: orEmpty(r.missing)}
+}
+
+func orEmpty[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
+}
+
+var (
+	serviceRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+	instanceRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	eventRe    = regexp.MustCompile(`^[A-Z0-9_]{1,64}$`)
+)
+
+// registration is a validated register request.
+type registration struct {
+	service    string
+	instance   string
+	intents    uint64
+	events     []string
+	mode       string
+	ordering   string
+	partitions int
+	ttlMs      int64
+	maxBytes   int64
+}
+
+// decode parses and checks a request's common fields.
+func decode(body []byte) (Request, *rejection) {
+	var r Request
+	if err := json.Unmarshal(body, &r); err != nil {
+		return r, reject(CodeBadRequest, "not a JSON request: %v", err)
+	}
+	if r.V != Version {
+		return r, reject(CodeBadRequest, "protocol version %d is not supported; use %d", r.V, Version)
+	}
+	switch r.Type {
+	case TypeRegister, TypeHeartbeat, TypeUnregister:
+	default:
+		return r, reject(CodeBadRequest, "unknown request type %q", r.Type)
+	}
+	if !serviceRe.MatchString(r.Service) {
+		return r, reject(CodeBadRequest, "service %q: use 1-63 lowercase letters, digits, '-' and '_'", r.Service)
+	}
+	if !instanceRe.MatchString(r.InstanceID) {
+		return r, reject(CodeBadRequest, "instanceId %q: use 1-64 letters, digits, '-' and '_'", r.InstanceID)
+	}
+	return r, nil
+}
+
+// validateRegister checks a register request and fills in defaults.
+func validateRegister(r Request) (registration, *rejection) {
+	g := registration{service: r.Service, instance: r.InstanceID, events: r.Events,
+		mode: r.Mode, ordering: r.Ordering, partitions: r.Partitions,
+		ttlMs: defaultTTLSecs * 1000, maxBytes: defaultMaxSize}
+	intents, err := parseIntents(r.Intents)
+	if err != nil {
+		return g, reject(CodeBadRequest, "intents: %v", err)
+	}
+	g.intents = intents
+	for _, ev := range r.Events {
+		if !eventRe.MatchString(ev) {
+			return g, reject(CodeBadRequest, "event %q: use Discord's event names, like MESSAGE_CREATE", ev)
+		}
+	}
+	if g.mode == "" {
+		g.mode = ModeShared
+	}
+	if g.mode != ModeShared && g.mode != ModeBroadcast {
+		return g, reject(CodeBadRequest, "mode %q: want shared or broadcast", g.mode)
+	}
+	if g.ordering == "" {
+		g.ordering = OrderingGuild
+	}
+	if g.ordering != OrderingGuild && g.ordering != OrderingNone {
+		return g, reject(CodeBadRequest, "ordering %q: want guild or none", g.ordering)
+	}
+	if g.partitions == 0 {
+		g.partitions = 1
+	}
+	if g.partitions < 1 || g.partitions > MaxPartitions {
+		return g, reject(CodeBadRequest, "partitions %d: want 1 to %d", g.partitions, MaxPartitions)
+	}
+	if g.mode == ModeBroadcast && g.partitions != 1 {
+		return g, reject(CodeBadRequest, "broadcast mode has no partitions")
+	}
+	if q := r.Queue; q != nil {
+		if q.MessageTTLSeconds < 0 || q.MaxBytes < 0 {
+			return g, reject(CodeBadRequest, "queue limits must be positive")
+		}
+		if q.MessageTTLSeconds > 0 {
+			g.ttlMs = q.MessageTTLSeconds * 1000
+		}
+		if q.MaxBytes > 0 {
+			g.maxBytes = q.MaxBytes
+		}
+	}
+	if missing := spec.Uncovered(g.intents, g.events); len(missing) > 0 {
+		return g, reject(CodeEventNotCovered, "the intents never deliver %s", strings.Join(missing, ", "))
+	}
+	return g, nil
+}
+
+// parseIntents accepts a list of names or a bitfield.
+func parseIntents(raw json.RawMessage) (uint64, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return 0, errors.New("required: a list of names or a bitfield")
+	}
+	var n uint64
+	if err := json.Unmarshal(raw, &n); err == nil {
+		return n, nil
+	}
+	var names []string
+	if err := json.Unmarshal(raw, &names); err != nil {
+		return 0, errors.New("want a list of names or a bitfield")
+	}
+	return spec.ParseNames(names)
+}
