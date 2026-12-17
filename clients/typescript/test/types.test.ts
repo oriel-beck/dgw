@@ -21,3 +21,17 @@ test('DgwError says whether to retry', () => {
   assert.equal(new DgwError('UNAVAILABLE', 'x').retryable, true);
   assert.equal(new DgwError('INTENT_NOT_ALLOWED', 'x').retryable, false);
 });
+
+test('rest uses the generated secret unless one is configured', () => {
+  const bot = new Bot({ amqpUrl: 'amqp://unused', service: 'svc', intents: [] });
+  assert.equal(bot.rest, undefined);
+  const reply = {
+    status: 'active' as const, queues: [], partitions: [], missingIntents: [], blockedIntents: [],
+    restUrl: 'http://127.0.0.1:8833/api/v10', restSecret: 'generated',
+  };
+  bot.lastReply = reply;
+  assert.deepEqual(bot.rest, { url: 'http://127.0.0.1:8833/api/v10', token: 'generated', headers: { 'X-Dgw-Service': 'svc' } });
+  const own = new Bot({ amqpUrl: 'amqp://unused', service: 'svc', intents: [], restSecret: 'mine' });
+  own.lastReply = { ...reply, restSecret: undefined };
+  assert.equal(own.rest?.token, 'mine');
+});

@@ -66,7 +66,10 @@ export interface Reply {
   blockedIntents: string[];
   shardsReady?: string;
   heartbeatSeconds?: number;
+  /** The REST proxy's base URL (Discord's paths below it). */
   restUrl?: string;
+  /** The proxy's secret, only when dgw generated it (REST_PROXY_SECRET unset). */
+  restSecret?: string;
 }
 
 /** Names under a namespace; mirrors broker.Names. */

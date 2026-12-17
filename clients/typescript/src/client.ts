@@ -69,7 +69,19 @@ export interface ConnectOptions {
   requestTimeoutMs?: number;
   /** How long connect() waits for dgw to come up. Default 60 s. */
   connectTimeoutMs?: number;
+  /** dgw's REST_PROXY_SECRET, if the operator set one. Otherwise dgw sends its generated secret. */
+  restSecret?: string;
   logger?: Logger;
+}
+
+/** Where to send Discord REST calls: dgw's proxy, which holds the real token and the rate limits. */
+export interface RestTarget {
+  /** Base URL, e.g. http://127.0.0.1:8833/api/v10. */
+  url: string;
+  /** Use as the bot token: send "Authorization: Bot <token>". dgw swaps in the real one. */
+  token: string;
+  /** Extra headers: X-Dgw-Service labels this service's requests in dgw. */
+  headers: Record<string, string>;
 }
 
 /** dgw refused a request, or could not be reached. */
@@ -225,6 +237,17 @@ export class Bot {
   onError(handler: (err: Error) => void): this {
     this.errorHandlers.push(handler);
     return this;
+  }
+
+  /**
+   * The REST proxy, once registered. For example with discord.js:
+   * `new REST({ api: rest.url.replace(/\/v10$/, '') }).setToken(rest.token)`.
+   */
+  get rest(): RestTarget | undefined {
+    const url = this.lastReply?.restUrl;
+    const token = this.opts.restSecret ?? this.lastReply?.restSecret;
+    if (!url || !token) return undefined;
+    return { url, token, headers: { 'X-Dgw-Service': this.service } };
   }
 
   /** The queues consumed now. */
