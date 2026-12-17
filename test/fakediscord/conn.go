@@ -42,9 +42,9 @@ type conn struct {
 	noAck        atomic.Bool
 	lastBeat     atomic.Int64 // unix nanos
 
-	session *session    // guarded by Server.mu
+	session *session     // guarded by Server.mu
 	latency atomic.Int64 // delivery delay in nanoseconds (Config.Latency)
-	sends   []time.Time // read loop only
+	sends   []time.Time  // read loop only
 }
 
 func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
