@@ -139,6 +139,8 @@ func (sh *Shard) message(ev session.Event) broker.Message {
 				"x-dgw-v":     int32(ProtocolVersion),
 				"x-dgw-shard": sh.label,
 				"x-dgw-pos":   strconv.FormatInt(sh.epoch.Load(), 10) + "-" + strconv.FormatInt(ev.Seq, 10),
+				// AMQP timestamps hold whole seconds only.
+				"x-dgw-received-ms": ev.ReceivedAt.UnixMilli(),
 			},
 			Body: ev.Data,
 		},

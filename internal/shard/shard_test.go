@@ -82,6 +82,10 @@ func TestMessageProperties(t *testing.T) {
 	if p.Headers["x-dgw-v"] != int32(1) || p.Headers["x-dgw-shard"] != "0/1" || p.Headers["x-dgw-pos"] != "500-2" {
 		t.Fatalf("headers %v", p.Headers)
 	}
+	ms, _ := p.Headers["x-dgw-received-ms"].(int64)
+	if ms != p.Timestamp.UnixMilli() || ms < before.UnixMilli() || ms > time.Now().UnixMilli() {
+		t.Fatalf("x-dgw-received-ms %v, timestamp %v", p.Headers["x-dgw-received-ms"], p.Timestamp)
+	}
 }
 
 // A new login moves to a higher epoch; a resume keeps it. READY and RESUMED

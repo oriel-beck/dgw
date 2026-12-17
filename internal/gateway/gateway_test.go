@@ -187,6 +187,10 @@ func TestRoutingKeysEndToEnd(t *testing.T) {
 		if d.Headers["x-dgw-v"] != int32(1) || d.Headers["x-dgw-shard"] != "0/1" || !strings.HasSuffix(pos, fmt.Sprintf("-%d", seq)) {
 			t.Errorf("%s: headers %v", c.ev.Name, d.Headers)
 		}
+		if ms, ok := d.Headers["x-dgw-received-ms"].(int64); !ok || time.Since(time.UnixMilli(ms)) > time.Minute ||
+			ms/1000 != d.Timestamp.Unix() {
+			t.Errorf("%s: x-dgw-received-ms %v (%T), timestamp %v", c.ev.Name, d.Headers["x-dgw-received-ms"], d.Headers["x-dgw-received-ms"], d.Timestamp)
+		}
 	}
 }
 
