@@ -13,6 +13,7 @@ import (
 
 	"github.com/oriel-beck/dgw/internal/broker"
 	"github.com/oriel-beck/dgw/internal/session"
+	"github.com/oriel-beck/dgw/internal/store"
 	"github.com/oriel-beck/dgw/spec"
 	"github.com/oriel-beck/dgw/test/fakediscord"
 )
@@ -262,42 +263,57 @@ func TestSavedWithFewerIntentsResumes(t *testing.T) {
 	}
 }
 
-// Relogin ends the session, announces the gap and logs in with the new
-// intents.
-func TestRelogin(t *testing.T) {
+// A handover opens the new session before closing the old one: no
+// events.gap, one login, and the old session ends with 1000.
+func TestHandover(t *testing.T) {
 	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, IdentifyInterval: time.Millisecond})
 	defer srv.Close()
 	rec := &recorder{ch: make(chan broker.Message, 100), auto: true}
 	gm, _ := spec.ParseNames([]string{"GUILD_MESSAGES"})
 	gmdm, _ := spec.ParseNames([]string{"GUILD_MESSAGES", "DIRECT_MESSAGES"})
-	sh := runWith(t, srv, rec, func(c *Config) { c.Intents = gm })
+	var saved []string
+	var mu sync.Mutex
+	sh := runWith(t, srv, rec, func(c *Config) {
+		c.Intents = gm
+		c.SaveNew = func(_ context.Context, st store.ShardState) error {
+			mu.Lock()
+			defer mu.Unlock()
+			saved = append(saved, st.SessionID)
+			return nil
+		}
+	})
 	waitFor(t, sh.Connected)
 	old := sh.State().SessionID
-	if err := sh.Relogin(context.Background(), gmdm, gm); err != nil {
+	if err := sh.Handover(context.Background(), gmdm); err != nil {
 		t.Fatal(err)
 	}
-	if sh.Intents() != gmdm || sh.State().Intents != gmdm || sh.State().SessionID == old || !sh.Connected() {
-		t.Fatalf("after relogin: %+v", sh.State())
+	st := sh.State()
+	if sh.Intents() != gmdm || st.Intents != gmdm || st.SessionID == old || !sh.Connected() {
+		t.Fatalf("after the handover: %+v", st)
 	}
-	m := rec.next(t)
-	if m.RoutingKey != "events.gap" || !strings.Contains(string(m.Publishing.Body), old) {
-		t.Fatalf("got %s %s", m.RoutingKey, m.Publishing.Body)
+	mu.Lock()
+	if len(saved) != 2 || saved[1] != st.SessionID {
+		t.Fatalf("saved %v", saved)
 	}
-	// The fake counts the old connection's close when its read loop ends,
-	// which can be just after the new session is ready.
+	mu.Unlock()
 	waitFor(t, func() bool { return srv.Stats().BadCloses == 1 })
-	if st := srv.Stats(); st.Identifies != 2 || st.BadCloses != 1 {
+	if st := srv.Stats(); st.Identifies != 2 {
 		t.Fatalf("stats %+v", st)
 	}
-	srv.Dispatch(fakediscord.Event{Name: "MESSAGE_CREATE", Scope: spec.ScopeDM, Data: map[string]any{"channel_id": "5"}})
-	if m := rec.next(t); m.Publishing.Type != "MESSAGE_CREATE" {
-		t.Fatalf("got %s", m.Publishing.Type)
+	srv.Dispatch(fakediscord.Event{Name: "MESSAGE_CREATE", Scope: spec.ScopeDM, Data: map[string]any{"id": "1", "channel_id": "5"}})
+	if m := rec.next(t); m.Publishing.Type != "MESSAGE_CREATE" || !strings.HasPrefix(m.Publishing.MessageId, st.SessionID) {
+		t.Fatalf("got %s %s", m.RoutingKey, m.Publishing.MessageId)
+	}
+	select {
+	case m := <-rec.ch:
+		t.Fatalf("unexpected %s %s", m.RoutingKey, m.Publishing.Body)
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 
-// When Discord refuses the new intents, the shard goes back to the old
-// ones and keeps publishing.
-func TestReloginRefused(t *testing.T) {
+// When Discord refuses the new intents, the old session never stopped: no
+// gap and no second login.
+func TestHandoverRefused(t *testing.T) {
 	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, IdentifyInterval: time.Millisecond, NoPrivileged: true})
 	defer srv.Close()
 	rec := &recorder{ch: make(chan broker.Message, 100), auto: true}
@@ -305,38 +321,24 @@ func TestReloginRefused(t *testing.T) {
 	members, _ := spec.ParseNames([]string{"GUILD_MEMBERS"})
 	sh := runWith(t, srv, rec, func(c *Config) { c.Intents = gm })
 	waitFor(t, sh.Connected)
-	done := make(chan error, 1)
-	go func() { done <- sh.Relogin(context.Background(), gm|members, gm) }()
-	// The new session never gets ready: the shard keeps reporting the old
-	// intents throughout.
-	var err error
-	for waiting := true; waiting; {
-		select {
-		case err = <-done:
-			waiting = false
-		default:
-			if in := sh.Intents(); in != gm {
-				t.Fatalf("intents %d during the re-login", in)
-			}
-		}
-	}
+	old := sh.State()
+	err := sh.Handover(context.Background(), gm|members)
 	var ce *session.CloseError
 	if !errors.As(err, &ce) || ce.Code != 4014 {
-		t.Fatalf("relogin: %v", err)
+		t.Fatalf("handover: %v", err)
 	}
-	waitFor(t, sh.Connected)
-	if sh.Intents() != gm {
-		t.Fatalf("intents %d", sh.Intents())
+	if sh.Intents() != gm || sh.State().SessionID != old.SessionID || !sh.Connected() {
+		t.Fatalf("after: %+v", sh.State())
 	}
-	if m := rec.next(t); m.RoutingKey != "events.gap" {
-		t.Fatalf("got %s", m.RoutingKey)
-	}
-	srv.Dispatch(fakediscord.Event{Name: "MESSAGE_CREATE", GuildID: 1 << 22, Data: map[string]any{"guild_id": "4194304"}})
+	srv.Dispatch(fakediscord.Event{Name: "MESSAGE_CREATE", GuildID: 1 << 22, Data: map[string]any{"id": "1", "guild_id": "4194304"}})
 	if m := rec.next(t); m.Publishing.Type != "MESSAGE_CREATE" {
 		t.Fatalf("got %s %s", m.RoutingKey, m.Publishing.Type)
 	}
-	if err := sh.Relogin(context.Background(), gm, gm); err != nil {
-		t.Fatalf("a later relogin: %v", err)
+	if st := srv.Stats(); st.Identifies != 1 || st.BadCloses != 0 {
+		t.Fatalf("stats %+v", st)
+	}
+	if err := sh.Handover(context.Background(), gm); err != nil {
+		t.Fatalf("a later handover: %v", err)
 	}
 }
 

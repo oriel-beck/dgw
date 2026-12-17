@@ -68,7 +68,7 @@ func runIntents(args []string, in io.Reader, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "  Intents:  %s\n", strings.Join(p.Names, ", "))
 	fmt.Fprintf(stdout, "  Cost:     %d logins (one per shard), %d of %d left today\n", p.Cost, p.Remaining, p.Total)
 	fmt.Fprintf(stdout, "  Duration: about %s\n", (time.Duration(p.EstimatedSec) * time.Second).String())
-	fmt.Fprintln(stdout, "  Each shard logs in again; events during its re-login are lost (events.gap).")
+	fmt.Fprintln(stdout, "  Each shard opens a session with the new intents and hands over without a gap.")
 	if args[0] == "status" {
 		return 0
 	}

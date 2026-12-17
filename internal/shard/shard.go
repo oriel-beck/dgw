@@ -36,7 +36,7 @@ type Config struct {
 	Token      string
 	GatewayURL string
 	// Intents for the first login (a saved session is resumed with its
-	// own intents; Relogin changes them).
+	// own intents; Handover changes them).
 	Intents   uint64
 	Names     broker.Names
 	Publisher Publisher
@@ -57,37 +57,111 @@ type Config struct {
 	// Session lets tests adjust the session config.
 	Session func(*session.Config)
 	Logger  *slog.Logger
+
+	// Handover timings. Defaults: BurstTimeout 15s, BufferWindow 10s,
+	// FingerprintWindow 20s, CompareWindow 10s (see Handover).
+	BurstTimeout      time.Duration
+	BufferWindow      time.Duration
+	FingerprintWindow time.Duration
+	CompareWindow     time.Duration
+	// OnHandover, if set, is called at each handover step, on the goroutine
+	// doing it (tests use it to crash at a chosen step).
+	OnHandover func(HandoverStep)
 }
 
-// Shard runs one session and publishes its events.
+// HandoverStep names a point in a handover.
+type HandoverStep string
+
+// Handover steps, in order.
+const (
+	StepOpened   HandoverStep = "opened"   // the new session is starting
+	StepReady    HandoverStep = "ready"    // it is READY; its GUILD_CREATE burst runs
+	StepSwitched HandoverStep = "switched" // events come from the new session; it is not saved yet
+	StepSaved    HandoverStep = "saved"    // the new session is saved; the old one is still open
+	StepClosed   HandoverStep = "closed"   // the old session is closed
+)
+
+// Shard runs a shard's session and publishes its events. During a
+// handover it runs two: the old one publishes until the new one takes over.
 type Shard struct {
 	cfg   Config
 	log   *slog.Logger
-	sess  *session.Session
-	label string // x-dgw-shard
+	label string         // x-dgw-shard
+	scfg  session.Config // template for new sessions
 
-	scfg session.Config // template for new sessions
-
-	mu sync.Mutex
-	// sessIntents are the intents of the current session (logged in or
-	// resumed with).
-	sessIntents uint64
-	// next is a requested re-login; waiter is the one waiting for READY.
-	next, waiter *relogin
-	sessionID    string
-	resumeURL    string
-	intents      uint64
-	epoch        int64
-	track        *tracker
-
-	connected atomic.Bool
-
+	mu  sync.Mutex
+	cur *line // the session that publishes and is saved
+	ho  *handover
+	cmp *compare
 	// pendingGap is a lost saved session, announced after the next READY.
 	pendingGap *store.ShardState
+
+	runCtx  context.Context // set by Run
+	running int             // lines whose session is running
+	exits   chan lineExit
 
 	// pubCtx is cancelled when Run has given up on publishing.
 	pubCtx    context.Context
 	pubCancel context.CancelFunc
+}
+
+// line is one Discord session of the shard.
+type line struct {
+	sess      *session.Session
+	cancel    context.CancelFunc
+	connected atomic.Bool
+
+	// Guarded by Shard.mu. intents are the session's (logged in or resumed
+	// with); the rest is set at READY.
+	intents   uint64
+	sessionID string
+	resumeURL string
+	epoch     int64
+	track     *tracker
+}
+
+type lineExit struct {
+	l   *line
+	err error
+}
+
+// handover is a change of intents in progress, until the switch.
+type handover struct {
+	intents uint64
+	cand    *line
+	// mu serializes the new session's events with the switch.
+	mu       sync.Mutex
+	finished sync.Once
+	done     chan error
+
+	// Guarded by Shard.mu.
+	old      *fpSet // what the old session published
+	buf      []buffered
+	ready    bool
+	burst    map[uint64]bool // guilds whose GUILD_CREATE is still due
+	timer    *time.Timer
+	switched bool
+	skipped  int   // burst events not published
+	lastSeq  int64 // of the new session's buffered events
+}
+
+func (ho *handover) finish(err error) {
+	ho.finished.Do(func() { ho.done <- err })
+}
+
+// buffered is an event of the new session held until the switch.
+type buffered struct {
+	ev   session.Event
+	fp   string
+	done func() // marks it done in the new session's tracker
+}
+
+// compare drops events of the new session the old one published, for a
+// while after the switch.
+type compare struct {
+	l     *line
+	set   *fpSet
+	until time.Time
 }
 
 // New creates a shard.
@@ -101,104 +175,171 @@ func New(cfg Config) *Shard {
 	if cfg.QueueBytes <= 0 {
 		cfg.QueueBytes = 8 << 20
 	}
+	for _, d := range []struct {
+		v   *time.Duration
+		def time.Duration
+	}{
+		{&cfg.BurstTimeout, 15 * time.Second}, {&cfg.BufferWindow, 10 * time.Second},
+		{&cfg.FingerprintWindow, 20 * time.Second}, {&cfg.CompareWindow, 10 * time.Second},
+	} {
+		if *d.v <= 0 {
+			*d.v = d.def
+		}
+	}
 	sh := &Shard{
 		cfg:   cfg,
 		log:   cfg.Logger.With("shard", cfg.ID),
 		label: fmt.Sprintf("%d/%d", cfg.ID, cfg.Count),
-		track: newTracker(0),
+		exits: make(chan lineExit, 4),
 	}
 	sh.pubCtx, sh.pubCancel = context.WithCancel(context.Background())
-	scfg := session.Config{
+	sh.scfg = session.Config{
 		Token:         cfg.Token,
 		GatewayURL:    cfg.GatewayURL,
 		ShardID:       cfg.ID,
 		ShardCount:    cfg.Count,
-		Intents:       cfg.Intents,
 		WaitIdentify:  cfg.WaitIdentify,
-		Handler:       sh.handle,
-		OnState:       sh.onState,
-		ResumeSeq:     sh.Confirmed,
 		MaxQueueBytes: cfg.QueueBytes,
 		Logger:        cfg.Logger,
 	}
+	if cfg.Session != nil {
+		cfg.Session(&sh.scfg)
+	}
+	var resume *session.ResumeState
 	if sv := cfg.Saved; sv != nil && sv.SessionID != "" {
 		switch {
 		case sv.ShardID != cfg.ID || sv.ShardCount != cfg.Count:
 			sh.log.Warn("saved session is for another shard layout; logging in", "saved", fmt.Sprintf("%d/%d", sv.ShardID, sv.ShardCount))
 			sh.pendingGap = sv
 		default:
-			sh.sessionID, sh.resumeURL, sh.intents, sh.epoch = sv.SessionID, sv.ResumeURL, sv.Intents, sv.Epoch
-			sh.track = newTracker(sv.Seq)
-			scfg.Resume = &session.ResumeState{SessionID: sv.SessionID, ResumeURL: sv.ResumeURL, Seq: sv.Seq, Intents: sv.Intents}
+			resume = &session.ResumeState{SessionID: sv.SessionID, ResumeURL: sv.ResumeURL, Seq: sv.Seq, Intents: sv.Intents}
 		}
 	}
-	sh.sessIntents = cfg.Intents
-	if scfg.Resume != nil {
-		sh.sessIntents = scfg.Resume.Intents
+	if resume != nil {
+		sh.cur = sh.newLine(resume.Intents, resume)
+		sh.cur.epoch = cfg.Saved.Epoch
+	} else {
+		sh.cur = sh.newLine(cfg.Intents, nil)
 	}
-	if cfg.Session != nil {
-		cfg.Session(&scfg)
-	}
-	sh.scfg = scfg
-	sh.sess = session.New(scfg)
 	return sh
 }
 
-// relogin is a request to log in again with other intents.
-type relogin struct {
-	intents, fallback uint64
-	done              chan error
+// newLine creates a session: a resume of saved state, or a new login.
+func (sh *Shard) newLine(intents uint64, resume *session.ResumeState) *line {
+	l := &line{intents: intents, track: newTracker(0)}
+	if resume != nil {
+		l.sessionID, l.resumeURL, l.track = resume.SessionID, resume.ResumeURL, newTracker(resume.Seq)
+	}
+	scfg := sh.scfg
+	scfg.Intents, scfg.Resume = intents, resume
+	scfg.Handler = func(ev session.Event) { sh.handle(l, ev) }
+	scfg.OnState = func(st session.State) { sh.onState(l, st) }
+	scfg.ResumeSeq = func() int64 { return sh.tracker(l).Confirmed() }
+	l.sess = session.New(scfg)
+	return l
 }
 
-// ErrBusy means a re-login is already in progress.
-var ErrBusy = errors.New("shard: a re-login is already in progress")
-
-// Relogin ends the session (close code 1000), announces events.gap and
-// logs in with intents. It returns once the new session is ready. If
-// Discord refuses the new session (4013 or 4014) the shard logs in again
-// with fallback and Relogin returns the *session.CloseError.
-//
-// A plain close loses the events in between; milestone 7 replaces it with
-// a handover.
-func (sh *Shard) Relogin(ctx context.Context, intents, fallback uint64) error {
-	req := &relogin{intents: intents, fallback: fallback, done: make(chan error, 1)}
+func (sh *Shard) tracker(l *line) *tracker {
 	sh.mu.Lock()
-	if sh.next != nil || sh.waiter != nil {
+	defer sh.mu.Unlock()
+	return l.track
+}
+
+// startLocked runs a line's session. sh.mu is held and Run has started.
+func (sh *Shard) startLocked(l *line) {
+	ctx, cancel := context.WithCancel(sh.runCtx)
+	l.cancel = cancel
+	sh.running++
+	go func() {
+		err := l.sess.Run(ctx)
+		cancel()
+		sh.exits <- lineExit{l, err}
+	}()
+}
+
+// ErrBusy means a handover is already in progress.
+var ErrBusy = errors.New("shard: a handover is already in progress")
+
+// errNotRunning means Handover was called before Run.
+var errNotRunning = errors.New("shard: not running")
+
+// Handover changes the shard's intents without a gap:
+//
+//  1. Open a second session with the new intents.
+//  2. Keep publishing from the old one, remembering fingerprints of what it
+//     published in the last FingerprintWindow.
+//  3. Wait for the new session's READY and its GUILD_CREATE burst (at most
+//     BurstTimeout after READY). The burst is not published.
+//  4. Buffer the new session's other events, the last BufferWindow of them.
+//  5. Switch: publish from the new session only.
+//  6. Publish the buffered events the old session had not published, and
+//     drop new events it had published for another CompareWindow.
+//  7. Save the new session, then close the old one with 1000.
+//
+// It returns once the switch is done. If the new session fails before the
+// switch, the old one stays and Handover returns the error: a
+// *session.CloseError if Discord refused the session (4013 or 4014). A crash
+// before step 7 leaves the old session saved; it is resumed and control
+// starts the handover again.
+func (sh *Shard) Handover(ctx context.Context, intents uint64) error {
+	sh.mu.Lock()
+	switch {
+	case sh.runCtx == nil:
+		sh.mu.Unlock()
+		return errNotRunning
+	case sh.ho != nil:
 		sh.mu.Unlock()
 		return ErrBusy
 	}
-	sh.next = req
-	sess := sh.sess
+	ho := &handover{intents: intents, done: make(chan error, 1), old: newFPSet(sh.cfg.FingerprintWindow)}
+	ho.cand = sh.newLine(intents, nil)
+	sh.ho = ho
+	from := sh.cur.intents
+	sh.startLocked(ho.cand)
 	sh.mu.Unlock()
-	sess.Close(1000)
+	sh.log.Info("handover: opening a session with the new intents", "from", from, "to", intents)
+	sh.step(StepOpened)
 	select {
-	case err := <-req.done:
+	case err := <-ho.done:
 		return err
 	case <-ctx.Done():
+		sh.abort(ho, ctx.Err())
 		return ctx.Err()
 	}
 }
 
-// Intents returns the intents of the current session. During a re-login
-// it returns the previous ones until the new session is ready.
+func (sh *Shard) step(s HandoverStep) {
+	if sh.cfg.OnHandover != nil {
+		sh.cfg.OnHandover(s)
+	}
+}
+
+// abort drops the new session before the switch; the old one stays.
+func (sh *Shard) abort(ho *handover, err error) {
+	ho.mu.Lock()
+	defer ho.mu.Unlock()
+	sh.mu.Lock()
+	if sh.ho != ho {
+		sh.mu.Unlock()
+		return // switched or aborted already
+	}
+	sh.ho = nil
+	if ho.timer != nil {
+		ho.timer.Stop()
+	}
+	ho.buf = nil
+	sh.mu.Unlock()
+	ho.cand.sess.Close(1000)
+	sh.log.Error("handover failed; keeping the old session", "err", err)
+	ho.finish(err)
+}
+
+// Intents returns the intents of the publishing session. During a
+// handover they are the old session's until the switch.
 func (sh *Shard) Intents() uint64 {
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
-	switch {
-	case sh.next != nil:
-		return sh.sessIntents // the old session is still closing
-	case sh.waiter != nil:
-		return sh.waiter.fallback
-	}
-	return sh.sessIntents
-}
-
-// startLocked replaces the session with a new login. sh.mu is held.
-func (sh *Shard) startLocked(intents uint64, waiter *relogin) {
-	scfg := sh.scfg
-	scfg.Intents, scfg.Resume = intents, nil
-	sh.sessIntents, sh.waiter = intents, waiter
-	sh.sess = session.New(scfg)
+	return sh.cur.intents
 }
 
 // Run runs the session until ctx is done or Discord refuses it. When it
@@ -206,100 +347,149 @@ func (sh *Shard) startLocked(intents uint64, waiter *relogin) {
 // drain timed out); confirms may still be outstanding.
 func (sh *Shard) Run(ctx context.Context) error {
 	defer sh.pubCancel()
-	defer sh.connected.Store(false)
-	for {
-		sh.mu.Lock()
-		sess := sh.sess
+	sh.mu.Lock()
+	if sh.runCtx != nil {
 		sh.mu.Unlock()
-		err := sess.Run(ctx)
+		return errors.New("shard: Run called twice")
+	}
+	sh.runCtx = ctx
+	sh.startLocked(sh.cur)
+	sh.mu.Unlock()
 
+	var (
+		result   error
+		stopping bool
+	)
+	for {
+		ex := <-sh.exits
 		sh.mu.Lock()
-		req, waiter := sh.next, sh.waiter
-		sh.next, sh.waiter = nil, nil
-		if ctx.Err() != nil {
-			sh.mu.Unlock()
-			for _, r := range []*relogin{req, waiter} {
-				if r != nil {
-					r.done <- ctx.Err()
-				}
-			}
-			return err
-		}
+		sh.running--
+		ho := sh.ho
 		switch {
-		case req != nil:
-			// The old session ended on request: log in with the new intents.
-			oldID, oldSeq := sh.sessionID, sh.track.Confirmed()
-			sh.startLocked(req.intents, req)
-			sh.mu.Unlock()
-			if oldID != "" {
-				sh.announceGap(oldID, oldSeq, "intents changed: logged in again")
+		case ex.l == sh.cur:
+			// The publishing session ended (ctx done or a fatal close):
+			// stop everything.
+			if !stopping {
+				stopping, result = true, ex.err
 			}
-			sh.log.Info("logging in with new intents", "intents", req.intents)
-		case waiter != nil:
-			// The new login failed before READY: go back.
+			if ho != nil {
+				err := ex.err
+				if ctx.Err() != nil {
+					err = ctx.Err()
+				} else if err == nil {
+					err = errors.New("the old session ended")
+				}
+				go sh.abort(ho, err)
+				ho.cand.cancel()
+			}
+		case ho != nil && ex.l == ho.cand:
+			err := ex.err
 			if err == nil {
-				err = errors.New("session ended before READY")
+				err = errors.New("the new session ended before the switch")
 			}
-			sh.startLocked(waiter.fallback, nil)
-			sh.mu.Unlock()
-			sh.log.Error("Discord refused the new intents; logging in with the previous ones", "err", err)
-			waiter.done <- err
-		default:
-			sh.mu.Unlock()
-			return err
+			go sh.abort(ho, err)
+		}
+		done := stopping && sh.running == 0
+		cur := sh.cur
+		sh.mu.Unlock()
+		if done {
+			cur.connected.Store(false)
+			return result
 		}
 	}
 }
 
-// Confirmed returns the current session's confirmed sequence.
-func (sh *Shard) Confirmed() int64 {
+// Confirmed returns the publishing session's confirmed sequence.
+func (sh *Shard) Confirmed() int64 { return sh.tracker(sh.current()).Confirmed() }
+
+func (sh *Shard) current() *line {
 	sh.mu.Lock()
-	t := sh.track
-	sh.mu.Unlock()
-	return t.Confirmed()
+	defer sh.mu.Unlock()
+	return sh.cur
 }
 
 // Epoch returns the current position epoch.
 func (sh *Shard) Epoch() int64 {
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
-	return sh.epoch
+	return sh.cur.epoch
 }
 
-// Connected reports whether the session is logged in or resumed and
-// receiving events.
-func (sh *Shard) Connected() bool { return sh.connected.Load() }
+// Connected reports whether the publishing session is logged in or resumed
+// and receiving events.
+func (sh *Shard) Connected() bool { return sh.current().connected.Load() }
 
-// State returns what a restart needs. SessionID is empty before the first
-// login.
+// State returns what a restart needs: the publishing session. SessionID is
+// empty before the first login.
 func (sh *Shard) State() store.ShardState {
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
+	l := sh.cur
 	return store.ShardState{
 		ShardID: sh.cfg.ID, ShardCount: sh.cfg.Count,
-		SessionID: sh.sessionID, ResumeURL: sh.resumeURL,
-		Seq: sh.track.Confirmed(), Intents: sh.intents, Epoch: sh.epoch,
+		SessionID: l.sessionID, ResumeURL: l.resumeURL,
+		Seq: l.track.Confirmed(), Intents: l.intents, Epoch: l.epoch,
 	}
 }
 
-// handle runs on the session's delivery goroutine, in event order.
-func (sh *Shard) handle(ev session.Event) {
+// handle runs on a session's delivery goroutine, in event order.
+func (sh *Shard) handle(l *line, ev session.Event) {
+	sh.mu.Lock()
+	ho := sh.ho
+	cand := ho != nil && ho.cand == l
+	sh.mu.Unlock()
+	if cand {
+		sh.handleNew(ho, l, ev)
+		return
+	}
 	switch ev.Name {
 	case "READY":
-		sh.onReady(ev)
-		return
+		sh.onReady(l, ev)
 	case "RESUMED":
-		sh.mu.Lock()
-		t := sh.track
+		sh.tracker(l).skip(ev.Seq)
+	default:
+		sh.publish(l, ev)
+	}
+}
+
+// publish publishes an event of l if l is the publishing session.
+func (sh *Shard) publish(l *line, ev session.Event) {
+	sh.mu.Lock()
+	t := l.track
+	if l != sh.cur {
+		// The old session after a switch.
 		sh.mu.Unlock()
 		t.skip(ev.Seq)
 		return
 	}
-	sh.mu.Lock()
-	t, epoch := sh.track, sh.epoch
-	sh.mu.Unlock()
-	msg := sh.message(ev, epoch)
+	var fp string
+	now := time.Now()
+	if c := sh.cmp; c != nil {
+		switch {
+		case c.l != l || now.After(c.until):
+			sh.cmp = nil
+		default:
+			fp = fingerprint(ev.Name, ev.Data)
+			if c.set.take(fp) {
+				sh.mu.Unlock()
+				t.skip(ev.Seq) // the old session published it
+				return
+			}
+		}
+	}
+	if ho := sh.ho; ho != nil {
+		if fp == "" {
+			fp = fingerprint(ev.Name, ev.Data)
+		}
+		ho.old.add(fp, now)
+	}
+	msg := sh.message(ev, l.epoch)
 	msg.Confirmed = t.add(ev.Seq)
+	sh.mu.Unlock()
+	sh.send(msg, ev)
+}
+
+func (sh *Shard) send(msg broker.Message, ev session.Event) {
 	if err := sh.cfg.Publisher.Publish(sh.pubCtx, msg); err != nil {
 		// Left unconfirmed: a restart resumes before it and Discord
 		// replays it.
@@ -307,14 +497,130 @@ func (sh *Shard) handle(ev session.Event) {
 	}
 }
 
+// handleNew handles an event of the new session before the switch.
+func (sh *Shard) handleNew(ho *handover, l *line, ev session.Event) {
+	ho.mu.Lock()
+	defer ho.mu.Unlock()
+	sh.mu.Lock()
+	switch {
+	case ho.switched:
+		// Switched (by the burst timer) since handle looked.
+		sh.mu.Unlock()
+		sh.handle(l, ev)
+		return
+	case sh.ho != ho:
+		// Aborted: the session is closing.
+		t := l.track
+		sh.mu.Unlock()
+		t.skip(ev.Seq)
+		return
+	}
+	sh.mu.Unlock()
+
+	switch ev.Name {
+	case "READY":
+		sh.onReady(l, ev)
+		return
+	case "RESUMED":
+		sh.tracker(l).skip(ev.Seq)
+		return
+	}
+	now := time.Now()
+	sh.mu.Lock()
+	t := l.track
+	if ev.Seq <= ho.lastSeq {
+		// Replayed after a resume of the new session: already handled.
+		sh.mu.Unlock()
+		t.skip(ev.Seq)
+		return
+	}
+	ho.lastSeq = ev.Seq
+	if ev.Name == "GUILD_CREATE" && ho.burst[ev.ID] {
+		// Part of the burst: state the old session already had.
+		// TODO(m9): feed it to the guild cache.
+		delete(ho.burst, ev.ID)
+		ho.skipped++
+		over := ho.ready && len(ho.burst) == 0
+		sh.mu.Unlock()
+		t.skip(ev.Seq)
+		if over {
+			sh.switchOver(ho, "burst over")
+		}
+		return
+	}
+	ho.buf = append(ho.buf, buffered{ev: ev, fp: fingerprint(ev.Name, ev.Data), done: t.add(ev.Seq)})
+	// Keep only the last BufferWindow; older events are the old session's
+	// to publish.
+	i := 0
+	for i < len(ho.buf) && now.Sub(ho.buf[i].ev.ReceivedAt) > sh.cfg.BufferWindow {
+		ho.buf[i].done()
+		i++
+	}
+	if i > 0 {
+		ho.buf = append(ho.buf[:0], ho.buf[i:]...)
+	}
+	sh.mu.Unlock()
+}
+
+// switchOver makes the new session the publishing one (steps 5 to 7).
+// ho.mu is held.
+func (sh *Shard) switchOver(ho *handover, why string) {
+	sh.mu.Lock()
+	if sh.ho != ho || ho.switched {
+		sh.mu.Unlock()
+		return
+	}
+	ho.switched = true
+	if ho.timer != nil {
+		ho.timer.Stop()
+	}
+	sh.ho = nil
+	old, l := sh.cur, ho.cand
+	sh.cur = l
+	var pub []buffered
+	for _, b := range ho.buf {
+		if ho.old.take(b.fp) {
+			b.done()
+		} else {
+			pub = append(pub, b)
+		}
+	}
+	dropped := len(ho.buf) - len(pub)
+	ho.buf = nil
+	ho.old.window = 0 // keep the rest for the comparison
+	sh.cmp = &compare{l: l, set: ho.old, until: time.Now().Add(sh.cfg.CompareWindow)}
+	epoch := l.epoch
+	sh.mu.Unlock()
+	for _, b := range pub {
+		msg := sh.message(b.ev, epoch)
+		msg.Confirmed = b.done
+		sh.send(msg, b.ev)
+	}
+	sh.step(StepSwitched)
+	if sh.cfg.SaveNew != nil {
+		if err := sh.cfg.SaveNew(sh.pubCtx, sh.State()); err != nil {
+			sh.log.Error("saving the new session failed; it is saved again shortly", "err", err)
+		}
+	}
+	sh.step(StepSaved)
+	old.sess.Close(1000)
+	sh.step(StepClosed)
+	sh.log.Info("handover done", "why", why, "intents", ho.intents, "buffered_published", len(pub),
+		"buffered_dropped", dropped, "burst_skipped", ho.skipped)
+	ho.finish(nil)
+}
+
 // onReady starts a new session: a new tracker and a higher epoch, so later
 // positions sort after everything the previous session published. It runs
-// in event order, so events of the old session still queued keep the old
-// epoch and tracker.
-func (sh *Shard) onReady(ev session.Event) {
+// in event order, so events of the session still queued from before keep
+// the old epoch and tracker.
+func (sh *Shard) onReady(l *line, ev session.Event) {
 	var ready struct {
 		SessionID        string `json:"session_id"`
 		ResumeGatewayURL string `json:"resume_gateway_url"`
+		Guilds           []struct {
+			ID string `json:"id"`
+		} `json:"guilds"`
 	}
 	_ = json.Unmarshal(ev.Data, &ready)
 	epoch := time.Now().UnixMilli()
@@ -329,14 +635,42 @@ func (sh *Shard) onReady(ev session.Event) {
 	t := newTracker(0)
 	t.skip(ev.Seq)
 	sh.mu.Lock()
-	sh.sessionID, sh.resumeURL, sh.intents, sh.epoch, sh.track = ready.SessionID, ready.ResumeGatewayURL, sh.sessIntents, epoch, t
-	gap := sh.pendingGap
-	sh.pendingGap = nil
-	waiter := sh.waiter
-	sh.waiter = nil
+	l.sessionID, l.resumeURL, l.epoch, l.track = ready.SessionID, ready.ResumeGatewayURL, epoch, t
+	ho := sh.ho
+	if ho != nil && ho.cand == l {
+		// The new session of a handover: wait for its burst.
+		ho.ready = true
+		ho.burst = map[uint64]bool{}
+		if l.intents&guildsIntent != 0 {
+			for _, g := range ready.Guilds {
+				if id, err := strconv.ParseUint(g.ID, 10, 64); err == nil {
+					ho.burst[id] = true
+				}
+			}
+		}
+		over := len(ho.burst) == 0
+		if !over {
+			ho.timer = time.AfterFunc(sh.cfg.BurstTimeout, func() {
+				ho.mu.Lock()
+				defer ho.mu.Unlock()
+				sh.switchOver(ho, "burst timeout")
+			})
+		}
+		sh.mu.Unlock()
+		sh.log.Info("handover: new session ready", "session", ready.SessionID, "burst_guilds", len(ready.Guilds))
+		sh.step(StepReady)
+		if over {
+			sh.switchOver(ho, "no burst")
+		}
+		return
+	}
+	var gap *store.ShardState
+	if l == sh.cur {
+		gap, sh.pendingGap = sh.pendingGap, nil
+	}
 	sh.mu.Unlock()
-	if waiter != nil {
-		defer func() { waiter.done <- nil }()
+	if l != sh.current() {
+		return
 	}
 	if sh.cfg.SaveNew != nil {
 		if err := sh.cfg.SaveNew(sh.pubCtx, sh.State()); err != nil {
@@ -348,20 +682,34 @@ func (sh *Shard) onReady(ev session.Event) {
 	}
 }
 
+// guildsIntent is GUILDS: without it there is no GUILD_CREATE burst.
+const guildsIntent = 1 << 0
+
 // onState runs on the session's read loop and must not block.
-func (sh *Shard) onState(st session.State) {
+func (sh *Shard) onState(l *line, st session.State) {
 	switch st.Kind {
 	case session.StateReady, session.StateResumed:
-		sh.connected.Store(true)
+		l.connected.Store(true)
 	case session.StateDisconnected, session.StateSessionLost:
-		sh.connected.Store(false)
+		l.connected.Store(false)
 	}
-	if st.Kind == session.StateSessionLost {
-		reason := "session lost"
-		if st.Err != nil {
-			reason = st.Err.Error()
-		}
-		go sh.announceGap(st.SessionID, sh.Confirmed(), reason)
+	if st.Kind != session.StateSessionLost {
+		return
+	}
+	sh.mu.Lock()
+	cur := l == sh.cur
+	ho := sh.ho
+	sh.mu.Unlock()
+	reason := "session lost"
+	if st.Err != nil {
+		reason = st.Err.Error()
+	}
+	switch {
+	case cur:
+		go sh.announceGap(st.SessionID, sh.tracker(l).Confirmed(), reason)
+	case ho != nil && ho.cand == l:
+		// Logging the new session in again would spend another login.
+		go sh.abort(ho, fmt.Errorf("the new session was lost before the switch: %s", reason))
 	}
 }
 

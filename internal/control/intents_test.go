@@ -13,7 +13,7 @@ import (
 	"github.com/oriel-beck/dgw/spec"
 )
 
-// fakeFleet records re-logins. Intents in refuse make a login fail with
+// fakeFleet records handovers. Intents in refuse make a login fail with
 // 4014, like Discord with a privileged intent that is not enabled.
 type fakeFleet struct {
 	mu       sync.Mutex
@@ -33,12 +33,11 @@ func (f *fakeFleet) ShardIntents() []uint64 {
 	return slices.Clone(f.intents)
 }
 
-func (f *fakeFleet) Relogin(_ context.Context, id int, intents, fallback uint64) error {
+func (f *fakeFleet) Handover(_ context.Context, id int, intents uint64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.relogins = append(f.relogins, relog{id, intents})
 	if intents&f.refuse != 0 {
-		f.intents[id] = fallback
 		return &session.CloseError{Code: 4014, Reason: "Disallowed intent(s)."}
 	}
 	f.intents[id] = intents

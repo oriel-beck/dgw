@@ -40,9 +40,10 @@ const (
 type Fleet interface {
 	// ShardIntents returns the intents of each shard's session.
 	ShardIntents() []uint64
-	// Relogin logs shard id in again with intents; if Discord refuses them
-	// it goes back to fallback and returns the *session.CloseError.
-	Relogin(ctx context.Context, id int, intents, fallback uint64) error
+	// Handover moves shard id to a session with intents, without a gap.
+	// If Discord refuses them the shard keeps its session and Handover
+	// returns the *session.CloseError.
+	Handover(ctx context.Context, id int, intents uint64) error
 }
 
 // Budget is Discord's login budget (GET /gateway/bot session_start_limit).
@@ -328,7 +329,7 @@ func (s *Server) change(ctx context.Context, p plan, approved bool) outcome {
 
 	// One shard first: if Discord refuses the intents, stop there.
 	first := p.shards[0]
-	if err := s.cfg.Fleet.Relogin(ctx, first, p.intents, p.current[first]); err != nil {
+	if err := s.cfg.Fleet.Handover(ctx, first, p.intents); err != nil {
 		var ce *session.CloseError
 		if errors.As(err, &ce) && (ce.Code == 4013 || ce.Code == 4014) {
 			out.blocked = refused(added, ce.Code)
@@ -346,7 +347,7 @@ func (s *Server) change(ctx context.Context, p plan, approved bool) outcome {
 		go func() {
 			defer wg.Done()
 			// Logins wait for their permit inside the session.
-			if err := s.cfg.Fleet.Relogin(ctx, id, p.intents, p.current[id]); err != nil {
+			if err := s.cfg.Fleet.Handover(ctx, id, p.intents); err != nil {
 				mu.Lock()
 				errs = append(errs, fmt.Errorf("shard %d: %w", id, err))
 				mu.Unlock()

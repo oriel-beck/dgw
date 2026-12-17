@@ -293,8 +293,8 @@ func (f fleet) ShardIntents() []uint64 {
 	return out
 }
 
-func (f fleet) Relogin(ctx context.Context, id int, intents, fallback uint64) error {
-	return f[id].Relogin(ctx, intents, fallback)
+func (f fleet) Handover(ctx context.Context, id int, intents uint64) error {
+	return f[id].Handover(ctx, intents)
 }
 
 // loginBudget tracks Discord's login budget between reads of
