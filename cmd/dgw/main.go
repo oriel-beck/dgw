@@ -16,6 +16,7 @@ import (
 	"syscall"
 
 	"github.com/oriel-beck/dgw/internal/config"
+	"github.com/oriel-beck/dgw/internal/control"
 	"github.com/oriel-beck/dgw/internal/gateway"
 	"github.com/oriel-beck/dgw/internal/store"
 )
@@ -80,6 +81,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	err = gateway.Run(ctx, gateway.Config{
 		Token: cfg.Token, APIURL: cfg.APIURL, AMQPURL: cfg.AMQPURL, Namespace: cfg.Namespace,
 		Intents: cfg.Intents, Shards: cfg.Shards, Store: st, Logger: log,
+		Control: func(c *control.Config) { c.QueueType, c.ServiceTTL = cfg.QueueType, cfg.ServiceTTL },
 	})
 	if err != nil && !errors.Is(err, context.Canceled) {
 		log.Error("dgw stopped", "err", err)

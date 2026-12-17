@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/oriel-beck/dgw/internal/broker"
+	"github.com/oriel-beck/dgw/internal/control"
 	"github.com/oriel-beck/dgw/internal/discord"
 	"github.com/oriel-beck/dgw/internal/session"
 	"github.com/oriel-beck/dgw/internal/shard"
@@ -42,6 +43,9 @@ type Config struct {
 	// 8 MB). Beyond both, sessions pause with a resumable close.
 	MaxPendingBytes int
 	QueueBytes      int
+	// Control adjusts the control server's config (queue type, service
+	// TTL; tests shorten timeouts). Nil keeps the defaults.
+	Control func(*control.Config)
 	// Session lets tests adjust each session's config.
 	Session func(*session.Config)
 	Logger  *slog.Logger
@@ -91,6 +95,24 @@ func Run(ctx context.Context, cfg Config) error {
 		"logins_remaining", gb.SessionStartLimit.Remaining, "logins_total", gb.SessionStartLimit.Total)
 
 	names := broker.Names{Namespace: cfg.Namespace}
+	shards := make([]*shard.Shard, count)
+	ccfg := control.Config{AMQPURL: cfg.AMQPURL, Names: names, Store: cfg.Store, Intents: cfg.Intents,
+		ShardsReady: func() (int, int) {
+			n := 0
+			for _, sh := range shards {
+				if sh.Connected() {
+					n++
+				}
+			}
+			return n, len(shards)
+		}, Logger: log}
+	if cfg.Control != nil {
+		cfg.Control(&ccfg)
+	}
+	ctl, err := control.New(ctx, ccfg)
+	if err != nil {
+		return err
+	}
 	pub := broker.NewPublisher(broker.PublisherConfig{URL: cfg.AMQPURL, Names: names, MaxPendingBytes: cfg.MaxPendingBytes, Logger: log})
 	limiter := NewIdentifyLimiter(gb.SessionStartLimit.MaxConcurrency, cfg.IdentifyInterval)
 
@@ -98,7 +120,6 @@ func Run(ctx context.Context, cfg Config) error {
 	defer cancel()
 	errs := make(chan error, count)
 	var wg sync.WaitGroup
-	shards := make([]*shard.Shard, count)
 	for id := 0; id < count; id++ {
 		sh := shard.New(shard.Config{
 			ID: id, Count: count, Token: cfg.Token, GatewayURL: gb.URL, Intents: cfg.Intents,
@@ -119,6 +140,13 @@ func Run(ctx context.Context, cfg Config) error {
 			}
 		}()
 	}
+	ctlDone := make(chan struct{})
+	go func() {
+		defer close(ctlDone)
+		_ = ctl.Run(runCtx)
+	}()
+	defer func() { <-ctlDone }()
+
 	sv := &saver{store: cfg.Store, shards: shards, log: log, last: map[int]store.ShardState{}}
 	saverDone := make(chan struct{})
 	go func() {

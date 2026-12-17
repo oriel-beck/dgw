@@ -16,6 +16,7 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 
 	"github.com/oriel-beck/dgw/internal/broker"
+	"github.com/oriel-beck/dgw/internal/control"
 	"github.com/oriel-beck/dgw/internal/session"
 	"github.com/oriel-beck/dgw/internal/store"
 	"github.com/oriel-beck/dgw/internal/testutil"
@@ -361,4 +362,47 @@ func openStore(t *testing.T) store.Store {
 	}
 	t.Cleanup(func() { st.Close() })
 	return st
+}
+
+// An instance registers through control and gets events from the fake
+// Discord in its partition queue.
+func TestRegistration(t *testing.T) {
+	e := startGateway(t, "reg", fakediscord.Config{}, "GUILD_MESSAGES")
+	names := broker.Names{Namespace: "reg"}
+	replies, err := e.ch.Consume("amq.rabbitmq.reply-to", "", true, false, false, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"type":"register","v":1,"service":"echo","instanceId":"i1","intents":["GUILD_MESSAGES"]}`
+	var r control.Reply
+	waitFor(t, "a reply from control", func() bool {
+		if err := e.ch.PublishWithContext(context.Background(), names.Control(), broker.ControlKey, false, false,
+			amqp.Publishing{ReplyTo: "amq.rabbitmq.reply-to", Body: []byte(body)}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case d := <-replies:
+			_ = json.Unmarshal(d.Body, &r)
+			return true
+		case <-time.After(time.Second):
+			return false // control not consuming yet; the request expired unrouted
+		}
+	})
+	if r.Status != control.StatusActive || len(r.Queues) != 1 || r.ShardsReady != "1/1" {
+		t.Fatalf("reply %+v", r)
+	}
+	e.srv.Dispatch(fakediscord.Event{Name: "MESSAGE_CREATE", GuildID: 1 << 22,
+		Data: map[string]any{"id": "1", "guild_id": "4194304"}})
+	msgs, err := e.ch.Consume(r.Queues[0], "", true, false, false, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case d := <-msgs:
+		if d.Type != "MESSAGE_CREATE" {
+			t.Fatalf("got %s", d.Type)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("no event in the service queue")
+	}
 }
