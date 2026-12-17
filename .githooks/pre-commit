@@ -1,0 +1,10 @@
+#!/bin/sh
+# Refuse commits with Go files gofmt would change.
+files=$(git diff --cached --name-only --diff-filter=ACM -- '*.go')
+[ -z "$files" ] && exit 0
+bad=$(git diff --cached --name-only --diff-filter=ACM -z -- '*.go' | xargs -0 gofmt -l)
+if [ -n "$bad" ]; then
+	echo "pre-commit: run gofmt -w on:" >&2
+	echo "$bad" >&2
+	exit 1
+fi
