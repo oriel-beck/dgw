@@ -302,7 +302,21 @@ func TestReloginRefused(t *testing.T) {
 	members, _ := spec.ParseNames([]string{"GUILD_MEMBERS"})
 	sh := runWith(t, srv, rec, func(c *Config) { c.Intents = gm })
 	waitFor(t, sh.Connected)
-	err := sh.Relogin(context.Background(), gm|members, gm)
+	done := make(chan error, 1)
+	go func() { done <- sh.Relogin(context.Background(), gm|members, gm) }()
+	// The new session never gets ready: the shard keeps reporting the old
+	// intents throughout.
+	var err error
+	for waiting := true; waiting; {
+		select {
+		case err = <-done:
+			waiting = false
+		default:
+			if in := sh.Intents(); in != gm {
+				t.Fatalf("intents %d during the re-login", in)
+			}
+		}
+	}
 	var ce *session.CloseError
 	if !errors.As(err, &ce) || ce.Code != 4014 {
 		t.Fatalf("relogin: %v", err)

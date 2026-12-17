@@ -179,10 +179,17 @@ func (sh *Shard) Relogin(ctx context.Context, intents, fallback uint64) error {
 	}
 }
 
-// Intents returns the intents of the current session.
+// Intents returns the intents of the current session. During a re-login
+// it returns the previous ones until the new session is ready.
 func (sh *Shard) Intents() uint64 {
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
+	switch {
+	case sh.next != nil:
+		return sh.sessIntents // the old session is still closing
+	case sh.waiter != nil:
+		return sh.waiter.fallback
+	}
 	return sh.sessIntents
 }
 
