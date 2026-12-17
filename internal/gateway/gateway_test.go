@@ -38,11 +38,12 @@ func logger() *slog.Logger {
 // env is a running gateway against a fake Discord, with a queue bound to
 // every event.
 type env struct {
-	t    *testing.T
-	srv  *fakediscord.Server
-	msgs <-chan amqp.Delivery
-	ch   *amqp.Channel
-	done chan error
+	t     *testing.T
+	srv   *fakediscord.Server
+	msgs  <-chan amqp.Delivery
+	ch    *amqp.Channel
+	done  chan error
+	store store.Store
 }
 
 func startGateway(t *testing.T, ns string, fcfg fakediscord.Config, intents ...string) *env {
@@ -86,10 +87,10 @@ func startGatewayWith(t *testing.T, ns string, fcfg fakediscord.Config, tweak fu
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	e := &env{t: t, srv: srv, ch: ch, done: make(chan error, 1)}
+	e := &env{t: t, srv: srv, ch: ch, done: make(chan error, 1), store: openStore(t)}
 	cfg := Config{
 		Token: srv.Token(), APIURL: srv.URL() + "/api/v10", AMQPURL: rabbit.URL, Namespace: ns,
-		Intents: mask, IdentifyInterval: 10 * time.Millisecond, Logger: logger(), Store: openStore(t),
+		Intents: mask, IdentifyInterval: 10 * time.Millisecond, Logger: logger(), Store: e.store,
 		Session: func(c *session.Config) { c.MinBackoff = 20 * time.Millisecond },
 	}
 	if tweak != nil {
