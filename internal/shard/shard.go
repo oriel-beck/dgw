@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -70,6 +71,8 @@ type Shard struct {
 	intents   uint64
 	epoch     int64
 	track     *tracker
+
+	connected atomic.Bool
 
 	// pendingGap is a lost saved session, announced after the next READY.
 	pendingGap *store.ShardState
@@ -137,6 +140,7 @@ func New(cfg Config) *Shard {
 // drain timed out); confirms may still be outstanding.
 func (sh *Shard) Run(ctx context.Context) error {
 	defer sh.pubCancel()
+	defer sh.connected.Store(false)
 	return sh.sess.Run(ctx)
 }
 
@@ -154,6 +158,10 @@ func (sh *Shard) Epoch() int64 {
 	defer sh.mu.Unlock()
 	return sh.epoch
 }
+
+// Connected reports whether the session is logged in or resumed and
+// receiving events.
+func (sh *Shard) Connected() bool { return sh.connected.Load() }
 
 // State returns what a restart needs. SessionID is empty before the first
 // login.
@@ -230,6 +238,12 @@ func (sh *Shard) onReady(ev session.Event) {
 
 // onState runs on the session's read loop and must not block.
 func (sh *Shard) onState(st session.State) {
+	switch st.Kind {
+	case session.StateReady, session.StateResumed:
+		sh.connected.Store(true)
+	case session.StateDisconnected, session.StateSessionLost:
+		sh.connected.Store(false)
+	}
 	if st.Kind == session.StateSessionLost {
 		reason := "session lost"
 		if st.Err != nil {

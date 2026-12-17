@@ -221,12 +221,17 @@ func TestResumeSaved(t *testing.T) {
 	rec := &recorder{ch: make(chan broker.Message, 100)}
 	first, stop := start(t, srv, rec, func(c *Config) { c.NextEpoch = counter(1) })
 	waitFor(t, func() bool { return first.State().SessionID != "" })
+	waitFor(t, first.Connected)
 	stop() // a clean shutdown, as before a restart
+	if first.Connected() {
+		t.Fatal("connected after stop")
+	}
 	saved := first.State()
 
 	rec2 := &recorder{ch: make(chan broker.Message, 100)}
 	sh := runWith(t, srv, rec2, func(c *Config) { c.Saved = &saved; c.NextEpoch = counter(50) })
 	waitFor(t, func() bool { return srv.Stats().Resumes >= 1 })
+	waitFor(t, sh.Connected)
 	srv.Dispatch(fakediscord.Event{Name: "MESSAGE_CREATE", GuildID: 1 << 22, Data: map[string]any{"guild_id": "4194304"}})
 	m := rec2.next(t)
 	if pos := m.Publishing.Headers["x-dgw-pos"]; pos != "1-3" { // saved epoch kept; RESUMED was 2
