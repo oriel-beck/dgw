@@ -1,0 +1,39 @@
+// Package store holds dgw's saved state behind one interface. Standalone
+// mode uses SQLite; cluster mode will use PostgreSQL.
+package store
+
+import (
+	"context"
+	"time"
+)
+
+// ShardState is what a shard needs to resume after a restart.
+type ShardState struct {
+	ShardID    int
+	ShardCount int
+	SessionID  string
+	ResumeURL  string
+	// Seq is the confirmed sequence: every event up to it is confirmed by
+	// RabbitMQ or deliberately skipped.
+	Seq int64
+	// Intents the session logged in with. A resume cannot change them.
+	Intents uint64
+	// Epoch of the session's positions (x-dgw-pos).
+	Epoch     int64
+	UpdatedAt time.Time
+}
+
+// Store is the saved state.
+type Store interface {
+	// LoadShards returns every saved shard session.
+	LoadShards(ctx context.Context) ([]ShardState, error)
+	// SaveShards writes the states in one batch, replacing saved ones with
+	// the same shard ID and count.
+	SaveShards(ctx context.Context, states []ShardState) error
+	// DeleteShard forgets a shard's session.
+	DeleteShard(ctx context.Context, shardID, shardCount int) error
+	// NextEpoch returns a number higher than every earlier result, from one
+	// sequence shared by every process using the store.
+	NextEpoch(ctx context.Context) (int64, error)
+	Close() error
+}
