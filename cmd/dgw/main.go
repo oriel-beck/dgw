@@ -3,6 +3,7 @@
 //
 //	dgw all                       run every role in one process (standalone)
 //	dgw intents status|approve    show or approve a pending intent change
+//	dgw health                    exit 0 if the running dgw is ready (container health checks)
 //	dgw version                   print the version
 package main
 
@@ -34,6 +35,7 @@ commands:
   all                     run the gateway in one process (standalone)
   intents status          show the intents and any change waiting for approval
   intents approve [--yes] approve the waiting change (shows its cost first)
+  health                  exit 0 if the dgw on REST_LISTEN is ready
   version                 print the version
 
 Settings come from the environment. Required: DISCORD_TOKEN (or
@@ -61,6 +63,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "version":
 		fmt.Fprintln(stdout, "dgw", version)
 		return 0
+	case "health":
+		return runHealth(stdout, stderr)
 	case "all":
 	case "-h", "--help", "help":
 		fmt.Fprint(stdout, usage)
