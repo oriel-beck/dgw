@@ -89,6 +89,7 @@ func fastChanges(extra func(*Config)) func(*Config) {
 		c.Control = func(cc *control.Config) {
 			cc.ChangeDelay, cc.ChangeDelayMax, cc.ChangeRetry = 500*time.Millisecond, 3*time.Second, 300*time.Millisecond
 			cc.ExpiryInterval = 20 * time.Millisecond
+			cc.AppCheckMin, cc.AppRefresh = 100*time.Millisecond, 300*time.Millisecond
 		}
 		if extra != nil {
 			extra(c)
@@ -196,8 +197,13 @@ func TestRefusedPrivilegedBlocked(t *testing.T) {
 		return len(r.heartbeat("members", "i1").BlockedIntents) == 1
 	})
 	waitFor(t, "the shard to be back", func() bool {
-		ss := e.srv.Sessions()
-		return len(ss) > 0 && ss[len(ss)-1].Connected
+		// Sessions() is sorted by ID, not by age: look for any live one.
+		for _, s := range e.srv.Sessions() {
+			if s.Connected {
+				return true
+			}
+		}
+		return false
 	})
 	e.srv.Dispatch(fakediscord.Event{Name: "MESSAGE_CREATE", GuildID: 1 << 22,
 		Data: map[string]any{"id": "1", "guild_id": "4194304"}})
@@ -249,4 +255,21 @@ func expectEvent(t *testing.T, e *env, queue, name string) {
 	case <-time.After(10 * time.Second):
 		t.Fatalf("no %s in %s", name, queue)
 	}
+}
+
+// Enabling a privileged intent in the Developer Portal while dgw runs:
+// the next registration gets it, with no restart of dgw.
+func TestPortalEnableWhileRunning(t *testing.T) {
+	e := startGatewayWith(t, "portal", fakediscord.Config{NoPrivileged: true}, fastChanges(nil), "GUILDS")
+	r := newRPC(t, "portal")
+	if rep := r.register("m", "i1", "GUILDS", "GUILD_MEMBERS"); rep.Code != control.CodeIntentNotAllowed {
+		t.Fatalf("before: %+v", rep)
+	}
+	members, _ := spec.ParseNames([]string{"GUILD_MEMBERS"})
+	e.srv.SetPrivileged(members)
+	time.Sleep(150 * time.Millisecond)
+	if rep := r.register("m", "i1", "GUILDS", "GUILD_MEMBERS"); rep.Status != control.StatusPending {
+		t.Fatalf("after enabling: %+v", rep)
+	}
+	waitFor(t, "the change", func() bool { return r.heartbeat("m", "i1").Status == control.StatusActive })
 }

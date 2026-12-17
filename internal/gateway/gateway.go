@@ -31,7 +31,8 @@ type Config struct {
 	// to them.
 	Intents uint64
 	// AllowedIntents limit registrations. Zero: every normal intent plus
-	// the privileged ones enabled for the application.
+	// the privileged ones enabled for the application, read again when
+	// needed so enabling one in the Developer Portal needs no restart.
 	AllowedIntents uint64
 	// IntentPolicy is auto (default), approve or locked.
 	IntentPolicy string
@@ -87,14 +88,6 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("GET /gateway/bot: %w", err)
 	}
-	allowed := cfg.AllowedIntents
-	if allowed == 0 {
-		app, err := api.Application(ctx)
-		if err != nil {
-			return fmt.Errorf("GET /applications/@me: %w", err)
-		}
-		allowed = spec.Known()&^spec.Privileged() | app.PrivilegedIntents()
-	}
 	budget := &loginBudget{store: cfg.Store, log: log}
 	budget.set(gb.SessionStartLimit)
 	saved, err := cfg.Store.LoadShards(ctx)
@@ -115,7 +108,14 @@ func Run(ctx context.Context, cfg Config) error {
 	names := broker.Names{Namespace: cfg.Namespace}
 	shards := make([]*shard.Shard, count)
 	ccfg := control.Config{AMQPURL: cfg.AMQPURL, Names: names, Store: cfg.Store, Intents: cfg.Intents,
-		Allowed: allowed, Policy: cfg.IntentPolicy, Fleet: fleet(shards),
+		Allowed: cfg.AllowedIntents, Policy: cfg.IntentPolicy, Fleet: fleet(shards),
+		AppIntents: func(ctx context.Context) (uint64, error) {
+			app, err := api.Application(ctx)
+			if err != nil {
+				return 0, err
+			}
+			return app.PrivilegedIntents(), nil
+		},
 		IdentifyInterval: cfg.IdentifyInterval,
 		Budget: func(ctx context.Context) (control.Budget, error) {
 			gb, err := api.GatewayBot(ctx)
@@ -153,7 +153,7 @@ func Run(ctx context.Context, cfg Config) error {
 		return nil
 	}
 	firstIntents := ctl.Desired()
-	log.Info("intents", "first_login", spec.Names(firstIntents), "allowed", spec.Names(allowed))
+	log.Info("intents", "first_login", spec.Names(firstIntents), "allowed", spec.Names(ctl.Allowed()))
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
