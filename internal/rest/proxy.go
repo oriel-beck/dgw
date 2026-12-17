@@ -480,6 +480,9 @@ func writeLocal(w http.ResponseWriter, resp *http.Response) {
 	_, _ = io.Copy(w, resp.Body)
 }
 
+// Authorized reports whether an Authorization header carries the secret.
+func (p *Proxy) Authorized(auth string) bool { return p.authorized(auth) }
+
 func (p *Proxy) authorized(auth string) bool {
 	want := "Bot " + p.cfg.Secret
 	return subtle.ConstantTimeCompare([]byte(auth), []byte(want)) == 1

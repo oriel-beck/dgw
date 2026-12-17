@@ -12,6 +12,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/oriel-beck/dgw/internal/cache"
 	"github.com/oriel-beck/dgw/internal/rest"
 	"github.com/oriel-beck/dgw/internal/store"
 )
@@ -33,7 +34,7 @@ type restServer struct {
 
 // startREST resolves the secret, starts the proxy on cfg.RESTListen and
 // returns it. Stop it with stop.
-func startREST(ctx context.Context, cfg Config, log *slog.Logger) (*restServer, error) {
+func startREST(ctx context.Context, cfg Config, state *cache.Cache, log *slog.Logger) (*restServer, error) {
 	secret, shared := cfg.RESTSecret, ""
 	if secret == "" {
 		var err error
@@ -65,6 +66,7 @@ func startREST(ctx context.Context, cfg Config, log *slog.Logger) (*restServer, 
 	}
 	mux := http.NewServeMux()
 	mux.Handle(rest.Prefix+"/", proxy)
+	mux.Handle(StatePrefix+"/", stateHandler(state, proxy.Authorized))
 	rs := &restServer{proxy: proxy, url: url, shared: shared, done: make(chan struct{}),
 		srv: &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}}
 	go func() {

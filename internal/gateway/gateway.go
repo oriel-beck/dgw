@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/oriel-beck/dgw/internal/broker"
+	"github.com/oriel-beck/dgw/internal/cache"
 	"github.com/oriel-beck/dgw/internal/control"
 	"github.com/oriel-beck/dgw/internal/discord"
 	"github.com/oriel-beck/dgw/internal/rest"
@@ -69,6 +70,12 @@ type Config struct {
 	RESTMaxBody, RESTMaxTotalBody   int64
 	REST                            func(*rest.Config)
 
+	// NoCache turns the guild cache off (CACHE=off). With the cache on,
+	// GUILDS is always requested.
+	NoCache bool
+	// CacheSaveInterval is how often cache changes are saved. Default 1s.
+	CacheSaveInterval time.Duration
+
 	Logger *slog.Logger
 }
 
@@ -97,9 +104,22 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.APIURL == "" {
 		cfg.APIURL = discord.DefaultAPIURL
 	}
+	if cfg.CacheSaveInterval <= 0 {
+		cfg.CacheSaveInterval = time.Second
+	}
+	state := cache.New(cfg.Store, log)
+	if cfg.NoCache {
+		state = cache.NewSelfOnly(cfg.Store, log)
+	} else {
+		// The cache needs the guild events.
+		cfg.Intents |= guildsIntent
+	}
+	if err := state.Load(ctx); err != nil {
+		return fmt.Errorf("load the guild cache: %w", err)
+	}
 
 	// The REST proxy first: dgw's own calls go through its limits too.
-	rs, err := startREST(ctx, cfg, log)
+	rs, err := startREST(ctx, cfg, state, log)
 	if err != nil {
 		return err
 	}
@@ -188,7 +208,7 @@ func Run(ctx context.Context, cfg Config) error {
 			SaveNew: func(ctx context.Context, st store.ShardState) error {
 				return cfg.Store.SaveShards(ctx, []store.ShardState{st})
 			},
-			Session: cfg.Session, Logger: log,
+			Session: cfg.Session, Logger: log, State: state,
 		}
 		if cfg.Shard != nil {
 			cfg.Shard(&scfg)
@@ -210,6 +230,15 @@ func Run(ctx context.Context, cfg Config) error {
 		_ = ctl.Run(runCtx)
 	}()
 	defer func() { <-ctlDone }()
+
+	// The cache is saved until every shard has stopped, then once more.
+	cacheCtx, cacheStop := context.WithCancel(context.Background())
+	cacheDone := make(chan struct{})
+	go func() {
+		defer close(cacheDone)
+		state.Run(cacheCtx, cfg.CacheSaveInterval)
+	}()
+	defer func() { cacheStop(); <-cacheDone }()
 
 	sv := &saver{store: cfg.Store, shards: shards, log: log, last: map[int]store.ShardState{}}
 	saverDone := make(chan struct{})
@@ -306,6 +335,9 @@ func (s *saver) save(ctx context.Context) error {
 	}
 	return nil
 }
+
+// guildsIntent is GUILDS.
+const guildsIntent = 1 << 0
 
 // fleet lets control change the shards' intents.
 type fleet []*shard.Shard

@@ -96,3 +96,18 @@ func TestLogValueHidesSecrets(t *testing.T) {
 		t.Fatalf("log line: %s", out)
 	}
 }
+
+func TestCache(t *testing.T) {
+	base := map[string]string{"DISCORD_TOKEN": "abc", "AMQP_URL": "amqp://h/"}
+	if c, err := Load(env(base)); err != nil || !c.Cache {
+		t.Fatalf("default: %v %v", c.Cache, err)
+	}
+	base["CACHE"] = "off"
+	if c, err := Load(env(base)); err != nil || c.Cache {
+		t.Fatalf("off: %v %v", c.Cache, err)
+	}
+	base["CACHE"] = "maybe"
+	if _, err := Load(env(base)); err == nil || !strings.Contains(err.Error(), "CACHE") {
+		t.Fatalf("bad value: %v", err)
+	}
+}

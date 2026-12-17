@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,6 +34,28 @@ func (p Pos) String() string {
 
 // MarshalJSON writes p as its string.
 func (p Pos) MarshalJSON() ([]byte, error) { return json.Marshal(p.String()) }
+
+// ParsePos reads "epoch-seq".
+func ParsePos(s string) (Pos, error) {
+	e, q, ok := strings.Cut(s, "-")
+	epoch, err1 := strconv.ParseInt(e, 10, 64)
+	seq, err2 := strconv.ParseInt(q, 10, 64)
+	if !ok || err1 != nil || err2 != nil {
+		return Pos{}, fmt.Errorf("position %q: want epoch-seq", s)
+	}
+	return Pos{epoch, seq}, nil
+}
+
+// UnmarshalJSON reads p from its string.
+func (p *Pos) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return err
+	}
+	v, err := ParsePos(s)
+	*p = v
+	return err
+}
 
 type object struct {
 	pos    Pos
@@ -77,6 +100,8 @@ const keySelf = "cache.self"
 type Cache struct {
 	st  store.Store
 	log *slog.Logger
+	// off keeps only the bot user and application (CACHE=off).
+	off bool
 
 	mu     sync.RWMutex
 	guilds map[uint64]*guild
@@ -97,14 +122,28 @@ func New(st store.Store, log *slog.Logger) *Cache {
 		dirtyGuilds: map[uint64]bool{}, dirty: map[key]bool{}}
 }
 
+// NewSelfOnly returns a cache that keeps no guilds, only the bot user and
+// application (CACHE=off). Saved guild rows are left alone.
+func NewSelfOnly(st store.Store, log *slog.Logger) *Cache {
+	c := New(st, log)
+	c.off = true
+	return c
+}
+
+// Guilds reports whether guilds are cached.
+func (c *Cache) Guilds() bool { return !c.off }
+
 // Load reads the saved state. Call it before the first Apply.
 func (c *Cache) Load(ctx context.Context) error {
 	if c.st == nil {
 		return nil
 	}
-	rows, err := c.st.LoadCache(ctx)
-	if err != nil {
-		return err
+	var rows []store.CacheRow
+	if !c.off {
+		var err error
+		if rows, err = c.st.LoadCache(ctx); err != nil {
+			return err
+		}
 	}
 	self, _, err := c.st.LoadValue(ctx, keySelf)
 	if err != nil {
@@ -188,6 +227,9 @@ func (c *Cache) Ready(shardID, count int, data json.RawMessage) {
 // Apply updates the cache with an event. Events must come in the order
 // they are published.
 func (c *Cache) Apply(name string, data json.RawMessage, pos Pos) {
+	if c.off {
+		return
+	}
 	var err error
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -39,6 +39,9 @@ type Config struct {
 	ServiceTTL time.Duration
 	LogLevel   slog.Level
 	LogFormat  string // text or json
+	// Cache keeps guild state for GET /dgw/v1/guilds (CACHE=on, the
+	// default). Off for very large bots that don't need it.
+	Cache bool
 
 	// RESTListen is the REST proxy's address. Default 127.0.0.1:8833.
 	RESTListen string
@@ -73,6 +76,7 @@ func (c Config) LogValue() slog.Value {
 		slog.String("rest_url", c.RESTURL),
 		slog.Bool("rest_secret_set", c.RESTSecret != ""),
 		slog.Int("rest_global_per_second", c.RESTGlobalPerSecond),
+		slog.Bool("cache", c.Cache),
 	)
 }
 
@@ -190,6 +194,13 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	c.ServiceTTL = ttl
 	if err := c.LogLevel.UnmarshalText([]byte(get("LOG_LEVEL", "info"))); err != nil {
 		errs = append(errs, fmt.Errorf("LOG_LEVEL: %w", err))
+	}
+	switch v := get("CACHE", "on"); v {
+	case "on":
+		c.Cache = true
+	case "off":
+	default:
+		errs = append(errs, fmt.Errorf("CACHE %q: want on or off", v))
 	}
 	if c.LogFormat != "text" && c.LogFormat != "json" {
 		errs = append(errs, fmt.Errorf("LOG_FORMAT %q: want text or json", c.LogFormat))

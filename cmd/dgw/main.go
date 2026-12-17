@@ -94,7 +94,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	gcfg := gateway.Config{
 		Token: cfg.Token, APIURL: cfg.APIURL, AMQPURL: cfg.AMQPURL, Namespace: cfg.Namespace,
 		Intents: cfg.Intents, AllowedIntents: cfg.AllowedIntents, IntentPolicy: cfg.IntentPolicy,
-		Shards: cfg.Shards, Store: st, Logger: log,
+		Shards: cfg.Shards, Store: st, Logger: log, NoCache: !cfg.Cache,
 		Control:    func(c *control.Config) { c.QueueType, c.ServiceTTL = cfg.QueueType, cfg.ServiceTTL },
 		RESTListen: cfg.RESTListen, RESTURL: cfg.RESTURL, RESTSecret: cfg.RESTSecret,
 		RESTGlobalPerSecond: cfg.RESTGlobalPerSecond, RESTMaxBody: cfg.RESTMaxBody, RESTMaxTotalBody: cfg.RESTMaxTotalBody,

@@ -188,3 +188,14 @@ func TestSaveAndLoad(t *testing.T) {
 		t.Fatalf("self %s", d.Self())
 	}
 }
+
+func TestPosJSON(t *testing.T) {
+	b, _ := json.Marshal(Pos{12, 34})
+	var p Pos
+	if string(b) != `"12-34"` || json.Unmarshal(b, &p) != nil || p != (Pos{12, 34}) {
+		t.Fatalf("%s %v", b, p)
+	}
+	if json.Unmarshal([]byte(`"12"`), &p) == nil || !(Pos{1, 9}).Less(Pos{2, 0}) || (Pos{2, 1}).Less(Pos{2, 1}) {
+		t.Fatal("bad positions accepted or misordered")
+	}
+}

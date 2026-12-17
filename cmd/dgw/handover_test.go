@@ -26,8 +26,9 @@ func TestCrashDuringHandover(t *testing.T) {
 
 func crashDuringHandover(t *testing.T, step shard.HandoverStep) {
 	h := newHarness(t, "crash-"+string(step))
-	oldIntents, _ := spec.ParseNames([]string{"GUILD_MESSAGES", "MESSAGE_CONTENT"})
-	newIntents, _ := spec.ParseNames([]string{"GUILD_MESSAGES", "MESSAGE_CONTENT", "DIRECT_MESSAGES"})
+	// GUILDS is always there: the guild cache is on.
+	oldIntents, _ := spec.ParseNames([]string{"GUILDS", "GUILD_MESSAGES", "MESSAGE_CONTENT"})
+	newIntents, _ := spec.ParseNames([]string{"GUILDS", "GUILD_MESSAGES", "MESSAGE_CONTENT", "DIRECT_MESSAGES"})
 
 	// A session with the old intents, saved by a clean stop.
 	cmd := h.start()
