@@ -1,0 +1,134 @@
+// Package config reads dgw's settings from the environment. Standalone mode
+// needs only DISCORD_TOKEN (or DISCORD_TOKEN_FILE) and AMQP_URL.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/oriel-beck/dgw/internal/discord"
+	"github.com/oriel-beck/dgw/spec"
+)
+
+// Config is every setting.
+type Config struct {
+	Token     string
+	AMQPURL   string
+	Namespace string
+	APIURL    string
+	// Intents are fixed for now; registrations will set them.
+	Intents   uint64
+	Shards    int
+	LogLevel  slog.Level
+	LogFormat string // text or json
+}
+
+// LogValue keeps the token out of logs.
+func (c Config) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("amqp_url", RedactURL(c.AMQPURL)),
+		slog.String("namespace", c.Namespace),
+		slog.String("api_url", c.APIURL),
+		slog.Any("intents", spec.Names(c.Intents)),
+		slog.Int("shards", c.Shards),
+	)
+}
+
+// RedactURL hides the password in a URL like amqp://user:pass@host/.
+func RedactURL(u string) string {
+	at := strings.LastIndex(u, "@")
+	scheme := strings.Index(u, "://")
+	if at < 0 || scheme < 0 {
+		return u
+	}
+	creds := u[scheme+3 : at]
+	if i := strings.Index(creds, ":"); i >= 0 {
+		return u[:scheme+3] + creds[:i] + ":***" + u[at:]
+	}
+	return u
+}
+
+// FromEnv reads the settings with os.LookupEnv.
+func FromEnv() (Config, error) { return Load(os.LookupEnv) }
+
+// Load reads the settings through lookup.
+func Load(lookup func(string) (string, bool)) (Config, error) {
+	get := func(k, def string) string {
+		if v, ok := lookup(k); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+		return def
+	}
+	var errs []error
+	c := Config{
+		AMQPURL:   get("AMQP_URL", ""),
+		Namespace: get("NAMESPACE", "dgw"),
+		APIURL:    get("DISCORD_API_URL", discord.DefaultAPIURL),
+		LogFormat: get("LOG_FORMAT", "text"),
+	}
+
+	c.Token = get("DISCORD_TOKEN", "")
+	if f := get("DISCORD_TOKEN_FILE", ""); f != "" {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("DISCORD_TOKEN_FILE: %w", err))
+		}
+		c.Token = strings.TrimSpace(string(b))
+	}
+	c.Token = strings.TrimPrefix(c.Token, "Bot ")
+	if c.Token == "" {
+		errs = append(errs, errors.New("DISCORD_TOKEN (or DISCORD_TOKEN_FILE) is required"))
+	}
+	if c.AMQPURL == "" {
+		errs = append(errs, errors.New("AMQP_URL is required, e.g. amqp://guest:guest@rabbitmq:5672/"))
+	}
+	if !validNamespace(c.Namespace) {
+		errs = append(errs, fmt.Errorf("NAMESPACE %q: use letters, digits, '-' and '_'", c.Namespace))
+	}
+
+	intents, err := ParseIntents(get("INTENTS", "GUILDS,GUILD_MESSAGES"))
+	if err != nil {
+		errs = append(errs, fmt.Errorf("INTENTS: %w", err))
+	}
+	c.Intents = intents
+
+	if s := get("SHARDS", ""); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 1 {
+			errs = append(errs, fmt.Errorf("SHARDS %q: want a positive number", s))
+		}
+		c.Shards = n
+	}
+	if err := c.LogLevel.UnmarshalText([]byte(get("LOG_LEVEL", "info"))); err != nil {
+		errs = append(errs, fmt.Errorf("LOG_LEVEL: %w", err))
+	}
+	if c.LogFormat != "text" && c.LogFormat != "json" {
+		errs = append(errs, fmt.Errorf("LOG_FORMAT %q: want text or json", c.LogFormat))
+	}
+	return c, errors.Join(errs...)
+}
+
+// ParseIntents accepts names separated by commas or spaces, or a bitfield.
+func ParseIntents(s string) (uint64, error) {
+	if n, err := strconv.ParseUint(s, 10, 64); err == nil {
+		return n, nil
+	}
+	names := strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ' ' || r == '|' })
+	return spec.ParseNames(names)
+}
+
+func validNamespace(ns string) bool {
+	if ns == "" {
+		return false
+	}
+	for _, r := range ns {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
