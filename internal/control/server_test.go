@@ -235,6 +235,16 @@ func TestRegisterAndRoute(t *testing.T) {
 	}
 }
 
+// The reply tells instances where the REST proxy is, and its secret when
+// dgw generated it.
+func TestRestInReply(t *testing.T) {
+	h := newHarness(t, func(c *Config) { c.RestURL, c.RestSecret = "http://dgw:8833/api/v10", "gen" })
+	r := h.register("mod", "i1", map[string]any{"events": []string{"MESSAGE_CREATE"}})
+	if r.RestURL != "http://dgw:8833/api/v10" || r.RestSecret != "gen" {
+		t.Fatalf("reply %+v", r)
+	}
+}
+
 func TestPartitionsBySlot(t *testing.T) {
 	h := newHarness(t, nil)
 	r := h.register("part", "i1", map[string]any{"partitions": 8})

@@ -95,6 +95,10 @@ type Reply struct {
 	ShardsReady      string   `json:"shardsReady,omitempty"`
 	HeartbeatSeconds int      `json:"heartbeatSeconds,omitempty"`
 	RestURL          string   `json:"restUrl,omitempty"`
+	// RestSecret is the REST proxy's secret, sent only when dgw generated
+	// it (REST_PROXY_SECRET unset). Instances send "Authorization: Bot
+	// <secret>".
+	RestSecret string `json:"restSecret,omitempty"`
 }
 
 // rejection is a request control refuses.

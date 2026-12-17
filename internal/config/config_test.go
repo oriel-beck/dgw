@@ -21,8 +21,35 @@ func TestMinimal(t *testing.T) {
 	}
 	if c.Token != "abc" || c.Namespace != "dgw" || c.APIURL != "https://discord.com/api/v10" ||
 		c.Intents != 0 || c.AllowedIntents != 0 || c.IntentPolicy != "auto" || c.Shards != 0 || c.LogLevel != slog.LevelInfo || c.SQLitePath != "dgw.db" ||
-		c.QueueType != "classic" || c.ServiceTTL != 24*time.Hour {
+		c.QueueType != "classic" || c.ServiceTTL != 24*time.Hour ||
+		c.RESTListen != "127.0.0.1:8833" || c.RESTURL != "" || c.RESTSecret != "" || c.RESTGlobalPerSecond != 50 ||
+		c.RESTMaxBody != 100<<20 || c.RESTMaxTotalBody != 256<<20 {
 		t.Fatalf("%+v", c)
+	}
+}
+
+func TestREST(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "secret")
+	if err := os.WriteFile(f, []byte("from-file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(env(map[string]string{"DISCORD_TOKEN": "abc", "AMQP_URL": "amqp://h/", "REST_LISTEN": "0.0.0.0:9000",
+		"REST_URL": "http://dgw:9000/api/v10", "REST_PROXY_SECRET_FILE": f, "REST_GLOBAL_PER_SECOND": "120",
+		"REST_MAX_BODY_MB": "10", "REST_MAX_TOTAL_BODY_MB": "20"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.RESTListen != "0.0.0.0:9000" || c.RESTURL != "http://dgw:9000/api/v10" || c.RESTSecret != "from-file" ||
+		c.RESTGlobalPerSecond != 120 || c.RESTMaxBody != 10<<20 || c.RESTMaxTotalBody != 20<<20 {
+		t.Fatalf("%+v", c)
+	}
+	_, err = Load(env(map[string]string{"DISCORD_TOKEN": "abc", "AMQP_URL": "amqp://h/", "REST_GLOBAL_PER_SECOND": "0",
+		"REST_MAX_BODY_MB": "300"}))
+	for _, want := range []string{"REST_GLOBAL_PER_SECOND", "REST_MAX_TOTAL_BODY_MB"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("error %v does not mention %s", err, want)
+		}
 	}
 }
 
@@ -60,11 +87,12 @@ func TestIntents(t *testing.T) {
 }
 
 func TestLogValueHidesSecrets(t *testing.T) {
-	c, _ := Load(env(map[string]string{"DISCORD_TOKEN": "TOPSECRET", "AMQP_URL": "amqp://user:hunter2@rabbit:5672/"}))
+	c, _ := Load(env(map[string]string{"DISCORD_TOKEN": "TOPSECRET", "AMQP_URL": "amqp://user:hunter2@rabbit:5672/",
+		"REST_PROXY_SECRET": "PROXYSECRET"}))
 	var buf bytes.Buffer
 	slog.New(slog.NewTextHandler(&buf, nil)).Info("config", "config", c)
 	out := buf.String()
-	if strings.Contains(out, "TOPSECRET") || strings.Contains(out, "hunter2") || !strings.Contains(out, "user:***@rabbit") {
+	if strings.Contains(out, "TOPSECRET") || strings.Contains(out, "hunter2") || strings.Contains(out, "PROXYSECRET") || !strings.Contains(out, "user:***@rabbit") {
 		t.Fatalf("log line: %s", out)
 	}
 }

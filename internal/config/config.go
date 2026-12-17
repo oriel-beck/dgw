@@ -39,6 +39,21 @@ type Config struct {
 	ServiceTTL time.Duration
 	LogLevel   slog.Level
 	LogFormat  string // text or json
+
+	// RESTListen is the REST proxy's address. Default 127.0.0.1:8833.
+	RESTListen string
+	// RESTURL is the proxy's base URL for instances. Default
+	// http://<RESTListen>/api/v10.
+	RESTURL string
+	// RESTSecret is what instances authenticate with. If empty, dgw
+	// generates one, keeps it in the store and hands it to instances when
+	// they register.
+	RESTSecret string
+	// RESTGlobalPerSecond is Discord's global limit for the bot. Default 50.
+	RESTGlobalPerSecond int
+	// RESTMaxBody caps one request body, RESTMaxTotalBody all bodies held
+	// at once (bytes; defaults 100 MB and 256 MB).
+	RESTMaxBody, RESTMaxTotalBody int64
 }
 
 // LogValue keeps the token out of logs.
@@ -54,6 +69,10 @@ func (c Config) LogValue() slog.Value {
 		slog.String("sqlite_path", c.SQLitePath),
 		slog.String("queue_type", c.QueueType),
 		slog.Duration("service_ttl", c.ServiceTTL),
+		slog.String("rest_listen", c.RESTListen),
+		slog.String("rest_url", c.RESTURL),
+		slog.Bool("rest_secret_set", c.RESTSecret != ""),
+		slog.Int("rest_global_per_second", c.RESTGlobalPerSecond),
 	)
 }
 
@@ -90,6 +109,34 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		LogFormat:  get("LOG_FORMAT", "text"),
 		SQLitePath: get("SQLITE_PATH", "dgw.db"),
 		QueueType:  get("QUEUE_TYPE", "classic"),
+		RESTListen: get("REST_LISTEN", "127.0.0.1:8833"),
+		RESTURL:    get("REST_URL", ""),
+		RESTSecret: get("REST_PROXY_SECRET", ""),
+	}
+	if f := get("REST_PROXY_SECRET_FILE", ""); f != "" {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("REST_PROXY_SECRET_FILE: %w", err))
+		}
+		c.RESTSecret = strings.TrimSpace(string(b))
+	}
+	positive := func(key string, def int64) int64 {
+		s := get(key, "")
+		if s == "" {
+			return def
+		}
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || n < 1 {
+			errs = append(errs, fmt.Errorf("%s %q: want a positive number", key, s))
+			return def
+		}
+		return n
+	}
+	c.RESTGlobalPerSecond = int(positive("REST_GLOBAL_PER_SECOND", 50))
+	c.RESTMaxBody = positive("REST_MAX_BODY_MB", 100) << 20
+	c.RESTMaxTotalBody = positive("REST_MAX_TOTAL_BODY_MB", 256) << 20
+	if c.RESTMaxTotalBody < c.RESTMaxBody {
+		errs = append(errs, errors.New("REST_MAX_TOTAL_BODY_MB must be at least REST_MAX_BODY_MB"))
 	}
 
 	c.Token = get("DISCORD_TOKEN", "")

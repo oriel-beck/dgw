@@ -65,8 +65,9 @@ type Config struct {
 	ExpiryInterval time.Duration
 	// ShardsReady returns how many shards are connected, of how many.
 	ShardsReady func() (ready, total int)
-	// RestURL is passed to instances (empty until the REST proxy exists).
-	RestURL                string
+	// RestURL is the REST proxy's base URL, passed to instances. RestSecret,
+	// if set, is passed too (only for a secret dgw generated itself).
+	RestURL, RestSecret    string
 	MinBackoff, MaxBackoff time.Duration
 	ConnectionName         string
 	Logger                 *slog.Logger
@@ -474,7 +475,8 @@ func (s *Server) save(ctx context.Context, sv *service) {
 // active is the reply for a live instance: what it should consume now.
 func (s *Server) active(sv *service, id string) Reply {
 	r := Reply{Queues: []string{},
-		HeartbeatSeconds: max(1, int(s.cfg.HeartbeatInterval/time.Second)), RestURL: s.cfg.RestURL}
+		HeartbeatSeconds: max(1, int(s.cfg.HeartbeatInterval/time.Second)),
+		RestURL: s.cfg.RestURL, RestSecret: s.cfg.RestSecret}
 	if in := sv.Instances[id]; in != nil {
 		s.statusFor(&r, in.Intents)
 	}
