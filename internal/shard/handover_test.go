@@ -237,15 +237,9 @@ func handoverRun(t *testing.T, seed uint64, rate int) (dups, checked int) {
 		}
 		got[eventKey(m.Publishing.Type, m.Publishing.Body)]++
 	}
-	// Only the first session's burst is published, never the new one's.
-	available := 0
-	for _, g := range guilds {
-		if !g.Unavailable {
-			available++
-		}
-	}
-	if creates != available {
-		t.Errorf("seed %d: %d GUILD_CREATE published, want %d", seed, creates, available)
+	// Neither session's burst is published.
+	if creates != 0 {
+		t.Errorf("seed %d: %d GUILD_CREATE published, want 0", seed, creates)
 	}
 	want := map[string]int{}
 	tr.mu.Lock()

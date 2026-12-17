@@ -19,6 +19,7 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 
 	"github.com/oriel-beck/dgw/internal/broker"
+	"github.com/oriel-beck/dgw/internal/cache"
 	"github.com/oriel-beck/dgw/internal/session"
 	"github.com/oriel-beck/dgw/internal/store"
 )
@@ -68,6 +69,19 @@ type Config struct {
 	// OnHandover, if set, is called at each handover step, on the goroutine
 	// doing it (tests use it to crash at a chosen step).
 	OnHandover func(HandoverStep)
+
+	// State, if set, gets every published event in publish order, the
+	// initial GUILD_CREATE burst (never published) and each fresh READY.
+	State State
+	// OnChunk, if set, gets every GUILD_MEMBERS_CHUNK. If it returns true
+	// the chunk was for a command dgw sent and is not published.
+	OnChunk func(data json.RawMessage) bool
+}
+
+// State is the guild cache as a shard sees it (see cache.Cache).
+type State interface {
+	Ready(shardID, count int, data json.RawMessage)
+	Apply(name string, data json.RawMessage, pos cache.Pos)
 }
 
 // HandoverStep names a point in a handover.
@@ -96,6 +110,10 @@ type Shard struct {
 	cmp *compare
 	// pendingGap is a lost saved session, announced after the next READY.
 	pendingGap *store.ShardState
+	// initial are the guilds of the publishing session's READY whose
+	// GUILD_CREATE has not come yet. Those are state, not news: they go
+	// to the cache and are never published.
+	initial map[uint64]bool
 
 	runCtx  context.Context // set by Run
 	running int             // lines whose session is running
@@ -440,6 +458,11 @@ func (sh *Shard) State() store.ShardState {
 
 // handle runs on a session's delivery goroutine, in event order.
 func (sh *Shard) handle(l *line, ev session.Event) {
+	if ev.Name == "GUILD_MEMBERS_CHUNK" && sh.cfg.OnChunk != nil && sh.cfg.OnChunk(ev.Data) {
+		// The answer to a command dgw sent: it went to the caller only.
+		sh.tracker(l).skip(ev.Seq)
+		return
+	}
 	sh.mu.Lock()
 	ho := sh.ho
 	cand := ho != nil && ho.cand == l
@@ -482,6 +505,22 @@ func (sh *Shard) publish(l *line, ev session.Event) {
 		t.skip(ev.Seq)
 		return
 	}
+	switch ev.Name {
+	case "GUILD_CREATE":
+		if sh.initial[ev.ID] {
+			delete(sh.initial, ev.ID)
+			epoch := l.epoch
+			sh.mu.Unlock()
+			sh.apply(ev, epoch)
+			t.skip(ev.Seq)
+			return
+		}
+	case "GUILD_DELETE":
+		if sh.initial[ev.ID] && !unavailable(ev.Data) {
+			// Left before it came back: a later GUILD_CREATE is a join.
+			delete(sh.initial, ev.ID)
+		}
+	}
 	now := time.Now()
 	if ho := sh.ho; ho != nil && l == sh.cur {
 		if fp == "" {
@@ -491,8 +530,26 @@ func (sh *Shard) publish(l *line, ev session.Event) {
 	}
 	msg := sh.message(ev, l.epoch)
 	msg.Confirmed = t.add(ev.Seq)
+	epoch := l.epoch
 	sh.mu.Unlock()
+	sh.apply(ev, epoch)
 	sh.send(msg, ev)
+}
+
+// apply gives an event to the guild cache.
+func (sh *Shard) apply(ev session.Event, epoch int64) {
+	if sh.cfg.State != nil {
+		sh.cfg.State.Apply(ev.Name, ev.Data, cache.Pos{Epoch: epoch, Seq: ev.Seq})
+	}
+}
+
+// unavailable reports whether a GUILD_DELETE is an outage, not a leave.
+func unavailable(data []byte) bool {
+	var d struct {
+		Unavailable bool `json:"unavailable"`
+	}
+	_ = json.Unmarshal(data, &d)
+	return d.Unavailable
 }
 
 func (sh *Shard) send(msg broker.Message, ev session.Event) {
@@ -542,8 +599,10 @@ func (sh *Shard) handleNew(ho *handover, l *line, ev session.Event) {
 	}
 	ho.lastSeq = ev.Seq
 	if ev.Name == "GUILD_CREATE" && ho.burst[ev.ID] {
-		// Part of the burst: state the old session already had.
-		// TODO(m9): feed it to the guild cache.
+		// Part of the burst: state the old session already had, and that
+		// the old session keeps the cache up to date with. Not fed to the
+		// cache: its higher epoch would hide the old session's later
+		// changes.
 		delete(ho.burst, ev.ID)
 		ho.skipped++
 		over := ho.ready && len(ho.burst) == 0
@@ -598,11 +657,15 @@ func (sh *Shard) switchOver(ho *handover, why string) {
 	dropped := len(ho.buf) - len(pub)
 	ho.buf = nil
 	sh.cmp = c
+	// Burst guilds still due (unavailable, or the burst timed out) are
+	// still not news.
+	sh.initial = ho.burst
 	epoch := l.epoch
 	sh.mu.Unlock()
 	for _, b := range pub {
 		msg := sh.message(b.ev, epoch)
 		msg.Confirmed = b.done
+		sh.apply(b.ev, epoch)
 		sh.send(msg, b.ev)
 	}
 	sh.step(StepSwitched)
@@ -711,10 +774,21 @@ func (sh *Shard) onReady(l *line, ev session.Event) {
 	var gap *store.ShardState
 	if l == sh.cur {
 		gap, sh.pendingGap = sh.pendingGap, nil
+		sh.initial = map[uint64]bool{}
+		if l.intents&guildsIntent != 0 {
+			for _, g := range ready.Guilds {
+				if id, err := strconv.ParseUint(g.ID, 10, 64); err == nil {
+					sh.initial[id] = true
+				}
+			}
+		}
 	}
 	sh.mu.Unlock()
 	if l != sh.current() {
 		return
+	}
+	if sh.cfg.State != nil {
+		sh.cfg.State.Ready(sh.cfg.ID, sh.cfg.Count, ev.Data)
 	}
 	if sh.cfg.SaveNew != nil {
 		if err := sh.cfg.SaveNew(sh.pubCtx, sh.State()); err != nil {

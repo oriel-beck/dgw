@@ -409,7 +409,8 @@ func (c *Cache) setIn(kind string, gid uint64, data json.RawMessage, pos Pos) er
 	if d.ID == "" {
 		return fmt.Errorf("%s without an id", kind)
 	}
-	o := object{pos: pos, data: data}
+	// Events are sub-slices of their whole payload: keep only the object.
+	o := object{pos: pos, data: append(json.RawMessage(nil), data...)}
 	if kind == store.CacheThread {
 		o.parent = parentOf(data)
 	}
