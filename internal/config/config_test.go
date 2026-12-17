@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func env(m map[string]string) func(string) (string, bool) {
@@ -19,14 +20,16 @@ func TestMinimal(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.Token != "abc" || c.Namespace != "dgw" || c.APIURL != "https://discord.com/api/v10" ||
-		c.Intents != 1|1<<9 || c.Shards != 0 || c.LogLevel != slog.LevelInfo || c.SQLitePath != "dgw.db" {
+		c.Intents != 1|1<<9 || c.Shards != 0 || c.LogLevel != slog.LevelInfo || c.SQLitePath != "dgw.db" ||
+		c.QueueType != "classic" || c.ServiceTTL != 24*time.Hour {
 		t.Fatalf("%+v", c)
 	}
 }
 
 func TestErrors(t *testing.T) {
-	_, err := Load(env(map[string]string{"INTENTS": "NOPE", "NAMESPACE": "a.b", "SHARDS": "0", "LOG_FORMAT": "xml"}))
-	for _, want := range []string{"DISCORD_TOKEN", "AMQP_URL", "INTENTS", "NAMESPACE", "SHARDS", "LOG_FORMAT"} {
+	_, err := Load(env(map[string]string{"INTENTS": "NOPE", "NAMESPACE": "a.b", "SHARDS": "0", "LOG_FORMAT": "xml",
+		"QUEUE_TYPE": "stream", "SERVICE_TTL": "soon"}))
+	for _, want := range []string{"DISCORD_TOKEN", "AMQP_URL", "INTENTS", "NAMESPACE", "SHARDS", "LOG_FORMAT", "QUEUE_TYPE", "SERVICE_TTL"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("error %v does not mention %s", err, want)
 		}

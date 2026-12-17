@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/oriel-beck/dgw/internal/discord"
 	"github.com/oriel-beck/dgw/spec"
@@ -25,6 +26,11 @@ type Config struct {
 	Shards  int
 	// SQLitePath is the standalone store's file.
 	SQLitePath string
+	// QueueType is classic (default) or quorum, for service queues.
+	QueueType string
+	// ServiceTTL keeps a service's queues this long after its last
+	// instance leaves. Default 24h.
+	ServiceTTL time.Duration
 	LogLevel   slog.Level
 	LogFormat  string // text or json
 }
@@ -38,6 +44,8 @@ func (c Config) LogValue() slog.Value {
 		slog.Any("intents", spec.Names(c.Intents)),
 		slog.Int("shards", c.Shards),
 		slog.String("sqlite_path", c.SQLitePath),
+		slog.String("queue_type", c.QueueType),
+		slog.Duration("service_ttl", c.ServiceTTL),
 	)
 }
 
@@ -73,6 +81,7 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		APIURL:     get("DISCORD_API_URL", discord.DefaultAPIURL),
 		LogFormat:  get("LOG_FORMAT", "text"),
 		SQLitePath: get("SQLITE_PATH", "dgw.db"),
+		QueueType:  get("QUEUE_TYPE", "classic"),
 	}
 
 	c.Token = get("DISCORD_TOKEN", "")
@@ -107,6 +116,14 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		}
 		c.Shards = n
 	}
+	if c.QueueType != "classic" && c.QueueType != "quorum" {
+		errs = append(errs, fmt.Errorf("QUEUE_TYPE %q: want classic or quorum", c.QueueType))
+	}
+	ttl, err := time.ParseDuration(get("SERVICE_TTL", "24h"))
+	if err != nil || ttl <= 0 {
+		errs = append(errs, fmt.Errorf("SERVICE_TTL: want a duration like 24h"))
+	}
+	c.ServiceTTL = ttl
 	if err := c.LogLevel.UnmarshalText([]byte(get("LOG_LEVEL", "info"))); err != nil {
 		errs = append(errs, fmt.Errorf("LOG_LEVEL: %w", err))
 	}
