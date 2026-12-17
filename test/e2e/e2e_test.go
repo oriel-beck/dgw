@@ -120,9 +120,17 @@ var nsCounter atomic.Int64
 
 func startDGW(t *testing.T, intents ...string) *env {
 	t.Helper()
+	return startDGWWith(t, fakediscord.Config{}, intents...)
+}
+
+// startDGWWith runs dgw against a fake Discord with fc (its heartbeat and
+// identify intervals are set here).
+func startDGWWith(t *testing.T, fc fakediscord.Config, intents ...string) *env {
+	t.Helper()
 	needNode(t)
 	e := &env{t: t, ns: fmt.Sprintf("e2e%d", nsCounter.Add(1)), sink: newSink(t)}
-	e.srv = fakediscord.New(fakediscord.Config{HeartbeatInterval: 500 * time.Millisecond, IdentifyInterval: time.Millisecond})
+	fc.HeartbeatInterval, fc.IdentifyInterval = 500*time.Millisecond, time.Millisecond
+	e.srv = fakediscord.New(fc)
 	t.Cleanup(e.srv.Close)
 	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "dgw.db"))
 	if err != nil {
