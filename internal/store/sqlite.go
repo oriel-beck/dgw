@@ -54,6 +54,7 @@ var migrations = []string{
 		PRIMARY KEY (kind, id)
 	);
 	CREATE INDEX cache_objects_guild ON cache_objects (guild_id);`,
+	`ALTER TABLE cache_objects ADD COLUMN writer INTEGER NOT NULL DEFAULT 0;`,
 }
 
 // OpenSQLite opens (and creates) the database file at path.
@@ -243,7 +244,7 @@ func (s *SQLite) SaveValue(ctx context.Context, key string, data []byte) error {
 
 // LoadCache implements Store.
 func (s *SQLite) LoadCache(ctx context.Context) ([]CacheRow, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT kind, guild_id, id, epoch, seq, data FROM cache_objects`)
+	rows, err := s.db.QueryContext(ctx, `SELECT kind, guild_id, id, writer, epoch, seq, data FROM cache_objects`)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: load cache: %w", err)
 	}
@@ -252,7 +253,7 @@ func (s *SQLite) LoadCache(ctx context.Context) ([]CacheRow, error) {
 	for rows.Next() {
 		var r CacheRow
 		var gid, id int64
-		if err := rows.Scan(&r.Kind, &gid, &id, &r.Epoch, &r.Seq, &r.Data); err != nil {
+		if err := rows.Scan(&r.Kind, &gid, &id, &r.Writer, &r.Epoch, &r.Seq, &r.Data); err != nil {
 			return nil, err
 		}
 		r.GuildID, r.ID = uint64(gid), uint64(id)
@@ -271,20 +272,22 @@ func (s *SQLite) SaveCache(ctx context.Context, rows []CacheRow) error {
 		return fmt.Errorf("sqlite: save cache: %w", err)
 	}
 	defer tx.Rollback()
-	up, err := tx.PrepareContext(ctx, `INSERT INTO cache_objects (kind, id, guild_id, epoch, seq, data)
-		VALUES (?, ?, ?, ?, ?, ?)
+	up, err := tx.PrepareContext(ctx, `INSERT INTO cache_objects (kind, id, guild_id, writer, epoch, seq, data)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (kind, id) DO UPDATE SET
-			guild_id = excluded.guild_id, epoch = excluded.epoch, seq = excluded.seq, data = excluded.data`)
+			guild_id = excluded.guild_id, writer = excluded.writer, epoch = excluded.epoch, seq = excluded.seq,
+			data = excluded.data
+		WHERE excluded.writer >= cache_objects.writer`)
 	if err != nil {
 		return err
 	}
 	defer up.Close()
-	del, err := tx.PrepareContext(ctx, `DELETE FROM cache_objects WHERE kind = ? AND id = ?`)
+	del, err := tx.PrepareContext(ctx, `DELETE FROM cache_objects WHERE kind = ? AND id = ? AND writer <= ?`)
 	if err != nil {
 		return err
 	}
 	defer del.Close()
-	delGuild, err := tx.PrepareContext(ctx, `DELETE FROM cache_objects WHERE guild_id = ?`)
+	delGuild, err := tx.PrepareContext(ctx, `DELETE FROM cache_objects WHERE guild_id = ? AND writer <= ?`)
 	if err != nil {
 		return err
 	}
@@ -292,11 +295,11 @@ func (s *SQLite) SaveCache(ctx context.Context, rows []CacheRow) error {
 	for _, r := range rows {
 		switch {
 		case r.Data != nil:
-			_, err = up.ExecContext(ctx, r.Kind, int64(r.ID), int64(r.GuildID), r.Epoch, r.Seq, r.Data)
+			_, err = up.ExecContext(ctx, r.Kind, int64(r.ID), int64(r.GuildID), r.Writer, r.Epoch, r.Seq, r.Data)
 		case r.Kind == CacheGuild:
-			_, err = delGuild.ExecContext(ctx, int64(r.ID))
+			_, err = delGuild.ExecContext(ctx, int64(r.ID), r.Writer)
 		default:
-			_, err = del.ExecContext(ctx, r.Kind, int64(r.ID))
+			_, err = del.ExecContext(ctx, r.Kind, int64(r.ID), r.Writer)
 		}
 		if err != nil {
 			return fmt.Errorf("sqlite: save cache %s %d: %w", r.Kind, r.ID, err)

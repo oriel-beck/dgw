@@ -17,6 +17,7 @@ func Run(t *testing.T, open func(t *testing.T) store.Store) {
 	t.Run("services", func(t *testing.T) { testServices(t, open(t)) })
 	t.Run("values", func(t *testing.T) { testValues(t, open(t)) })
 	t.Run("cache", func(t *testing.T) { testCache(t, open(t)) })
+	t.Run("cache writers", func(t *testing.T) { testCacheWriters(t, open(t)) })
 }
 
 func testShards(t *testing.T, s store.Store) {
@@ -167,5 +168,45 @@ func testCache(t *testing.T, s store.Store) {
 	}
 	if g := byID[1]; g.Kind != store.CacheGuild || string(g.Data) != `{"id":"1"}` {
 		t.Fatalf("guild: %+v", g)
+	}
+}
+
+// A row of a higher writer epoch is never replaced or deleted by a lower
+// one.
+func testCacheWriters(t *testing.T, s store.Store) {
+	ctx := context.Background()
+	defer s.Close()
+	put := func(writer int64, rows ...store.CacheRow) {
+		t.Helper()
+		for i := range rows {
+			rows[i].Writer = writer
+		}
+		if err := s.SaveCache(ctx, rows); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ch := func(name string) store.CacheRow {
+		return store.CacheRow{Kind: store.CacheChannel, GuildID: 1, ID: 10, Epoch: 1, Seq: 1, Data: []byte(name)}
+	}
+	put(5, store.CacheRow{Kind: store.CacheGuild, GuildID: 1, ID: 1, Data: []byte(`{}`)}, ch(`"new"`))
+	put(4, ch(`"stale"`))
+	put(4, store.CacheRow{Kind: store.CacheChannel, GuildID: 1, ID: 10})
+	put(4, store.CacheRow{Kind: store.CacheGuild, GuildID: 1, ID: 1})
+	got, err := s.LoadCache(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("an older writer deleted rows: %+v", got)
+	}
+	for _, r := range got {
+		if r.Writer != 5 || r.Kind == store.CacheChannel && string(r.Data) != `"new"` {
+			t.Fatalf("row %+v", r)
+		}
+	}
+	put(6, ch(`"newer"`))
+	put(6, store.CacheRow{Kind: store.CacheGuild, GuildID: 1, ID: 1})
+	if got, _ := s.LoadCache(ctx); len(got) != 0 {
+		t.Fatalf("a newer writer could not delete: %+v", got)
 	}
 }
