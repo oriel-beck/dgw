@@ -46,6 +46,12 @@ type env struct {
 
 func startGateway(t *testing.T, ns string, fcfg fakediscord.Config, intents ...string) *env {
 	t.Helper()
+	return startGatewayWith(t, ns, fcfg, nil, intents...)
+}
+
+// startGatewayWith lets the test change the gateway's settings.
+func startGatewayWith(t *testing.T, ns string, fcfg fakediscord.Config, tweak func(*Config), intents ...string) *env {
+	t.Helper()
 	testutil.NeedRabbit(t, rabbit)
 	if fcfg.HeartbeatInterval == 0 {
 		fcfg.HeartbeatInterval = 200 * time.Millisecond
@@ -80,13 +86,15 @@ func startGateway(t *testing.T, ns string, fcfg fakediscord.Config, intents ...s
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &env{t: t, srv: srv, ch: ch, done: make(chan error, 1)}
-	go func() {
-		e.done <- Run(ctx, Config{
-			Token: srv.Token(), APIURL: srv.URL() + "/api/v10", AMQPURL: rabbit.URL, Namespace: ns,
-			Intents: mask, IdentifyInterval: 10 * time.Millisecond, Logger: logger(), Store: openStore(t),
-			Session: func(c *session.Config) { c.MinBackoff = 20 * time.Millisecond },
-		})
-	}()
+	cfg := Config{
+		Token: srv.Token(), APIURL: srv.URL() + "/api/v10", AMQPURL: rabbit.URL, Namespace: ns,
+		Intents: mask, IdentifyInterval: 10 * time.Millisecond, Logger: logger(), Store: openStore(t),
+		Session: func(c *session.Config) { c.MinBackoff = 20 * time.Millisecond },
+	}
+	if tweak != nil {
+		tweak(&cfg)
+	}
+	go func() { e.done <- Run(ctx, cfg) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -257,6 +265,75 @@ func TestBrokerReconnect(t *testing.T) {
 		case <-deadline:
 			t.Fatalf("got %d of %d events", len(seen), n)
 		}
+	}
+}
+
+// The milestone 4 check: stopping and starting RabbitMQ loses nothing while
+// the session is still resumable. With small limits the session pauses
+// (closes with 4200) until the broker is back, then resumes.
+func TestBrokerOutage(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		tweak func(*Config)
+	}{
+		{"roomy", nil},
+		{"tight", func(c *Config) { c.MaxPendingBytes, c.QueueBytes = 8<<10, 8<<10 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := "outage-" + tc.name
+			e := startGatewayWith(t, ns, fakediscord.Config{}, tc.tweak, "GUILD_MESSAGES", "MESSAGE_CONTENT")
+			const n = 600
+			sent := make(chan struct{})
+			go func() {
+				defer close(sent)
+				for i := 0; i < n; i++ {
+					e.srv.Dispatch(fakediscord.Event{Name: "MESSAGE_CREATE", GuildID: 1 << 22,
+						Data: map[string]any{"id": fmt.Sprint(i), "guild_id": "4194304",
+							"content": strings.Repeat("x", 100)}})
+					time.Sleep(10 * time.Millisecond)
+				}
+			}()
+			time.Sleep(time.Second)
+			rabbit.Restart(t, 3*time.Second)
+			<-sent
+
+			// The test's channel died with the broker; read the durable queue again.
+			conn, err := amqp.Dial(rabbit.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			ch, _ := conn.Channel()
+			msgs, err := ch.Consume(ns+".test", "", true, false, false, false, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seen := map[string]string{}
+			deadline := time.After(30 * time.Second)
+			for len(seen) < n {
+				select {
+				case d := <-msgs:
+					var m struct {
+						ID string `json:"id"`
+					}
+					_ = json.Unmarshal(d.Body, &m)
+					if prev, ok := seen[m.ID]; ok && prev != d.MessageId {
+						t.Fatalf("event %s arrived as %s and %s", m.ID, prev, d.MessageId)
+					}
+					seen[m.ID] = d.MessageId
+				case <-deadline:
+					t.Fatalf("got %d of %d events", len(seen), n)
+				}
+			}
+			st := e.srv.Stats()
+			t.Logf("identifies %d, resumes %d", st.Identifies, st.Resumes)
+			if st.Identifies != 1 {
+				t.Fatalf("%d logins; the session must survive the outage", st.Identifies)
+			}
+			if tc.tweak != nil && st.Resumes == 0 {
+				t.Fatal("the session never paused; the limits are not small enough to test it")
+			}
+		})
 	}
 }
 
