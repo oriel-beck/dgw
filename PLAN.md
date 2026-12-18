@@ -6,7 +6,7 @@ Build an open-source, self-hosted service in Go that sits between Discord and a 
 
 ## Scope
 
-Each deployment serves one bot token. Someone running several bots runs several deployments, which can share a RabbitMQ server under different namespaces.
+One deployment can serve many bots at once, each with its own shards. Bots join by registering and leave when their last instance is gone. No operator adds or removes them.
 
 **In scope**
 
@@ -16,12 +16,12 @@ Each deployment serves one bot token. Someone running several bots runs several 
 - Sessions that resume after a gateway restart, crash or move to another machine.
 - Growing from one shard to thousands without a gap in events.
 - One REST proxy that enforces the bot’s limits across all instances and shards.
-- Bots in any language, through a documented protocol. The first client library is TypeScript.
+- Bots in any language, through a documented, versioned protocol. The first client library is TypeScript, and framework wrappers come in later releases.
 
 **Out of scope for 1.0**
 
 - Voice connections.
-- A hosted service, or several bot tokens in one deployment.
+- Billing, usage quotas or public sign-up pages for a hosted service.
 - Caching members, presences or messages.
 - Calls made with OAuth2 user tokens.
 - Isolation between services. Anyone with broker access is trusted as if they held the bot token.
@@ -34,7 +34,7 @@ There is one program, `dgw`, with three roles. A small bot runs all of them in o
 | --- | --- | --- |
 | Command | `dgw all` | `dgw control`, `dgw gateway`, `dgw rest` |
 | Suits | One server up to a few hundred thousand, depending on traffic | Larger bots, or anyone who needs failover |
-| Needs | RabbitMQ | RabbitMQ and PostgreSQL |
+| Needs | RabbitMQ | RabbitMQ, PostgreSQL, and Redis or Valkey |
 | Saved state | SQLite file | PostgreSQL |
 | If one process dies | Short gap, then resume | Another process takes over |
 
@@ -44,7 +44,7 @@ There is one program, `dgw`, with three roles. A small bot runs all of them in o
 | `gateway` | Discord sessions and publishing | As many as the shards need |
 | `rest` | REST proxy | 2: one active, one standby |
 
-Both modes use the same code behind one `Store` interface. Standalone is the default and must start with only a bot token and a RabbitMQ address.
+Both modes use the same code behind one `Store` interface. Standalone is the default and must start with only a join key hash, a token encryption key and a RabbitMQ address.
 
 **Terms**
 
@@ -71,7 +71,9 @@ Use the current stable Go release and pin every dependency in `go.mod`. Keep dep
 | Logs, HTTP | Go standard library |
 | Integration tests | `github.com/testcontainers/testcontainers-go` |
 
-```text
+The cluster cache uses `github.com/valkey-io/valkey-go`, which works with both Redis and Valkey.
+
+```
 cmd/dgw/            the program and its admin commands
 internal/
   session/          one Discord session: login, heartbeat, resume
@@ -80,7 +82,7 @@ internal/
   broker/           RabbitMQ topology, publisher, control requests
   rest/             REST proxy and rate limits
   store/            Store interface, SQLite, PostgreSQL
-  cache/            guild state
+  cache/            guild state: memory with SQLite snapshot, Redis
 spec/               JSON Schemas and intent-to-event map
 clients/typescript/ first client library
 test/fakediscord/   fake Gateway and REST server
@@ -199,6 +201,79 @@ An instance sends a request to `dgw.control`, gets a reply, then consumes the qu
 - `unregister` removes one instance. With `"removeService": true` it also removes the service.
 - Registrations are saved, so restarting the service needs no re-registration.
 - If `control` is down, events keep flowing. Only new registrations and changes wait.
+
+## Bots joining and leaving
+
+A bot exists in `dgw` only while it has registered instances. The first registration for an unknown application starts its sessions, and its last instance leaving stops them. Operators set the join policy once and never manage individual bots.
+
+**Joining**
+
+1. An instance connects with the bootstrap user to the bootstrap vhost, `dgw-bootstrap`, which holds only the `dgw.control` exchange.
+2. Its `register` request adds `"bot": {"token": "..."}` and the join key, `"joinKey": "..."`.
+3. `dgw` checks the token with `GET /applications/@me`. That gives the application ID and its approved privileged intents. An invalid token is rejected with `BOT_TOKEN_INVALID`.
+4. For a new application, `dgw` creates the bot’s vhost and RabbitMQ user, saves the token encrypted, reads `GET /gateway/bot` and starts the shards within that bot’s login limits.
+5. The reply adds the vhost, RabbitMQ username and password, and a REST proxy secret for this bot. The instance reconnects to its vhost and consumes from there.
+6. Later instances of the same application join the existing bot. They still send the token, which proves they own it.
+
+**Who may join**
+
+`dgw` runs any bot whose instance sends the correct join key and a token Discord accepts. Nothing else is checked: there is no allowlist and no operator approval. The operator sets `JOIN_KEY_HASH`, an Argon2id hash of the key. Instances send the key itself, and `dgw` verifies it against the hash.
+
+- There is no default key and no open mode. `dgw` refuses to start without `JOIN_KEY_HASH`.
+- `dgw keygen` creates a random 32-byte key, shows it once, and prints the hash to put in the config. A key of your own must be at least 32 characters, or `dgw` refuses to start.
+- The server stores only the hash, never the key. Use `golang.org/x/crypto/argon2`.
+- The key travels only over `amqps://` or a broker marked private, like tokens. It never appears in logs, metrics or replies.
+- Allow 5 failed join attempts per minute per connection, then refuse for a minute. Log each failure without the key.
+- `JOIN_KEY_HASH` takes a comma-separated list, so a new key can be added before the old one is removed.
+- `TOKEN_KEY`, which encrypts stored bot tokens, has no default either. `dgw` refuses to start without it.
+
+**Leaving**
+
+- A bot leaves when it has had no live instances for `BOT_TTL`, 24 hours by default. A redeploy inside that window costs no logins.
+- `unregister` with `"removeBot": true` makes it leave at once.
+- Leaving closes its sessions with code 1000, then deletes its token, sessions, cache, services, queues, vhost and RabbitMQ user.
+- If Discord rejects the token (401, or close code 4004), the bot stops at once. Heartbeat replies return `BOT_TOKEN_INVALID`, and it leaves after `BOT_TTL` unless an instance registers with a working token.
+- A registration with a new token for the same application replaces the stored one. New connections use it; Discord ends the old sessions itself if the token was reset.
+
+**Isolation between bots**
+
+- Each bot has its own vhost and RabbitMQ user, so one bot’s instances cannot read another’s events or send its commands. This needs RabbitMQ management access, given in `RABBITMQ_ADMIN_URL`.
+- Without admin access, `ISOLATION=prefix` puts bots in one vhost with a name prefix each. Anyone with broker access can then read every bot. Say so in the docs.
+- Tokens travel only over `amqps://` or a broker address the operator marks private. Otherwise registration is refused, unless `ALLOW_PLAINTEXT_TOKENS=true` for local development.
+- Tokens are encrypted at rest with `TOKEN_KEY`. They never appear in logs, metrics, replies or status messages.
+- Every limit is per bot: REST buckets and global limit, invalid requests, daily logins, `max_concurrency`, intent policy and approvals. One bot running out never affects another.
+- Capacity is the only other reason a bot waits. When the workers have no room for its shards, the reply is `pending` with `NO_CAPACITY`, and the bot starts as soon as room appears. The optional `MAX_SHARDS_PER_BOT` stops one bot from filling every worker.
+- Workers carry shards from many bots. `control` spreads each bot’s shards over several workers, so losing one worker never takes a whole bot down.
+
+**RabbitMQ setup per bot**
+
+`dgw` creates everything through the RabbitMQ management API, using the admin account in `RABBITMQ_ADMIN_URL`. The operator never creates vhosts or users by hand.
+
+| Item | Created when | Details |
+| --- | --- | --- |
+| Bootstrap vhost `dgw-bootstrap` and user `dgw-bootstrap` | `dgw` starts | Holds only `dgw.control`. The user may publish there and use direct reply-to, and nothing else. Its password is `BOOTSTRAP_PASSWORD`, given to bot operators with the join key. |
+| Bot vhost `dgw-<applicationId>` | The bot’s first join | Holds the bot’s exchanges and queues. `dgw`’s own user has full rights. |
+| Bot user `dgw-<applicationId>` | The bot’s first join | A random 32-byte password. Permissions on the bot vhost: configure `^$`, write `^$`, read `^dgw\.q\..*`. No rights anywhere else. |
+
+- The join reply carries the vhost, username and password. It goes through direct reply-to, so only the asking connection sees it. Later instances of the same bot get the same login after the same key and token checks.
+- The bot’s password is stored encrypted with `TOKEN_KEY`, never in plain text.
+- An instance can send `rotate_credentials` with the bot’s token. `dgw` sets a new password and returns it; the old one stops working after 10 minutes, so other instances can switch. Use this after a leak.
+- Commands and registrations still go to `dgw.control` in the bootstrap vhost, so each instance keeps two connections: bootstrap for control, its own vhost for events.
+- When the bot leaves, `dgw` deletes the bot user, then the vhost, which removes its queues.
+- Creating these must be repeatable: if `dgw` crashes halfway, the next join finishes the job instead of failing.
+
+**RabbitMQ limits per bot**
+
+Set when the vhost and user are created, from operator defaults:
+
+| Setting | Default | Applied as |
+| --- | --- | --- |
+| `BOT_MAX_CONNECTIONS` | 100 | Vhost and user connection limits |
+| `BOT_MAX_CHANNELS` | 500 | User channel limit |
+| `BOT_MAX_QUEUES` | 200 | Vhost queue limit |
+| Queue TTL and size | 10 minutes, 1 GB | A policy on the bot vhost |
+
+Discord’s limits are separate. `dgw` tracks those itself per application ID, as described above.
 
 ## Intent rules
 
@@ -348,6 +423,21 @@ An instance that joins late never sees the initial `GUILD_CREATE` events, so it 
 - Initial `GUILD_CREATE` events are never published. Those for newly joined servers are.
 - Clients consume first and fetch second. For each object the highest position wins, and deletions are remembered for 10 minutes.
 
+**Cache backends**
+
+| `CACHE` | Stores state in | Suits |
+| --- | --- | --- |
+| `memory` (standalone default) | Memory, with a SQLite snapshot | One process |
+| `redis` (cluster default) | Redis or Valkey at `REDIS_URL` | Clusters, where workers share state |
+| `off` | Nothing | Large bots that keep their own state |
+
+- All backends implement one `Cache` interface, keyed by application ID, and pass the same tests.
+- The memory backend saves a snapshot to SQLite every few seconds and at shutdown, and loads it at start. A resumed session does not resend guilds, so without the snapshot the cache would be empty after a restart.
+- The Redis backend pipelines writes per shard. A Lua script applies a write only if the worker’s lease epoch and the event’s position are at least those already stored, so a stale worker cannot overwrite newer data.
+- When a shard moves to another worker, its guilds are already in Redis.
+- Keys start with `dgw:{appId}:`. Bots may read them directly, but the layout is versioned and the HTTP endpoints stay the supported interface. Document the layout after the m12 load tests.
+- In cluster mode, PostgreSQL holds no cache data.
+
 **Commands**
 
 - A `command` request forwards opcode 3 (presence) or 8 (request guild members). Reject the rest.
@@ -372,6 +462,29 @@ bot.on('MESSAGE_CREATE', async (message) => {
 
 The client handles registration, heartbeats, partitions, acknowledgement and skipping recent duplicates. `bot.rest` is an `@discordjs/rest` client set up for the proxy with a 60-second timeout and no retries. Use `discord-api-types` for payloads.
 
+## Framework wrappers (planned, not built)
+
+Later releases will add wrappers so bots built on existing frameworks can use `dgw` with little change, such as discord.js, discord.py, JDA, Discord.Net, Serenity and disgo. None are built in these milestones, but the design must not block them.
+
+**Rules to follow now**
+
+- **The protocol is the contract, not the TypeScript client.** Everything a client does is defined in `spec/`: JSON Schemas for every control message, routing keys, AMQP properties, HTTP endpoints and error codes. A wrapper in any language must be writable from `spec/` alone.
+- **Version it.** Every message carries `v`. `dgw` supports the current and previous major version, and rejects others with `UNSUPPORTED_VERSION`.
+- **Keep Discord’s format.** Event bodies stay Discord’s raw `d`, so frameworks parse them with their own models. Never reshape or rename fields.
+- **Rebuild what frameworks expect at start.** Frameworks fill their caches from `READY` and `GUILD_CREATE`. `GET /dgw/v1/ready?shard=n` returns a `READY` payload and the shard’s guilds as `GUILD_CREATE` payloads, in Discord’s format. Fields `dgw` doesn’t cache, such as members, presences and voice states, are left out and listed in the docs.
+- **Keep the client core small.** Registration, heartbeats, partitions, acknowledgement and duplicate skipping form a core of a few hundred lines per language. Wrappers adapt the framework on top of it.
+- **REST needs no wrapper.** Frameworks set their REST base URL to the proxy and the secret as the token. The proxy must accept any client’s headers, user agent and multipart uploads.
+- **Commands map directly.** A framework’s gateway sends for presence and member requests become `command` messages. Voice stays out of scope.
+- **Shards stay visible.** Frameworks tie events to a shard, so each message keeps `x-dgw-shard`. Wrappers turn off the framework’s own sharding and connection logic.
+
+**Conformance tests**
+
+Ship the fake Discord server and a fake `dgw` as a container image, with scripted scenarios: joining, events, duplicates, partitions moving, resumes, commands, REST rate limits and errors. Every client and wrapper must pass them. The TypeScript client is the first to do so.
+
+**Option to keep open: a Gateway-compatible endpoint**
+
+Some frameworks can’t be hooked easily. A future `dgw` role could speak Discord’s own Gateway protocol over WebSocket, so an unmodified framework only changes its gateway URL. [gateway-proxy](https://github.com/Gelbpunkt/gateway-proxy) works this way. Each WebSocket connection would map to one registration. Don’t build it, but don’t make choices that would rule it out.
+
 ## Build order
 
 Build the milestones in order. Standalone comes first and is usable after milestone 9. Cluster mode builds on it.
@@ -394,9 +507,9 @@ Commit each working step, not just each milestone. The repo owner is the only au
 }
 ```
 
-2. Copy these commit rules into `CLAUDE.md`, so later sessions follow them.
-3. Add a `commit-msg` hook in `.githooks/` and run `git config core.hooksPath .githooks`. It rejects messages containing a Claude or Anthropic `Co-Authored-By` line, a `Claude-Session` line or “Generated with Claude Code”.
-4. Check `git config user.name` and `user.email`. If either is missing or belongs to Claude, ask the owner.
+1. Copy these commit rules into `CLAUDE.md`, so later sessions follow them.
+2. Add a `commit-msg` hook in `.githooks/` and run `git config core.hooksPath .githooks`. It rejects messages containing a Claude or Anthropic `Co-Authored-By` line, a `Claude-Session` line or “Generated with Claude Code”.
+3. Check `git config user.name` and `user.email`. If either is missing or belongs to Claude, ask the owner.
 
 **While building**
 
@@ -469,7 +582,7 @@ Add REST routes, rate limit headers, 429s and 5xx errors to the fake server.
 
 ### 9. Guild state, commands and a first real run
 
-Add the cache, HTTP state endpoints, commands, health checks, metrics, a compose file and an echo bot.
+Add the cache, HTTP state endpoints, commands, health checks, metrics, a compose file and an echo bot. Key all stored state, cache entries and REST limits by application ID, while still running one bot from DISCORD_TOKEN. That setting is a temporary shortcut, removed in m11.
 
 - **Done when** a late joiner’s state matches the fake server’s while channels are being changed.
 - **Done when** two instances requesting members at once each get only their own chunks.
@@ -484,12 +597,26 @@ Add `max_concurrency`, batched handovers and growth by doubling.
 
 ### 11. Cluster mode
 
-Add PostgreSQL, the three roles, leases, epochs, shard moves and standbys. Run the earlier tests against both stores.
+Add PostgreSQL, the three roles, leases, epochs, shard moves and standbys. Add bots joining and leaving through registration, the join policy, per-bot vhosts, per-bot limits and the Redis or Valkey cache backend. Remove DISCORD_TOKEN: from here on, every bot joins through registration, in standalone mode too. Run the earlier tests against both stores.
 
 - **Done when** a rolling update of every worker uses no logins and loses nothing.
 - **Done when** killing a worker moves its shards, and they resume elsewhere without loss.
 - **Done when** killing the active `control` or `rest` process recovers within 45 seconds.
 - **Done when** a PostgreSQL outage does not stop open sessions from publishing.
+
+- **Done when** a second bot registering starts its shards with no operator action, and the first bot sees no change.
+- **Done when** a bot with no instances for `BOT_TTL` has its sessions closed and its token, state, queues and vhost deleted.
+- **Done when** a redeploy inside `BOT_TTL` causes no logins.
+- **Done when** a revoked token or a used-up login budget stops only that bot.
+- **Done when** bot A’s RabbitMQ credentials and REST secret cannot reach bot B’s queues or token.
+- **Done when** a registration without the join key, or over plain AMQP, is refused and nothing is created.
+
+- **Done when** a shard moved to another worker serves its guilds from Redis without a new login.
+- **Done when** a worker with an expired lease cannot overwrite newer cache data in Redis.
+- **Done when** the cache tests pass against the memory and Redis backends alike.
+
+- **Done when** any bot sending the correct key and a valid token starts with no other check, and `dgw` refuses to start without `JOIN_KEY_HASH` or with a key under 32 characters.
+- **Done when** repeated wrong keys are slowed down, and no key or token appears in logs, metrics or saved state.
 
 ### 12. Load tests and sizing
 
@@ -503,13 +630,16 @@ Measure both modes with the load generator, including presence-heavy traffic. Th
 
 ### 13. Ready for the public
 
-- **Done when** a newcomer can go from the README to a working bot with one compose file, a token and no other settings.
-- **Done when** `dgw doctor` checks the token, privileged intents, RabbitMQ, the store and the login budget, and explains each problem.
+- **Done when** a newcomer can go from the README to a working bot with one compose file and a join key, while the bot’s client brings its own token.
+- **Done when** `dgw doctor` checks the join settings, each joined bot’s token and privileged intents, RabbitMQ, the store and the login budget, and explains each problem.
 - **Done when** CI builds multi-platform binaries and container images, and runs all tests.
 - **Done when** the docs cover the protocol, every setting, standalone, cluster, upgrades, security and writing a client.
 - **Done when** Kubernetes manifests pass the cluster tests.
 - **Done when** upgrades keep working between versions, with database migrations and a protocol version check.
 - The service sends no telemetry. The owner chooses the licence and approves any publishing.
+
+- **Done when** `spec/` fully describes the protocol, and the conformance test image runs the TypeScript client through every scenario.
+- **Done when** `GET /dgw/v1/ready` output loads into discord.js’s cache without errors.
 
 ## Assumptions to confirm
 
