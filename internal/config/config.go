@@ -45,9 +45,12 @@ type Config struct {
 	ServiceTTL time.Duration
 	LogLevel   slog.Level
 	LogFormat  string // text or json
-	// Cache keeps guild state for GET /dgw/v1/guilds (CACHE=on, the
-	// default). Off for very large bots that don't need it.
-	Cache bool
+	// Cache is where guild state for GET /dgw/v1/guilds is kept: memory
+	// (the default, saved to the store; "on" is accepted too), redis (a
+	// Redis or Valkey server at RedisURL, shared by a cluster) or off
+	// (very large bots that don't need it).
+	Cache    string
+	RedisURL string
 
 	// RESTListen is the REST proxy's address. Default 127.0.0.1:8833.
 	RESTListen string
@@ -109,7 +112,8 @@ func (c Config) LogValue() slog.Value {
 		slog.Bool("allow_tokens", c.AllowTokens),
 		slog.Duration("bot_ttl", c.BotTTL),
 		slog.Int("rest_global_per_second", c.RESTGlobalPerSecond),
-		slog.Bool("cache", c.Cache),
+		slog.String("cache", c.Cache),
+		slog.String("redis_url", RedactURL(c.RedisURL)),
 	)
 }
 
@@ -269,12 +273,17 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	if err := c.LogLevel.UnmarshalText([]byte(get("LOG_LEVEL", "info"))); err != nil {
 		errs = append(errs, fmt.Errorf("LOG_LEVEL: %w", err))
 	}
-	switch v := get("CACHE", "on"); v {
+	c.Cache, c.RedisURL = get("CACHE", "memory"), get("REDIS_URL", "")
+	switch c.Cache {
 	case "on":
-		c.Cache = true
-	case "off":
+		c.Cache = "memory"
+	case "memory", "off":
+	case "redis":
+		if c.RedisURL == "" {
+			errs = append(errs, errors.New("CACHE=redis needs REDIS_URL"))
+		}
 	default:
-		errs = append(errs, fmt.Errorf("CACHE %q: want on or off", v))
+		errs = append(errs, fmt.Errorf("CACHE %q: want memory, redis or off", c.Cache))
 	}
 	if c.LogFormat != "text" && c.LogFormat != "json" {
 		errs = append(errs, fmt.Errorf("LOG_FORMAT %q: want text or json", c.LogFormat))

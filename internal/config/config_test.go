@@ -169,12 +169,28 @@ func TestLogValueHidesSecrets(t *testing.T) {
 
 func TestCache(t *testing.T) {
 	base := base(t, nil)
-	if c, err := Load(env(base)); err != nil || !c.Cache {
-		t.Fatalf("default: %v %v", c.Cache, err)
+	for v, want := range map[string]string{"": "memory", "on": "memory", "memory": "memory", "off": "off"} {
+		base["CACHE"] = v
+		if v == "" {
+			delete(base, "CACHE")
+		}
+		if c, err := Load(env(base)); err != nil || c.Cache != want {
+			t.Fatalf("CACHE=%q: %v %v", v, c.Cache, err)
+		}
 	}
-	base["CACHE"] = "off"
-	if c, err := Load(env(base)); err != nil || c.Cache {
-		t.Fatalf("off: %v %v", c.Cache, err)
+	base["CACHE"] = "redis"
+	if _, err := Load(env(base)); err == nil || !strings.Contains(err.Error(), "REDIS_URL") {
+		t.Fatalf("redis without REDIS_URL: %v", err)
+	}
+	base["REDIS_URL"] = "redis://:secret@valkey:6379/0"
+	c, err := Load(env(base))
+	if err != nil || c.Cache != "redis" || c.RedisURL != base["REDIS_URL"] {
+		t.Fatalf("redis: %+v %v", c, err)
+	}
+	var out strings.Builder
+	slog.New(slog.NewTextHandler(&out, nil)).Info("x", "config", c)
+	if strings.Contains(out.String(), "secret") {
+		t.Fatalf("REDIS_URL password logged: %s", out.String())
 	}
 	base["CACHE"] = "maybe"
 	if _, err := Load(env(base)); err == nil || !strings.Contains(err.Error(), "CACHE") {

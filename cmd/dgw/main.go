@@ -21,6 +21,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/oriel-beck/dgw/internal/cache"
 	"github.com/oriel-beck/dgw/internal/config"
 	"github.com/oriel-beck/dgw/internal/control"
 	"github.com/oriel-beck/dgw/internal/gateway"
@@ -124,7 +125,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		Bot: gateway.Config{
 			APIURL: cfg.APIURL, AMQPURL: cfg.AMQPURL, Namespace: cfg.Namespace,
 			Intents: cfg.Intents, AllowedIntents: cfg.AllowedIntents, IntentPolicy: cfg.IntentPolicy,
-			Shards: cfg.Shards, AutoReshard: cfg.AutoReshard, NoCache: !cfg.Cache,
+			Shards: cfg.Shards, AutoReshard: cfg.AutoReshard, NoCache: cfg.Cache == "off",
 			Control:    func(c *control.Config) { c.QueueType, c.ServiceTTL = cfg.QueueType, cfg.ServiceTTL },
 			RESTListen: cfg.RESTListen, RESTURL: cfg.RESTURL,
 			RESTGlobalPerSecond: cfg.RESTGlobalPerSecond, RESTMaxBody: cfg.RESTMaxBody, RESTMaxTotalBody: cfg.RESTMaxTotalBody,
@@ -141,6 +142,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 		bcfg.Admin = admin
+	}
+	if cfg.Cache == "redis" {
+		rdb, err := cache.OpenRedis(cfg.RedisURL)
+		if err != nil {
+			log.Error("the guild cache's Redis server is unreachable", "url", config.RedactURL(cfg.RedisURL), "err", err)
+			return 1
+		}
+		defer rdb.Close()
+		bcfg.Bot.Redis = rdb
 	}
 	for _, hook := range testHooks {
 		hook(&bcfg.Bot)

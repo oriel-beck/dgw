@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/oriel-beck/dgw/internal/gateway"
 	"github.com/oriel-beck/dgw/internal/joinkey"
@@ -89,5 +90,16 @@ func TestAllRefusesToStart(t *testing.T) {
 	code, out = cli0("", "all")
 	if code != 1 || !strings.Contains(out, "ISOLATION=prefix") {
 		t.Fatalf("management API unreachable: %d %s", code, out)
+	}
+
+	joinEnv(t)
+	t.Setenv("DISCORD_TOKEN", "")
+	t.Setenv("CACHE", "redis")
+	t.Setenv("REDIS_URL", "redis://:hunter2@127.0.0.1:1")
+	start := time.Now()
+	code, out = cli0("", "all")
+	if code != 1 || !strings.Contains(out, "Redis server is unreachable") || strings.Contains(out, "hunter2") ||
+		time.Since(start) > 15*time.Second {
+		t.Fatalf("Redis unreachable: %d after %v: %s", code, time.Since(start), out)
 	}
 }

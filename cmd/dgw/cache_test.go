@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,11 +9,14 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/oriel-beck/dgw/internal/store"
+	"github.com/oriel-beck/dgw/internal/testutil"
 	"github.com/oriel-beck/dgw/test/fakediscord"
 )
 
@@ -75,17 +79,26 @@ func cacheMismatch(srv *fakediscord.Server, base, secret string, g uint64) strin
 // kill -9 while guilds change, twice: each restart resumes (no
 // GUILD_CREATE burst) and the cache still ends equal to the server's. The
 // cache is saved before the resume point it covers, so nothing between
-// the two is lost.
+// the two is lost. Both with CACHE=memory (saved to SQLite) and
+// CACHE=redis (saved to Valkey, nothing in SQLite).
 func TestCacheSurvivesKill9(t *testing.T) {
+	t.Run("memory", func(t *testing.T) { testCacheSurvivesKill9(t, "cachekill") })
+	t.Run("redis", func(t *testing.T) {
+		testCacheSurvivesKill9(t, "cachekillr", "CACHE=redis", "REDIS_URL="+testutil.RedisURL(t))
+	})
+}
+
+func testCacheSurvivesKill9(t *testing.T, ns string, env ...string) {
 	var guilds []uint64
 	var fg []fakediscord.Guild
 	for i := uint64(1); i <= 4; i++ {
 		guilds = append(guilds, i<<22)
 		fg = append(fg, fakediscord.Guild{ID: i << 22})
 	}
-	h := newHarnessWith(t, "cachekill", fakediscord.Config{Guilds: fg})
+	h := newHarnessWith(t, ns, fakediscord.Config{Guilds: fg})
 	addr := freeAddr(t)
 	h.env = append(h.env, "REST_LISTEN="+addr)
+	h.env = append(h.env, env...)
 	base := "http://" + addr
 	cmd := h.start()
 
@@ -138,4 +151,28 @@ func TestCacheSurvivesKill9(t *testing.T) {
 	}
 	t.Logf("%d changes, two kill -9 restarts, cache equal to the server", changes)
 	_ = h.stop(cmd, syscall.SIGTERM)
+	if len(env) > 0 {
+		st := h.openStore()
+		rows, err := st.App(appID).LoadCache(context.Background())
+		if err != nil || len(rows) != 0 {
+			t.Fatalf("CACHE=redis left %d cache rows in SQLite (%v)", len(rows), err)
+		}
+	}
+}
+
+// openStore opens the instance's SQLite file (dgw must be stopped).
+func (h *harness) openStore() store.Store {
+	h.t.Helper()
+	var path string
+	for _, kv := range h.env {
+		if v, ok := strings.CutPrefix(kv, "SQLITE_PATH="); ok {
+			path = v
+		}
+	}
+	st, err := store.OpenSQLite(path)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.t.Cleanup(func() { st.Close() })
+	return st
 }

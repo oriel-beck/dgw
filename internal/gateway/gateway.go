@@ -14,6 +14,7 @@ import (
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+	"github.com/valkey-io/valkey-go"
 
 	"github.com/oriel-beck/dgw/internal/broker"
 	"github.com/oriel-beck/dgw/internal/cache"
@@ -98,6 +99,10 @@ type Config struct {
 	// GUILDS is always requested. The cache is saved with the sessions,
 	// every SaveInterval.
 	NoCache bool
+	// Redis, if set, keeps the guild cache in Redis/Valkey (CACHE=redis)
+	// instead of memory saved to the store. Keys are per application, so
+	// bots share one client.
+	Redis valkey.Client
 
 	Logger *slog.Logger
 
@@ -202,10 +207,17 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.onApp != nil {
 		cfg.onApp(appID)
 	}
-	var state cache.Cache = cache.NewMemory(st, writer, log)
+	var sink cache.Sink = st
+	if cfg.Redis != nil {
+		sink = cache.NewRedisSink(cfg.Redis, appID, log)
+	}
+	var state cache.Cache = cache.NewMemory(sink, writer, log)
 	if cfg.NoCache {
-		state = cache.NewSelfOnly(st, writer, log)
+		state = cache.NewSelfOnly(sink, writer, log)
 	} else {
+		if cfg.Redis != nil {
+			state = cache.NewRedis(cfg.Redis, appID, writer, log)
+		}
 		// The cache needs the guild events.
 		cfg.Intents |= guildsIntent
 	}
