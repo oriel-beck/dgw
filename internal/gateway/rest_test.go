@@ -21,9 +21,8 @@ func proxyCall(t *testing.T, url, auth string) int {
 	return resp.StatusCode
 }
 
-// Without REST_PROXY_SECRET, instances learn the proxy's URL and a
-// generated secret when they register, and the proxy forwards with the bot
-// token.
+// Instances learn the proxy's URL and the bot's generated secret when they
+// register, and the proxy forwards with the bot token.
 func TestRESTProxyGeneratedSecret(t *testing.T) {
 	e := startGatewayWith(t, "restgen", fakediscord.Config{}, nil, "GUILD_MESSAGES")
 	rep := newRPC(t, "restgen").register("svc", "i1", "GUILD_MESSAGES")
@@ -39,21 +38,6 @@ func TestRESTProxyGeneratedSecret(t *testing.T) {
 	reqs := e.srv.RESTRequests()
 	if len(reqs) != 1 || reqs[0].Header.Get("Authorization") != "Bot "+e.srv.Token() {
 		t.Fatalf("requests %+v", reqs)
-	}
-}
-
-// A secret the operator set is never sent over RabbitMQ.
-func TestRESTProxyOperatorSecret(t *testing.T) {
-	e := startGatewayWith(t, "restset", fakediscord.Config{}, func(c *Config) { c.RESTSecret = "operator-secret" }, "GUILD_MESSAGES")
-	rep := newRPC(t, "restset").register("svc", "i1", "GUILD_MESSAGES")
-	if rep.RestURL == "" || rep.RestSecret != "" {
-		t.Fatalf("reply %+v", rep)
-	}
-	if code := proxyCall(t, rep.RestURL, "Bot operator-secret"); code != 200 {
-		t.Fatalf("status %d", code)
-	}
-	if len(e.srv.RESTRequests()) != 1 {
-		t.Fatal("not forwarded")
 	}
 }
 

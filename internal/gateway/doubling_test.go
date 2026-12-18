@@ -152,7 +152,7 @@ func (d *doubling) run() (st store.Store, stop func()) {
 	cfg := Config{
 		Token: d.srv.Token(), APIURL: d.srv.URL() + "/api/v10", AMQPURL: rabbit.URL, Namespace: d.ns,
 		Intents: mask, IdentifyInterval: 10 * time.Millisecond, Logger: logger(), Store: root,
-		RESTSecret: "sec", ReshardCheck: 100 * time.Millisecond,
+		restSecret: "sec", ReshardCheck: 100 * time.Millisecond,
 		Session: func(c *session.Config) { c.MinBackoff = 20 * time.Millisecond },
 		// The plan's handover windows scaled down 10x.
 		Shard: func(c *shard.Config) {

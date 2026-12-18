@@ -178,7 +178,8 @@ func (f *front) serveBot(w http.ResponseWriter, r *http.Request) {
 
 // readiness combines every bot's.
 func (f *front) readiness() Readiness {
-	r := Readiness{Ready: f.base(), Broker: true, Token: true, Bots: map[string]Readiness{}}
+	up := f.base() // dgw's own control connection
+	r := Readiness{Ready: up, Broker: up, Token: true, Bots: map[string]Readiness{}}
 	ready, total := 0, 0
 	for _, b := range f.list() {
 		br := b.status.readiness()
@@ -244,11 +245,11 @@ func newBotHTTP(ctx context.Context, cfg Config, log *slog.Logger) (*botHTTP, er
 	return &botHTTP{status: st, handler: mux}, nil
 }
 
-// setBot gives the bot's proxy its secret (REST_PROXY_SECRET, or one
-// generated and saved in the bot's store) and the cache to serve, and
-// returns the secret to hand to instances ("" for REST_PROXY_SECRET).
+// setBot gives the bot's proxy its secret (generated once and saved in the
+// bot's store) and the cache to serve, and returns the secret to hand to
+// instances.
 func (b *botHTTP) setBot(ctx context.Context, cfg Config, appID uint64, st store.Store, state cache.Cache, log *slog.Logger) (string, error) {
-	secret, shared := cfg.RESTSecret, ""
+	secret, shared := cfg.restSecret, ""
 	if secret == "" {
 		var err error
 		if secret, err = generatedSecret(ctx, st); err != nil {
@@ -260,7 +261,7 @@ func (b *botHTTP) setBot(ctx context.Context, cfg Config, appID uint64, st store
 	b.status.state.Store(&state)
 	b.set(appID, secret)
 	log.Info("REST proxy ready for instances", "secret", map[bool]string{
-		true: "generated (sent to instances when they register)", false: "REST_PROXY_SECRET"}[shared != ""])
+		true: "generated (sent to instances when they register)", false: "fixed by a test"}[shared != ""])
 	return shared, nil
 }
 

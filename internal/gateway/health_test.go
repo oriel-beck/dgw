@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -165,5 +167,22 @@ func TestRejectedTokenShutdown(t *testing.T) {
 	}
 	if srv.RESTStats().Unauthorized != 1 {
 		t.Fatalf("%d checks", srv.RESTStats().Unauthorized)
+	}
+}
+
+// With no bot joined, readiness follows dgw's own control connection.
+func TestReadinessWithoutBots(t *testing.T) {
+	var up atomic.Bool
+	f, err := startFront("127.0.0.1:0", "", up.Load, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.stop(time.Second)
+	if r := f.readiness(); r.Ready || r.Broker || !r.Token || r.ShardsReady != "0/0" || len(r.Bots) != 0 {
+		t.Fatalf("control down: %+v", r)
+	}
+	up.Store(true)
+	if r := f.readiness(); !r.Ready || !r.Broker || !r.Token {
+		t.Fatalf("control up: %+v", r)
 	}
 }

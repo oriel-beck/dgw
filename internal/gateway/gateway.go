@@ -78,10 +78,12 @@ type Config struct {
 
 	// REST proxy (see config.Config). RESTListen "" picks a free port on
 	// 127.0.0.1 (tests); REST lets tests adjust the proxy config.
-	RESTListen, RESTURL, RESTSecret string
-	RESTGlobalPerSecond             int
-	RESTMaxBody, RESTMaxTotalBody   int64
-	REST                            func(*rest.Config)
+	RESTListen, RESTURL           string
+	RESTGlobalPerSecond           int
+	RESTMaxBody, RESTMaxTotalBody int64
+	REST                          func(*rest.Config)
+	// restSecret, in tests only, replaces the bot's generated REST secret.
+	restSecret string
 
 	// Broker returns the bot's RabbitMQ endpoint: its URL (vhost and user)
 	// and names. Nil: AMQPURL and Namespace, for every bot. Control

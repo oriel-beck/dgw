@@ -63,7 +63,7 @@ func TestStateEndpoints(t *testing.T) {
 			"channels": []any{map[string]any{"id": "100", "name": "general"}}}})
 	}
 	e := startGatewayWith(t, "state", fakediscord.Config{Guilds: guilds},
-		func(c *Config) { c.RESTSecret = "sec" }, "GUILD_MESSAGES")
+		func(c *Config) { c.restSecret = "sec" }, "GUILD_MESSAGES")
 	base := stateBase(t, "state")
 	auth := "Bot sec"
 
@@ -136,7 +136,7 @@ func TestStateEndpoints(t *testing.T) {
 // With CACHE=off, GUILDS is not forced and the guild endpoints say so.
 func TestCacheOff(t *testing.T) {
 	e := startGatewayWith(t, "cacheoff", fakediscord.Config{Guilds: []fakediscord.Guild{{ID: 1 << 22}}},
-		func(c *Config) { c.RESTSecret = "sec"; c.NoCache = true }, "GUILD_MESSAGES")
+		func(c *Config) { c.restSecret = "sec"; c.NoCache = true }, "GUILD_MESSAGES")
 	base := stateBase(t, "cacheoff")
 	for _, s := range e.srv.Sessions() {
 		if s.Intents&1 != 0 {

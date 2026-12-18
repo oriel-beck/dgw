@@ -86,7 +86,7 @@ type Config struct {
 	BotMaxConnections, BotMaxChannels, BotMaxQueues int
 }
 
-// LogValue keeps the token out of logs.
+// LogValue keeps passwords and keys out of logs.
 func (c Config) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("amqp_url", RedactURL(c.AMQPURL)),

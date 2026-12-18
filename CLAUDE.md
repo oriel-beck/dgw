@@ -38,7 +38,8 @@ The repo owner (Oriel Beck) is the only author.
 - Never ask for the bot token in chat. Read it from the environment; never log
   or commit it.
 - Keep the small setup simple: features for large bots must not add required
-  settings or services to standalone mode (bot token + RabbitMQ address only).
+  settings or services to standalone mode (JOIN_KEY_HASH, TOKEN_KEY and the
+  RabbitMQ address only; bots join by registering with their token).
 - Performance numbers are targets. Report what was measured, on what hardware.
 - If the plan is wrong or a library behaves differently, tell the owner and
   propose a change before working around it.

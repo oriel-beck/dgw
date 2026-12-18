@@ -58,8 +58,9 @@ func RoutingKey(name string, r Route) string {
 }
 
 // Endpoint is where one bot's events, queues and status messages live: a
-// RabbitMQ URL (its vhost and user) and the names in it. Today every bot
-// uses AMQP_URL and NAMESPACE; per-bot vhosts and users come later.
+// RabbitMQ URL (its vhost and user) and the names in it: with
+// ISOLATION=vhost the bot's own vhost and NAMESPACE, with ISOLATION=prefix
+// AMQP_URL and the namespace <NAMESPACE>-<app>.
 type Endpoint struct {
 	URL   string
 	Names Names

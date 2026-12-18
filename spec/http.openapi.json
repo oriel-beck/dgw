@@ -63,8 +63,8 @@
         "properties": {
           "ready": { "type": "boolean" },
           "shardsReady": { "type": "string", "pattern": "^[0-9]+/[0-9]+$" },
-          "broker": { "description": "Connected to RabbitMQ.", "type": "boolean" },
-          "token": { "description": "Discord accepts the bot token.", "type": "boolean" },
+          "broker": { "description": "Connected to RabbitMQ: dgw's control connection and every bot's.", "type": "boolean" },
+          "token": { "description": "Discord accepts every joined bot's token (true while no bot has joined).", "type": "boolean" },
           "bots": {
             "description": "Each bot's own readiness, by application ID. The top-level fields combine them: ready when every bot is ready (and, with no bot joined yet, when dgw's control connection is up); shardsReady sums them.",
             "type": "object",

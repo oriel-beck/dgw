@@ -110,7 +110,7 @@ func testCacheSurvivesResume(t *testing.T, db testutil.StoreDB) {
 			done <- Run(ctx, Config{
 				Token: srv.Token(), APIURL: srv.URL() + "/api/v10", AMQPURL: rabbit.URL, Namespace: "resume-" + db.Kind,
 				Intents: mask, IdentifyInterval: 10 * time.Millisecond, Logger: logger(), Store: st,
-				RESTSecret: "sec", Session: func(c *session.Config) { c.MinBackoff = 20 * time.Millisecond },
+				restSecret: "sec", Session: func(c *session.Config) { c.MinBackoff = 20 * time.Millisecond },
 			})
 		}()
 		return func() {
