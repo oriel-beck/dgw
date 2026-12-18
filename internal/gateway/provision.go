@@ -254,3 +254,18 @@ func randomPassword() string {
 	}
 	return base64.RawURLEncoding.EncodeToString(b)
 }
+
+// BotEndpoint is where dgw keeps bot app's exchanges and queues, reached
+// with dgw's own login (AMQP_URL): the bot's vhost (IsolationVhost) or
+// AMQP_URL's vhost with the namespace {ns}-{app} (IsolationPrefix).
+func BotEndpoint(isolation, amqpURL, ns string, app uint64) (broker.Endpoint, error) {
+	if isolation == IsolationPrefix {
+		p := &prefixProvisioner{amqpURL: amqpURL, ns: ns}
+		return p.endpoint(app), nil
+	}
+	p, err := newVhostProvisioner(nil, amqpURL, ns, BotLimits{})
+	if err != nil {
+		return broker.Endpoint{}, err
+	}
+	return p.endpoint(app), nil
+}

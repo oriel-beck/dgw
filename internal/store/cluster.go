@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // nowMS is the database's clock in milliseconds.
@@ -165,3 +166,6 @@ func (s *Postgres) Assignments(ctx context.Context) ([]Assignment, error) {
 	}
 	return out, rows.Err()
 }
+
+// Pool is the connection pool (tests and tools).
+func (s *Postgres) Pool() *pgxpool.Pool { return s.pool }
