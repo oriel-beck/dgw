@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -209,6 +210,7 @@ func (c *clusterHarness) start(workers ...string) {
 func TestClusterRollingUpdate(t *testing.T) {
 	db := testutil.NewPostgresDB(t)
 	c := newCluster(t, "clroll", 1, db, db.URL())
+	c.addrs["w3"] = freeAddr(t) // its health endpoint
 	c.start("w1", "w2")
 	c.run("rest", "r1")
 	stop := c.traffic()
@@ -222,6 +224,16 @@ func TestClusterRollingUpdate(t *testing.T) {
 	}
 	c.running("w3", "w4")
 	elapsed := time.Since(began)
+	want := fmt.Sprintf(`"shardsReady":"%d/%[1]d"`, c.holders()["w3"])
+	c.waitFor("w3 ready", func() bool {
+		resp, err := http.Get("http://" + c.addrs["w3"] + "/readyz")
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode == 200 && strings.Contains(string(body), want)
+	})
 	stop()
 	c.noLoss()
 	c.cacheMatches("http://" + c.addrs["r1"])

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -287,4 +288,17 @@ func (e *clusterEnv) holderOf(lease string) string {
 		return ls[0].Holder
 	}
 	return ""
+}
+
+func TestDefaultAdvertise(t *testing.T) {
+	host, _ := os.Hostname()
+	for addr, want := range map[string]string{
+		"127.0.0.1:8833": "http://127.0.0.1:8833",
+		"0.0.0.0:8833":   "http://" + net.JoinHostPort(host, "8833"),
+		"[::]:8833":      "http://" + net.JoinHostPort(host, "8833"),
+	} {
+		if got := defaultAdvertise(addr); got != want {
+			t.Errorf("%s: %s, want %s", addr, got, want)
+		}
+	}
 }

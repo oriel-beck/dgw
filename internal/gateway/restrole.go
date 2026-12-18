@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"sync/atomic"
 	"time"
 
@@ -29,7 +31,8 @@ type RESTRoleConfig struct {
 	// Redis serves the guild state. Nil: only /self (CACHE=off).
 	Redis valkey.Client
 	// Listen is where it serves; AdvertiseURL is how the other rest
-	// process reaches this one (default http://<listen address>).
+	// process reaches this one (default http://<listen address>, with
+	// the host name when it listens on every address).
 	Listen, AdvertiseURL string
 	// Discord and proxy settings, as for dgw all.
 	APIURL                        string
@@ -83,7 +86,7 @@ func RunREST(ctx context.Context, cfg RESTRoleConfig) error {
 	f.forward.Store(&forward)
 	advertise := cfg.AdvertiseURL
 	if advertise == "" {
-		advertise = "http://" + f.addr
+		advertise = defaultAdvertise(f.addr)
 	}
 
 	// The standby side: follow the active process's address.
@@ -208,4 +211,20 @@ func serveBots(ctx context.Context, cfg RESTRoleConfig, f *front, log *slog.Logg
 		case <-time.After(cfg.Reload):
 		}
 	}
+}
+
+// defaultAdvertise is http://<addr>, with the host name in place of an
+// unspecified address (0.0.0.0 or ::): in a container that is the name
+// the other containers reach it by.
+func defaultAdvertise(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "http://" + addr
+	}
+	if ip := net.ParseIP(host); host == "" || ip != nil && ip.IsUnspecified() {
+		if h, err := os.Hostname(); err == nil && h != "" {
+			host = h
+		}
+	}
+	return "http://" + net.JoinHostPort(host, port)
 }

@@ -150,7 +150,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		err = gateway.RunWorker(ctx, gateway.WorkerConfig{
 			ID: cfg.ID, Capacity: cfg.WorkerCapacity, Store: st, Redis: rdb, NoCache: cfg.Cache == "off",
 			AMQPURL: cfg.AMQPURL, Namespace: cfg.Namespace, Isolation: cfg.Isolation, Box: cfg.Box,
-			Logger: log,
+			Listen: cfg.RESTListen, Logger: log,
 		})
 	case config.RoleRest:
 		err = gateway.RunREST(ctx, gateway.RESTRoleConfig{

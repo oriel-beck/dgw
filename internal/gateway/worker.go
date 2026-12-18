@@ -49,9 +49,12 @@ type WorkerConfig struct {
 	Heartbeat, Poll, SaveInterval time.Duration
 	ShutdownTimeout, FailBackoff  time.Duration
 	MaxPendingBytes, QueueBytes   int
-	Session                       func(*session.Config)
-	Shard                         func(*shard.Config)
-	Logger                        *slog.Logger
+	// Listen serves /healthz, /readyz and /metrics (REST_LISTEN); empty:
+	// none.
+	Listen  string
+	Session func(*session.Config)
+	Shard   func(*shard.Config)
+	Logger  *slog.Logger
 }
 
 type shardKey struct {
@@ -154,6 +157,11 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	}()
 	defer func() { stopAll(); <-busDone }()
 
+	if cfg.Listen != "" {
+		if err := w.serveHealth(runCtx); err != nil {
+			return err
+		}
+	}
 	log.Info("gateway worker starting", "capacity", cfg.Capacity)
 	w.heartbeat(ctx)
 	poll := time.NewTicker(cfg.Poll)

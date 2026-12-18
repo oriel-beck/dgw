@@ -141,7 +141,7 @@
     "/readyz": {
       "get": {
         "responses": {
-          "200": { "description": "Every shard and RabbitMQ connected, token accepted.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Readiness" } } } },
+          "200": { "description": "Every shard and RabbitMQ connected, token accepted. In a cluster every process serves the health endpoints on its REST_LISTEN: a dgw gateway worker counts only the shards it runs (none is ready) and does not check the token; dgw control and dgw rest answer for the bots they manage or serve.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Readiness" } } } },
           "503": { "description": "Not ready.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Readiness" } } } }
         }
       }
