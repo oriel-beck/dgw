@@ -41,7 +41,7 @@ func (s *stateRec) names() []string {
 // The initial GUILD_CREATE burst goes to the cache only; a guild joined
 // later is published too, and so are other events.
 func TestInitialGuildsNotPublished(t *testing.T) {
-	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, Guilds: []fakediscord.Guild{
+	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, HeartbeatTimeout: 2 * time.Second, Guilds: []fakediscord.Guild{
 		{ID: 1 << 22}, {ID: 2 << 22}, {ID: 3 << 22, Unavailable: true},
 	}})
 	defer srv.Close()
@@ -94,7 +94,7 @@ func TestInitialGuildsNotPublished(t *testing.T) {
 
 // A chunk claimed by OnChunk is not published; others are.
 func TestChunksForDgwNotPublished(t *testing.T) {
-	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond})
+	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, HeartbeatTimeout: 2 * time.Second})
 	defer srv.Close()
 	rec := &recorder{auto: true, ch: make(chan broker.Message, 100)}
 	var mu sync.Mutex
@@ -132,7 +132,7 @@ func TestChunksForDgwNotPublished(t *testing.T) {
 // A presence sent with Send is used again by the next login, which would
 // otherwise reset it.
 func TestPresenceKeptForNewLogin(t *testing.T) {
-	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, IdentifyInterval: 1})
+	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, HeartbeatTimeout: 2 * time.Second, IdentifyInterval: 1})
 	defer srv.Close()
 	rec := &recorder{auto: true, ch: make(chan broker.Message, 100)}
 	sh := runWith(t, srv, rec, func(c *Config) { c.NextEpoch = counter(1) })

@@ -52,6 +52,11 @@ func start(t *testing.T, fcfg fakediscord.Config, mod func(*Config)) *harness {
 	t.Helper()
 	if fcfg.HeartbeatInterval == 0 {
 		fcfg.HeartbeatInterval = 100 * time.Millisecond
+		// The fake does not drop a session for one late heartbeat under
+		// load; tests of missing heartbeats set their own.
+		if fcfg.HeartbeatTimeout == 0 {
+			fcfg.HeartbeatTimeout = 2 * time.Second
+		}
 	}
 	if fcfg.IdentifyInterval == 0 {
 		fcfg.IdentifyInterval = time.Millisecond
@@ -342,7 +347,7 @@ func TestDisallowedIntentStops(t *testing.T) {
 
 // Identifies refused for max_concurrency get Invalid Session and are retried.
 func TestIdentifyRateLimitRetried(t *testing.T) {
-	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, IdentifyInterval: 200 * time.Millisecond, Shards: 2})
+	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, HeartbeatTimeout: 2 * time.Second, IdentifyInterval: 200 * time.Millisecond, Shards: 2})
 	t.Cleanup(srv.Close)
 	a := startOn(t, srv, func(c *Config) { c.ShardID, c.ShardCount = 0, 1 })
 	b := startOn(t, srv, func(c *Config) { c.ShardID, c.ShardCount = 0, 1 })
@@ -402,7 +407,7 @@ func TestWaitIdentify(t *testing.T) {
 // Stopping closes with a resumable code; a new Session resumes from the
 // saved state with no login and gets what was missed.
 func TestShutdownAndResumeFromState(t *testing.T) {
-	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond})
+	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, HeartbeatTimeout: 2 * time.Second})
 	t.Cleanup(srv.Close)
 	h := startOn(t, srv, nil)
 	h.waitState(StateReady)
@@ -537,7 +542,7 @@ func TestResumeOfExpiredSessionLogsIn(t *testing.T) {
 
 // Connections that fail before READY are retried with backoff.
 func TestRetriesFailedLogins(t *testing.T) {
-	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, IdentifyInterval: time.Millisecond})
+	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, HeartbeatTimeout: 2 * time.Second, IdentifyInterval: time.Millisecond})
 	t.Cleanup(srv.Close)
 	srv.FailNextIdentify(4000)
 	srv.FailNextIdentify(4008)

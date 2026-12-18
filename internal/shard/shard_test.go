@@ -97,7 +97,7 @@ func start(t *testing.T, srv *fakediscord.Server, rec *recorder, mod func(*Confi
 }
 
 func TestMessageProperties(t *testing.T) {
-	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond})
+	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, HeartbeatTimeout: 2 * time.Second})
 	defer srv.Close()
 	rec := &recorder{ch: make(chan broker.Message, 100)}
 	run(t, srv, rec, 500)
@@ -150,7 +150,7 @@ func TestMessageProperties(t *testing.T) {
 // A new login moves to a higher epoch; a resume keeps it. READY and RESUMED
 // are not published.
 func TestEpochs(t *testing.T) {
-	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, IdentifyInterval: time.Millisecond})
+	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, HeartbeatTimeout: 2 * time.Second, IdentifyInterval: time.Millisecond})
 	defer srv.Close()
 	rec := &recorder{auto: true, ch: make(chan broker.Message, 100)}
 	run(t, srv, rec, 7)
@@ -204,7 +204,7 @@ func waitFor(t *testing.T, cond func() bool) {
 // The confirmed sequence follows publisher confirms, and State reports it
 // with the session.
 func TestConfirmedSequence(t *testing.T) {
-	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond})
+	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, HeartbeatTimeout: 2 * time.Second})
 	defer srv.Close()
 	rec := &recorder{ch: make(chan broker.Message, 100)}
 	sh := run(t, srv, rec, 1)
@@ -240,7 +240,7 @@ func TestConfirmedSequence(t *testing.T) {
 
 // A saved session whose intents cover the wanted ones is resumed: no login.
 func TestResumeSaved(t *testing.T) {
-	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond})
+	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, HeartbeatTimeout: 2 * time.Second})
 	defer srv.Close()
 	rec := &recorder{ch: make(chan broker.Message, 100)}
 	first, stop := start(t, srv, rec, func(c *Config) { c.NextEpoch = counter(1) })
@@ -272,7 +272,7 @@ func TestResumeSaved(t *testing.T) {
 // A saved session is resumed even if it lacks wanted intents: control
 // changes them afterwards (resume first, then hand over).
 func TestSavedWithFewerIntentsResumes(t *testing.T) {
-	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond})
+	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, HeartbeatTimeout: 2 * time.Second})
 	defer srv.Close()
 	rec := &recorder{ch: make(chan broker.Message, 100), auto: true}
 	first, stop := start(t, srv, rec, func(c *Config) { c.Intents = 1 << 9 })
@@ -289,7 +289,7 @@ func TestSavedWithFewerIntentsResumes(t *testing.T) {
 // A handover opens the new session before closing the old one: no
 // events.gap, one login, and the old session ends with 1000.
 func TestHandover(t *testing.T) {
-	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, IdentifyInterval: time.Millisecond})
+	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, HeartbeatTimeout: 2 * time.Second, IdentifyInterval: time.Millisecond})
 	defer srv.Close()
 	rec := &recorder{ch: make(chan broker.Message, 100), auto: true}
 	gm, _ := spec.ParseNames([]string{"GUILD_MESSAGES"})
@@ -338,7 +338,7 @@ func TestHandover(t *testing.T) {
 // When Discord refuses the new intents, the old session never stopped: no
 // gap and no second login.
 func TestHandoverRefused(t *testing.T) {
-	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, IdentifyInterval: time.Millisecond, NoPrivileged: true})
+	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, HeartbeatTimeout: 2 * time.Second, IdentifyInterval: time.Millisecond, NoPrivileged: true})
 	defer srv.Close()
 	rec := &recorder{ch: make(chan broker.Message, 100), auto: true}
 	gm, _ := spec.ParseNames([]string{"GUILD_MESSAGES"})
@@ -368,7 +368,7 @@ func TestHandoverRefused(t *testing.T) {
 
 // Losing a session while running announces events.gap.
 func TestSessionLostAnnouncesGap(t *testing.T) {
-	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, IdentifyInterval: time.Millisecond})
+	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, HeartbeatTimeout: 2 * time.Second, IdentifyInterval: time.Millisecond})
 	defer srv.Close()
 	rec := &recorder{ch: make(chan broker.Message, 100)}
 	sh := run(t, srv, rec, 1)
