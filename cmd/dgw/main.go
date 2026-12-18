@@ -2,6 +2,7 @@
 // RabbitMQ.
 //
 //	dgw all                       run every role in one process (standalone)
+//	dgw keygen [--own]            make a join key, its hash and a TOKEN_KEY
 //	dgw intents status|approve    show or approve a pending intent change
 //	dgw shards status|double      show the shards, or double their count
 //	dgw health                    exit 0 if the running dgw is ready (container health checks)
@@ -34,6 +35,7 @@ const usage = `usage: dgw <command>
 
 commands:
   all                     run the gateway in one process (standalone)
+  keygen [--own]          make a join key (or hash your own, read from stdin) and a TOKEN_KEY
   intents status [--app ID]          show the intents and any change waiting for approval
   intents approve [--yes] [--app ID] approve the waiting change (shows its cost first);
                                      --app picks the bot when the state file has several
@@ -58,6 +60,9 @@ var testHooks []func(*gateway.Config)
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "intents" {
 		return runIntents(args[1:], stdin, stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "keygen" {
+		return runKeygen(args[1:], stdin, stdout, stderr)
 	}
 	if len(args) > 0 && args[0] == "shards" {
 		return runShards(args[1:], stdin, stdout, stderr)
