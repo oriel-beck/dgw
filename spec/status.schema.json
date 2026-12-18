@@ -5,7 +5,8 @@
   "description": "A message on the status exchange; the routing key and AMQP type are its type. For operators and monitoring.",
   "oneOf": [
     { "$ref": "#/$defs/intents" },
-    { "$ref": "#/$defs/gap" }
+    { "$ref": "#/$defs/gap" },
+    { "$ref": "#/$defs/shards" }
   ],
   "$defs": {
     "intents": {
@@ -64,6 +65,26 @@
         "seq": { "type": "integer" },
         "reason": { "type": "string" },
         "at": { "description": "Unix milliseconds.", "type": "integer" }
+      }
+    },
+    "shards": {
+      "description": "type shards.changed: the shard count is doubling, doubled, or stopped doubling because Discord refused the new count. While it doubles, shards of both counts publish.",
+      "type": "object",
+      "required": ["v", "type", "at", "data"],
+      "properties": {
+        "v": { "const": 1 },
+        "type": { "const": "shards.changed" },
+        "at": { "description": "Unix milliseconds.", "type": "integer" },
+        "data": {
+          "type": "object",
+          "required": ["phase", "from", "to"],
+          "properties": {
+            "phase": { "enum": ["doubling", "doubled", "stopped"], "description": "doubling: started, or resumed after a restart." },
+            "from": { "type": "integer", "description": "The shard count being left." },
+            "to": { "type": "integer", "description": "The new shard count, twice from." },
+            "reason": { "type": "string", "description": "Why it stopped (phase stopped only)." }
+          }
+        }
       }
     },
     "names": { "type": "array", "items": { "type": "string" } }

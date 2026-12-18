@@ -21,6 +21,7 @@ import (
 	"github.com/oriel-beck/dgw/internal/store"
 	"github.com/oriel-beck/dgw/internal/testutil"
 	"github.com/oriel-beck/dgw/spec"
+	"github.com/oriel-beck/dgw/spec/spectest"
 	"github.com/oriel-beck/dgw/test/fakediscord"
 )
 
@@ -72,12 +73,13 @@ func TestPlanLayout(t *testing.T) {
 
 // doubling runs dgw against one fake server and state file, restartable.
 type doubling struct {
-	t     *testing.T
-	srv   *fakediscord.Server
-	path  string
-	ns    string
-	msgs  <-chan amqp.Delivery
-	tweak func(*Config)
+	t      *testing.T
+	srv    *fakediscord.Server
+	path   string
+	ns     string
+	msgs   <-chan amqp.Delivery
+	status <-chan amqp.Delivery // shards.changed
+	tweak  func(*Config)
 }
 
 func newDoubling(t *testing.T, ns string, fcfg fakediscord.Config, tweak func(*Config)) *doubling {
@@ -111,7 +113,36 @@ func newDoubling(t *testing.T, ns string, fcfg fakediscord.Config, tweak func(*C
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &doubling{t: t, srv: srv, path: filepath.Join(t.TempDir(), "dgw.db"), ns: ns, msgs: msgs, tweak: tweak}
+	sq := ns + ".shards"
+	if _, err := ch.QueueDeclare(sq, false, true, true, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := ch.QueueBind(sq, "shards.changed", names.Status(), false, nil); err != nil {
+		t.Fatal(err)
+	}
+	status, err := ch.Consume(sq, "", true, false, false, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &doubling{t: t, srv: srv, path: filepath.Join(t.TempDir(), "dgw.db"), ns: ns, msgs: msgs, status: status, tweak: tweak}
+}
+
+// nextChange returns the next shards.changed announcement, checked
+// against spec/status.schema.json.
+func (d *doubling) nextChange() ShardsChanged {
+	d.t.Helper()
+	select {
+	case m := <-d.status:
+		spectest.Validate(d.t, "status.schema.json", m.Body)
+		var a struct{ Data ShardsChanged }
+		if err := json.Unmarshal(m.Body, &a); err != nil || m.Type != "shards.changed" {
+			d.t.Fatalf("announcement %s %s: %v", m.Type, m.Body, err)
+		}
+		return a.Data
+	case <-time.After(20 * time.Second):
+		d.t.Fatal("no shards.changed announcement")
+	}
+	return ShardsChanged{}
 }
 
 // run starts dgw; stop stops it and closes the state file.
@@ -332,6 +363,12 @@ func TestDoublingUnderTraffic(t *testing.T) {
 		t.Errorf("identifies %d (refused %d), want 4 + 8", stats.Identifies, stats.IdentifyRateLimited)
 	}
 	t.Logf("doubled 4 -> 8 in %s; %d messages, %d published twice", doubled.Sub(started).Round(time.Millisecond), sent, dups)
+	if c := d.nextChange(); c != (ShardsChanged{Phase: "doubling", From: 4, To: 8}) {
+		t.Errorf("first announcement %+v", c)
+	}
+	if c := d.nextChange(); c != (ShardsChanged{Phase: "doubled", From: 4, To: 8}) {
+		t.Errorf("second announcement %+v", c)
+	}
 
 	// A restart resumes the 8 new shards.
 	stop()
@@ -416,6 +453,12 @@ func TestDoublingRefusedOrDisabled(t *testing.T) {
 		}
 		if info.Count != 2 {
 			t.Fatalf("info %+v", info)
+		}
+		if c := d.nextChange(); c.Phase != "doubling" {
+			t.Errorf("first announcement %+v", c)
+		}
+		if c := d.nextChange(); c.Phase != "stopped" || c.From != 2 || c.To != 4 || c.Reason == "" {
+			t.Errorf("second announcement %+v", c)
 		}
 	})
 	t.Run("SHARDS set", func(t *testing.T) {

@@ -55,7 +55,7 @@
       "description": "How dgw binds a service exchange to the events exchange, per event and scope (intents.json says which scopes an intent covers)."
     },
     "control": { "key": "request" },
-    "status": { "format": "{announcement type}", "examples": ["intents.active", "events.gap"] }
+    "status": { "format": "{announcement type}", "examples": ["intents.active", "events.gap", "shards.changed"] }
   },
   "messages": {
     "event": {

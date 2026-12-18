@@ -61,6 +61,22 @@ type ShardInfo struct {
 	Updated  time.Time      `json:"updated"`
 }
 
+// ShardsChanged is the data of a shards.changed announcement.
+type ShardsChanged struct {
+	// Phase is doubling (started or resumed after a restart), doubled
+	// or stopped (Discord refused the new count; Reason says why).
+	Phase  string `json:"phase"`
+	From   int    `json:"from"`
+	To     int    `json:"to"`
+	Reason string `json:"reason,omitempty"`
+}
+
+func (r *resharder) tell(ctx context.Context, c ShardsChanged) {
+	if r.announce != nil {
+		r.announce(ctx, c)
+	}
+}
+
 // slot is one shard to run at startup.
 type slot struct {
 	id, count int
@@ -140,6 +156,8 @@ type resharder struct {
 	// newSplit creates a split's successors; run runs a shard.
 	newSplit func(old *shard.Shard) (*shard.Split, error)
 	run      func(*shard.Shard)
+	// announce publishes shards.changed on the status exchange.
+	announce func(ctx context.Context, c ShardsChanged)
 
 	mu       sync.Mutex
 	doubling bool
@@ -325,6 +343,7 @@ func (r *resharder) double(ctx context.Context, why string) {
 	}
 	r.log.Info("doubling the shard count", "why", why, "from", lowest, "to", 2*lowest, "splits", len(olds),
 		"logins", 2*len(olds))
+	r.tell(ctx, ShardsChanged{Phase: "doubling", From: lowest, To: 2 * lowest})
 	start := time.Now()
 	var (
 		wg   sync.WaitGroup
@@ -358,6 +377,7 @@ func (r *resharder) double(ctx context.Context, why string) {
 			r.stopped = fmt.Errorf("Discord refused %d shards (close code %d); restart dgw once the count is fixed", 2*lowest, ce.Code)
 			r.mu.Unlock()
 			r.log.Error("doubling stopped: Discord refused the new shard count", "count", 2*lowest, "err", err)
+			r.tell(ctx, ShardsChanged{Phase: "stopped", From: lowest, To: 2 * lowest, Reason: r.stopped.Error()})
 			return
 		}
 		r.postpone(err)
@@ -367,6 +387,7 @@ func (r *resharder) double(ctx context.Context, why string) {
 	r.failures = 0
 	r.mu.Unlock()
 	r.log.Info("shard count doubled", "count", 2*lowest, "took", time.Since(start).Round(time.Millisecond))
+	r.tell(ctx, ShardsChanged{Phase: "doubled", From: lowest, To: 2 * lowest})
 }
 
 // postpone tries again later, waiting longer after each failure (1, 2, 4

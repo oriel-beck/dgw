@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	amqp "github.com/rabbitmq/amqp091-go"
+
 	"github.com/oriel-beck/dgw/internal/broker"
 	"github.com/oriel-beck/dgw/internal/cache"
 	"github.com/oriel-beck/dgw/internal/control"
@@ -312,7 +314,17 @@ func Run(ctx context.Context, cfg Config) error {
 		newSplit: func(old *shard.Shard) (*shard.Split, error) {
 			return shard.NewSplit(old, shardConfig(0, 0, nil), shardConfig(0, 0, nil))
 		},
-		run: run}
+		run: run,
+		announce: func(ctx context.Context, c ShardsChanged) {
+			body, _ := json.Marshal(map[string]any{"v": shard.ProtocolVersion, "type": "shards.changed",
+				"at": time.Now().UnixMilli(), "data": c})
+			err := pub.Publish(ctx, broker.Message{Exchange: bot.Names.Status(), RoutingKey: "shards.changed",
+				Publishing: amqp.Publishing{ContentType: "application/json", DeliveryMode: amqp.Persistent,
+					Type: "shards.changed", Timestamp: time.Now(), Body: body}})
+			if err != nil {
+				log.Warn("shards.changed not announced", "err", err)
+			}
+		}}
 	if cfg.Shards > 0 {
 		rsh.disabled = "SHARDS is set: raise it and restart (with a gap) to change the count"
 	}
