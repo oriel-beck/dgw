@@ -7,7 +7,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -53,11 +52,7 @@ func newHarness(t *testing.T, tweak func(*Config)) *harness {
 	t.Helper()
 	testutil.NeedRabbit(t, rabbit)
 	ns := fmt.Sprintf("ctl%d", nsCounter.Add(1))
-	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "dgw.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { st.Close() })
+	st := testutil.NewStoreDB(t).Open(t)
 	intents, _ := spec.ParseNames([]string{"GUILDS", "GUILD_MESSAGES", "DIRECT_MESSAGES", "MESSAGE_CONTENT"})
 	h := &harness{t: t, names: broker.Names{Namespace: ns}, st: st}
 	h.cfg = Config{AMQPURL: rabbit.URL, Names: h.names, Store: st, Intents: intents,
@@ -65,6 +60,7 @@ func newHarness(t *testing.T, tweak func(*Config)) *harness {
 		MinBackoff: 20 * time.Millisecond, Logger: logger()}
 	if tweak != nil {
 		tweak(&h.cfg)
+		h.st = h.cfg.Store
 	}
 	h.start()
 
@@ -347,11 +343,19 @@ func TestBindingUnion(t *testing.T) {
 
 // Registrations survive a restart of control, and stale bindings saved
 // before it are removed afterwards.
+// The store is closed and reopened, as a process restart would.
 func TestRestart(t *testing.T) {
-	h := newHarness(t, nil)
+	testutil.EachStore(t, testRestart)
+}
+
+func testRestart(t *testing.T, db testutil.StoreDB) {
+	h := newHarness(t, func(c *Config) { c.Store = db.Open(t) })
 	h.register("r", "a", map[string]any{"events": []string{"MESSAGE_CREATE"}})
 	h.register("r", "b", map[string]any{"events": []string{"MESSAGE_DELETE"}})
 	h.stop()
+	h.st.Close()
+	h.cfg.Store = db.Open(t)
+	h.st = h.cfg.Store
 	h.start()
 	if r := h.do(map[string]any{"type": "heartbeat", "service": "r", "instanceId": "a"}); r.Status != StatusActive {
 		t.Fatalf("heartbeat after restart: %+v", r)

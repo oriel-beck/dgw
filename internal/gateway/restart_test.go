@@ -5,14 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/oriel-beck/dgw/internal/cache"
 	"github.com/oriel-beck/dgw/internal/session"
-	"github.com/oriel-beck/dgw/internal/store"
 	"github.com/oriel-beck/dgw/internal/testutil"
 	"github.com/oriel-beck/dgw/spec"
 	"github.com/oriel-beck/dgw/test/fakediscord"
@@ -88,6 +86,10 @@ func change(srv *fakediscord.Server, guilds []uint64, round, n int) {
 // dgw was down), must still match the server.
 func TestCacheSurvivesResume(t *testing.T) {
 	testutil.NeedRabbit(t, rabbit)
+	testutil.EachStore(t, testCacheSurvivesResume)
+}
+
+func testCacheSurvivesResume(t *testing.T, db testutil.StoreDB) {
 	var guilds []uint64
 	var fg []fakediscord.Guild
 	for i := uint64(1); i <= 6; i++ {
@@ -98,19 +100,15 @@ func TestCacheSurvivesResume(t *testing.T) {
 	}
 	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 200 * time.Millisecond, Guilds: fg})
 	defer srv.Close()
-	path := filepath.Join(t.TempDir(), "dgw.db")
 	mask, _ := spec.ParseNames([]string{"GUILD_MESSAGES"})
 
 	run := func() (stop func()) {
-		st, err := store.OpenSQLite(path)
-		if err != nil {
-			t.Fatal(err)
-		}
+		st := db.Open(t)
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
 		go func() {
 			done <- Run(ctx, Config{
-				Token: srv.Token(), APIURL: srv.URL() + "/api/v10", AMQPURL: rabbit.URL, Namespace: "resume",
+				Token: srv.Token(), APIURL: srv.URL() + "/api/v10", AMQPURL: rabbit.URL, Namespace: "resume-" + db.Kind,
 				Intents: mask, IdentifyInterval: 10 * time.Millisecond, Logger: logger(), Store: st,
 				RESTSecret: "sec", Session: func(c *session.Config) { c.MinBackoff = 20 * time.Millisecond },
 			})
@@ -133,7 +131,7 @@ func TestCacheSurvivesResume(t *testing.T) {
 	}
 	check := func(what string) {
 		t.Helper()
-		base := stateBase(t, "resume")
+		base := stateBase(t, "resume-"+db.Kind)
 		var msg string
 		waitFor(t, what, func() bool {
 			msg = ""

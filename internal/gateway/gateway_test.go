@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -97,6 +96,7 @@ func startGatewayWith(t *testing.T, ns string, fcfg fakediscord.Config, tweak fu
 	}
 	if tweak != nil {
 		tweak(&cfg)
+		e.store = cfg.Store
 	}
 	go func() { e.done <- Run(ctx, cfg) }()
 	t.Cleanup(func() {
@@ -360,14 +360,11 @@ func TestDisallowedIntentStops(t *testing.T) {
 	}
 }
 
+// openStore opens an empty store: SQLite, or PostgreSQL with
+// DGW_TEST_STORE=postgres.
 func openStore(t *testing.T) store.Store {
 	t.Helper()
-	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "dgw.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { st.Close() })
-	return st
+	return testutil.NewStoreDB(t).Open(t)
 }
 
 // An instance registers through control and gets events from the fake
@@ -415,8 +412,14 @@ func TestRegistration(t *testing.T) {
 
 // Everything the gateway saves is under the bot's application ID.
 func TestStateKeyedByApplication(t *testing.T) {
-	e := startGateway(t, "appkey", fakediscord.Config{ApplicationID: 4242, Guilds: []fakediscord.Guild{{ID: 1 << 22}}}, "GUILDS")
-	newRPC(t, "appkey").register("svc", "i1", "GUILDS")
+	testutil.EachStore(t, func(t *testing.T, db testutil.StoreDB) { testStateKeyedByApplication(t, db) })
+}
+
+func testStateKeyedByApplication(t *testing.T, db testutil.StoreDB) {
+	ns := "appkey-" + db.Kind
+	e := startGatewayWith(t, ns, fakediscord.Config{ApplicationID: 4242, Guilds: []fakediscord.Guild{{ID: 1 << 22}}},
+		func(c *Config) { c.Store = db.Open(t) }, "GUILDS")
+	newRPC(t, ns).register("svc", "i1", "GUILDS")
 	ctx := context.Background()
 	waitFor(t, "saved state", func() bool {
 		sh, _ := e.store.App(4242).LoadShards(ctx)

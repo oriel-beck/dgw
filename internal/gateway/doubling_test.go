@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -75,7 +74,7 @@ func TestPlanLayout(t *testing.T) {
 type doubling struct {
 	t      *testing.T
 	srv    *fakediscord.Server
-	path   string
+	db     testutil.StoreDB
 	ns     string
 	msgs   <-chan amqp.Delivery
 	status <-chan amqp.Delivery // shards.changed
@@ -124,7 +123,7 @@ func newDoubling(t *testing.T, ns string, fcfg fakediscord.Config, tweak func(*C
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &doubling{t: t, srv: srv, path: filepath.Join(t.TempDir(), "dgw.db"), ns: ns, msgs: msgs, status: status, tweak: tweak}
+	return &doubling{t: t, srv: srv, db: testutil.NewStoreDB(t), ns: ns, msgs: msgs, status: status, tweak: tweak}
 }
 
 // nextChange returns the next shards.changed announcement, checked
@@ -148,10 +147,7 @@ func (d *doubling) nextChange() ShardsChanged {
 // run starts dgw; stop stops it and closes the state file.
 func (d *doubling) run() (st store.Store, stop func()) {
 	t := d.t
-	root, err := store.OpenSQLite(d.path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	root := d.db.Open(t)
 	mask, _ := spec.ParseNames([]string{"GUILD_MESSAGES"})
 	cfg := Config{
 		Token: d.srv.Token(), APIURL: d.srv.URL() + "/api/v10", AMQPURL: rabbit.URL, Namespace: d.ns,
@@ -385,23 +381,25 @@ func TestDoublingUnderTraffic(t *testing.T) {
 // finishes the doubling, logging in only the successors of shards not yet
 // split.
 func TestDoublingInterrupted(t *testing.T) {
+	testutil.EachStore(t, testDoublingInterrupted)
+}
+
+func testDoublingInterrupted(t *testing.T, db testutil.StoreDB) {
 	var fg []fakediscord.Guild
 	for i := range 8 {
 		fg = append(fg, fakediscord.Guild{ID: uint64(i+8) << 22})
 	}
 	// One login bucket, 300 ms apart: the splits finish one by one.
-	d := newDoubling(t, "interrupt", fakediscord.Config{Shards: 4, IdentifyInterval: 300 * time.Millisecond, Guilds: fg},
+	d := newDoubling(t, "interrupt-"+db.Kind, fakediscord.Config{Shards: 4, IdentifyInterval: 300 * time.Millisecond, Guilds: fg},
 		func(c *Config) { c.IdentifyInterval = 300 * time.Millisecond })
+	d.db = db
 	st, stop := d.run()
 	waitFor(t, "4 shards", func() bool { return d.connected()[4] == 4 })
 	requestDouble(t, st, 4)
 	waitFor(t, "the first split saved", func() bool { return rowCounts(t, st)[8] >= 2 })
 	stop()
 
-	closed, err := store.OpenSQLite(d.path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	closed := d.db.Open(t)
 	rows := rowCounts(t, closed.App(d.srv.ApplicationID()))
 	closed.Close()
 	if rows[8] == 8 {

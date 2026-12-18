@@ -4,12 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"path/filepath"
 	"sort"
 	"testing"
 
 	"github.com/oriel-beck/dgw/internal/store"
+	"github.com/oriel-beck/dgw/internal/testutil"
 )
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	testutil.StopServices()
+	os.Exit(code)
+}
 
 func names(t *testing.T, es []Entry) []string {
 	t.Helper()
@@ -145,13 +151,11 @@ func TestReady(t *testing.T) {
 	}
 }
 
-func TestSaveAndLoad(t *testing.T) {
+func TestSaveAndLoad(t *testing.T) { testutil.EachStore(t, testSaveAndLoad) }
+
+func testSaveAndLoad(t *testing.T, db testutil.StoreDB) {
 	ctx := context.Background()
-	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "s.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
+	st := db.Open(t)
 	c := NewMemory(st, 1, nil)
 	c.Ready(0, 1, json.RawMessage(`{"user":{"id":"5"},"application":{"id":"6"},"guilds":[]}`))
 	c.Apply("GUILD_CREATE", json.RawMessage(guildCreate), Pos{1, 1})
@@ -235,13 +239,11 @@ func selfOf(t *testing.T, c *Memory) json.RawMessage {
 var _ Cache = (*Memory)(nil)
 
 // Rows carry this process's writer epoch; a lower one cannot undo them.
-func TestWriterEpoch(t *testing.T) {
+func TestWriterEpoch(t *testing.T) { testutil.EachStore(t, testWriterEpoch) }
+
+func testWriterEpoch(t *testing.T, db testutil.StoreDB) {
 	ctx := context.Background()
-	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "s.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
+	st := db.Open(t)
 	newer := NewMemory(st, 9, nil)
 	newer.Apply("GUILD_CREATE", json.RawMessage(guildCreate), Pos{1, 1})
 	if err := newer.Flush(ctx); err != nil {
@@ -399,10 +401,6 @@ func jsonEqual(a, b any) bool {
 
 func openTestStore(t *testing.T) store.Store {
 	t.Helper()
-	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "s.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { st.Close() })
+	st := testutil.NewStoreDB(t).Open(t)
 	return st
 }
