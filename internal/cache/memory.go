@@ -63,7 +63,7 @@ const keySelf = "cache.self"
 // (SQLite) in batches by Flush, and read back by Load after a restart. It is
 // safe for concurrent use.
 type Memory struct {
-	st  store.Store
+	st  Sink
 	log *slog.Logger
 	// writer is this process's writer epoch, saved with every object.
 	writer int64
@@ -80,9 +80,21 @@ type Memory struct {
 	dirtySelf   bool
 }
 
+// Sink is where a Memory cache saves its state: the store (standalone) or
+// Redis (RedisSink). store.Store is a Sink.
+type Sink interface {
+	// LoadCache returns every saved row.
+	LoadCache(ctx context.Context) ([]store.CacheRow, error)
+	// SaveCache writes rows in one batch, in order (see store.CacheRow).
+	// Rows that delete an object carry the guild's last position.
+	SaveCache(ctx context.Context, rows []store.CacheRow) error
+	LoadValue(ctx context.Context, key string) ([]byte, bool, error)
+	SaveValue(ctx context.Context, key string, data []byte) error
+}
+
 // NewMemory returns an empty cache saving to st (nil: never saved), writing
 // as writer epoch writer.
-func NewMemory(st store.Store, writer int64, log *slog.Logger) *Memory {
+func NewMemory(st Sink, writer int64, log *slog.Logger) *Memory {
 	if log == nil {
 		log = slog.Default()
 	}
@@ -92,7 +104,7 @@ func NewMemory(st store.Store, writer int64, log *slog.Logger) *Memory {
 
 // NewSelfOnly returns a cache that keeps no guilds, only the bot user and
 // application (CACHE=off). Saved guild rows are left alone.
-func NewSelfOnly(st store.Store, writer int64, log *slog.Logger) *Memory {
+func NewSelfOnly(st Sink, writer int64, log *slog.Logger) *Memory {
 	c := NewMemory(st, writer, log)
 	c.off = true
 	return c
@@ -126,18 +138,7 @@ func (c *Memory) Load(ctx context.Context) error {
 			g = newGuild()
 			c.guilds[r.GuildID] = g
 		}
-		o := object{pos: Pos{r.Epoch, r.Seq}, writer: r.Writer, data: r.Data}
-		g.touch(o.pos)
-		if r.Kind == store.CacheGuild {
-			g.base = o
-			continue
-		}
-		if r.Kind == store.CacheThread {
-			o.parent = parentOf(r.Data)
-		}
-		if m := g.objects(r.Kind); m != nil {
-			m[r.ID] = o
-		}
+		g.add(r)
 	}
 	// A guild whose base row is missing was half saved: drop it, the next
 	// GUILD_CREATE brings it back.
@@ -147,6 +148,26 @@ func (c *Memory) Load(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// add puts a saved row into g.
+func (g *guild) add(r store.CacheRow) {
+	o := object{pos: Pos{r.Epoch, r.Seq}, writer: r.Writer, data: r.Data}
+	g.touch(o.pos)
+	switch r.Kind {
+	case store.CacheGuild:
+		g.base = o
+		return
+	case store.CacheStatus:
+		g.unavailable = r.Data != nil
+		return
+	}
+	if r.Kind == store.CacheThread {
+		o.parent = parentOf(r.Data)
+	}
+	if m := g.objects(r.Kind); m != nil {
+		m[r.ID] = o
+	}
 }
 
 // snowflake reads a Discord ID string.
@@ -217,6 +238,7 @@ func (c *Memory) Apply(name string, data json.RawMessage, pos Pos) {
 			if g := c.guilds[id]; g != nil && d.Unavailable {
 				g.unavailable = true
 				g.touch(pos)
+				c.dirty[key{store.CacheStatus, id, id}] = true
 			} else {
 				c.deleteGuild(id)
 			}
@@ -380,7 +402,10 @@ func (c *Memory) guildUpdate(data json.RawMessage, pos Pos) error {
 		for k, v := range update {
 			fields[k] = v
 		}
-		c.guilds[snowflake(id)].unavailable = false
+		if gid := snowflake(id); c.guilds[gid].unavailable {
+			c.guilds[gid].unavailable = false
+			c.dirty[key{store.CacheStatus, gid, gid}] = true
+		}
 		return nil
 	})
 }
@@ -660,6 +685,9 @@ func (c *Memory) Flush(ctx context.Context) error {
 			continue
 		}
 		rows = append(rows, row(store.CacheGuild, gid, gid, g.base))
+		if g.unavailable {
+			rows = append(rows, g.status(gid, c.writer))
+		}
 		for _, kind := range []string{store.CacheChannel, store.CacheRole, store.CacheThread} {
 			for id, o := range g.objects(kind) {
 				rows = append(rows, row(kind, gid, id, o))
@@ -672,13 +700,18 @@ func (c *Memory) Flush(ctx context.Context) error {
 		}
 		r := store.CacheRow{Kind: k.kind, GuildID: k.guild, ID: k.id, Writer: c.writer}
 		if g := c.guilds[k.guild]; g != nil {
+			r.Epoch, r.Seq = g.last.Epoch, g.last.Seq // a delete happened by then
 			if k.kind == store.CacheGuild {
 				r = row(k.kind, k.guild, k.id, g.base)
+			} else if k.kind == store.CacheStatus {
+				if g.unavailable {
+					r = g.status(k.guild, c.writer)
+				}
 			} else if o, ok := g.objects(k.kind)[k.id]; ok {
 				r = row(k.kind, k.guild, k.id, o)
 			}
-		} else if k.kind == store.CacheGuild {
-			continue
+		} else if k.kind == store.CacheGuild || k.kind == store.CacheStatus {
+			continue // the guild's rows are gone with it
 		}
 		rows = append(rows, r)
 	}
@@ -701,6 +734,12 @@ func (c *Memory) Flush(ctx context.Context) error {
 		c.mu.Unlock()
 	}
 	return err
+}
+
+// status is the guild's outage row.
+func (g *guild) status(gid uint64, writer int64) store.CacheRow {
+	return store.CacheRow{Kind: store.CacheStatus, GuildID: gid, ID: gid, Writer: writer,
+		Epoch: g.last.Epoch, Seq: g.last.Seq, Data: []byte(`{"unavailable":true}`)}
 }
 
 func row(kind string, gid, id uint64, o object) store.CacheRow {

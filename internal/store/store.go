@@ -35,7 +35,7 @@ type Service struct {
 // active thread, with the writer epoch of the process that wrote it and the
 // position (epoch, seq) of the event that last changed it.
 type CacheRow struct {
-	Kind    string // CacheGuild, CacheChannel, CacheRole or CacheThread
+	Kind    string // CacheGuild, CacheChannel, CacheRole, CacheThread or CacheStatus
 	GuildID uint64
 	ID      uint64
 	// Writer is the writer epoch (from NextEpoch) of the process that
@@ -56,6 +56,9 @@ const (
 	CacheChannel = "channel"
 	CacheRole    = "role"
 	CacheThread  = "thread"
+	// CacheStatus is {"unavailable":true} while the guild is in an outage
+	// (ID = the guild ID); there is no row otherwise.
+	CacheStatus = "status"
 )
 
 // Store is the saved state.

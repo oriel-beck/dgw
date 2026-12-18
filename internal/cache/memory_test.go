@@ -7,6 +7,8 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/redis/go-redis/v9"
+
 	"github.com/oriel-beck/dgw/internal/store"
 	"github.com/oriel-beck/dgw/internal/testutil"
 )
@@ -53,8 +55,10 @@ const guildCreate = `{"id":"4194304","name":"g","member_count":3,
 	"threads":[{"id":"20","name":"t","parent_id":"10","guild_id":"4194304","thread_metadata":{"archived":false}}],
 	"members":[{"user":{"id":"1"}}],"presences":[],"voice_states":[]}`
 
-func TestApply(t *testing.T) {
-	c := NewMemory(nil, 1, nil)
+func TestApply(t *testing.T) { eachBackend(t, testApply) }
+
+func testApply(t *testing.T, newCache func(writer int64) Cache) {
+	c := newCache(1)
 	pos := func(s int64) Pos { return Pos{7, s} }
 	c.Apply("GUILD_CREATE", json.RawMessage(guildCreate), pos(1))
 	g, ok := guildOf(t, c, 4194304)
@@ -126,8 +130,10 @@ func TestApply(t *testing.T) {
 	}
 }
 
-func TestReady(t *testing.T) {
-	c := NewMemory(nil, 1, nil)
+func TestReady(t *testing.T) { eachBackend(t, testReady) }
+
+func testReady(t *testing.T, newCache func(writer int64) Cache) {
+	c := newCache(1)
 	for _, id := range []string{"4194304", "8388608", "12582912"} { // shards 1, 0, 1 of 2
 		c.Apply("GUILD_CREATE", json.RawMessage(`{"id":"`+id+`"}`), Pos{1, 1})
 	}
@@ -151,12 +157,11 @@ func TestReady(t *testing.T) {
 	}
 }
 
-func TestSaveAndLoad(t *testing.T) { testutil.EachStore(t, testSaveAndLoad) }
+func TestSaveAndLoad(t *testing.T) { eachBackend(t, testSaveAndLoad) }
 
-func testSaveAndLoad(t *testing.T, db testutil.StoreDB) {
+func testSaveAndLoad(t *testing.T, newCache func(writer int64) Cache) {
 	ctx := context.Background()
-	st := db.Open(t)
-	c := NewMemory(st, 1, nil)
+	c := newCache(1)
 	c.Ready(0, 1, json.RawMessage(`{"user":{"id":"5"},"application":{"id":"6"},"guilds":[]}`))
 	c.Apply("GUILD_CREATE", json.RawMessage(guildCreate), Pos{1, 1})
 	c.Apply("GUILD_CREATE", json.RawMessage(`{"id":"8388608","channels":[{"id":"40","name":"x"}]}`), Pos{1, 2})
@@ -167,11 +172,13 @@ func testSaveAndLoad(t *testing.T, db testutil.StoreDB) {
 	c.Apply("CHANNEL_UPDATE", json.RawMessage(`{"id":"10","guild_id":"4194304","name":"chat"}`), Pos{1, 3})
 	c.Apply("GUILD_ROLE_DELETE", json.RawMessage(`{"guild_id":"4194304","role_id":"4194304"}`), Pos{1, 4})
 	c.Apply("GUILD_DELETE", json.RawMessage(`{"id":"8388608"}`), Pos{1, 5})
+	c.Apply("GUILD_CREATE", json.RawMessage(`{"id":"12582912"}`), Pos{1, 6})
+	c.Apply("GUILD_DELETE", json.RawMessage(`{"id":"12582912","unavailable":true}`), Pos{1, 7})
 	if err := c.Flush(ctx); err != nil {
 		t.Fatal(err)
 	}
 
-	d := NewMemory(st, 1, nil)
+	d := newCache(1)
 	if err := d.Load(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -192,6 +199,9 @@ func testSaveAndLoad(t *testing.T, db testutil.StoreDB) {
 	if _, ok := guildOf(t, d, 8388608); ok {
 		t.Fatal("deleted guild loaded")
 	}
+	if g, ok := guildOf(t, d, 12582912); !ok || !g.Unavailable {
+		t.Fatalf("outage not kept: %+v %v", g, ok)
+	}
 	if string(selfOf(t, d)) != string(selfOf(t, c)) {
 		t.Fatalf("self %s", selfOf(t, d))
 	}
@@ -208,8 +218,9 @@ func TestPosJSON(t *testing.T) {
 	}
 }
 
-func guildOf(t *testing.T, c *Memory, id uint64) (Guild, bool) {
+func guildOf(t *testing.T, c Cache, id uint64) (Guild, bool) {
 	t.Helper()
+	flush(t, c)
 	g, ok, err := c.Guild(context.Background(), id)
 	if err != nil {
 		t.Fatal(err)
@@ -217,8 +228,9 @@ func guildOf(t *testing.T, c *Memory, id uint64) (Guild, bool) {
 	return g, ok
 }
 
-func idsOf(t *testing.T, c *Memory) []uint64 {
+func idsOf(t *testing.T, c Cache) []uint64 {
 	t.Helper()
+	flush(t, c)
 	ids, err := c.GuildIDs(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -226,8 +238,9 @@ func idsOf(t *testing.T, c *Memory) []uint64 {
 	return ids
 }
 
-func selfOf(t *testing.T, c *Memory) json.RawMessage {
+func selfOf(t *testing.T, c Cache) json.RawMessage {
 	t.Helper()
+	flush(t, c)
 	s, err := c.Self(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -335,17 +348,27 @@ func TestRebuildGuildCreate(t *testing.T) {
 	}
 	var fx struct {
 		Create json.RawMessage `json:"create"`
-		Events []struct {
-			Name string          `json:"name"`
-			Data json.RawMessage `json:"data"`
-		} `json:"events"`
-		Want json.RawMessage `json:"want"`
+		Events []fixtureEvent  `json:"events"`
+		Want   json.RawMessage `json:"want"`
 	}
 	if err := json.Unmarshal(raw, &fx); err != nil {
 		t.Fatal(err)
 	}
 	want := decode(t, string(fx.Want))
-	apply := func(c *Memory) {
+	eachBackend(t, func(t *testing.T, newCache func(int64) Cache) { testRebuild(t, newCache, fx.Create, want, fx.Events) })
+}
+
+type fixtureEvent = struct {
+	Name string          `json:"name"`
+	Data json.RawMessage `json:"data"`
+}
+
+func testRebuild(t *testing.T, newCache func(int64) Cache, create json.RawMessage, want map[string]any, events []fixtureEvent) {
+	fx := struct {
+		Create json.RawMessage
+		Events []fixtureEvent
+	}{create, events}
+	apply := func(c Cache) {
 		c.Apply("GUILD_CREATE", fx.Create, Pos{1, 1})
 		for i, e := range fx.Events {
 			c.Apply(e.Name, e.Data, Pos{1, int64(i + 2)})
@@ -353,7 +376,7 @@ func TestRebuildGuildCreate(t *testing.T) {
 	}
 
 	// GUILD_CREATE alone keeps every field.
-	c := NewMemory(nil, 1, nil)
+	c := newCache(1)
 	c.Apply("GUILD_CREATE", fx.Create, Pos{1, 1})
 	g, _ := guildOf(t, c, 4194304)
 	created := decode(t, string(fx.Create))
@@ -364,7 +387,7 @@ func TestRebuildGuildCreate(t *testing.T) {
 		t.Fatalf("after GUILD_CREATE:\n got %v\nwant %v", got, created)
 	}
 
-	c = NewMemory(nil, 1, nil)
+	c = newCache(1)
 	apply(c)
 	g, _ = guildOf(t, c, 4194304)
 	if got := rebuild(t, g); !jsonEqual(got, want) {
@@ -377,13 +400,7 @@ func TestRebuildGuildCreate(t *testing.T) {
 	}
 
 	// The saved snapshot holds the same.
-	st := openTestStore(t)
-	c2 := NewMemory(st, 1, nil)
-	apply(c2)
-	if err := c2.Flush(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	c3 := NewMemory(st, 2, nil)
+	c3 := newCache(2)
 	if err := c3.Load(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -403,4 +420,38 @@ func openTestStore(t *testing.T) store.Store {
 	t.Helper()
 	st := testutil.NewStoreDB(t).Open(t)
 	return st
+}
+
+// eachBackend runs f once per Cache backend: Memory saving to a store
+// (DGW_TEST_STORE picks which), and Redis. The caches one run of f makes
+// share their saved state, as the processes of a cluster or a restarted
+// process do.
+func eachBackend(t *testing.T, f func(t *testing.T, newCache func(writer int64) Cache)) {
+	t.Run("memory", func(t *testing.T) {
+		st := openTestStore(t)
+		f(t, func(w int64) Cache { return NewMemory(st, w, nil) })
+	})
+	t.Run("redis", func(t *testing.T) {
+		rdb, app := redisClient(t)
+		f(t, func(w int64) Cache { return NewRedis(rdb, app, w, nil) })
+	})
+}
+
+func redisClient(t *testing.T) (*redis.Client, uint64) {
+	t.Helper()
+	url, app := testutil.RedisApp(t)
+	opt, err := redis.ParseURL(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rdb := redis.NewClient(opt)
+	t.Cleanup(func() { rdb.Close() })
+	return rdb, app
+}
+
+func flush(t *testing.T, c Cache) {
+	t.Helper()
+	if err := c.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 }

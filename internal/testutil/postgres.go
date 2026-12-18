@@ -61,6 +61,9 @@ func StopServices() {
 	if pg.c != nil {
 		_ = testcontainers.TerminateContainer(pg.c)
 	}
+	if rd.c != nil {
+		_ = testcontainers.TerminateContainer(rd.c)
+	}
 }
 
 // StoreDB is one empty database of either kind. Open returns a new handle
