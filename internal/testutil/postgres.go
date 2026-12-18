@@ -72,6 +72,9 @@ type StoreDB struct {
 	url  string // PostgreSQL URL with the database's search_path
 }
 
+// Path is the SQLite database's file.
+func (d StoreDB) Path() string { return d.path }
+
 // URL is the PostgreSQL database's URL.
 func (d StoreDB) URL() string { return d.url }
 

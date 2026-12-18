@@ -186,3 +186,19 @@ func (v *Verifier) Verify(key string) bool {
 
 // Len is the number of hashes.
 func (v *Verifier) Len() int { return len(v.hashes) }
+
+// HashMinimum hashes key with the weakest parameters Parse accepts (19
+// MiB, one pass, one lane). For tests, where the full cost slows every
+// join; use Hash otherwise.
+func HashMinimum(key string) (string, error) {
+	if err := CheckLength(key); err != nil {
+		return "", err
+	}
+	salt := make([]byte, saltLen)
+	if _, err := rand.Read(salt); err != nil {
+		return "", err
+	}
+	sum := argon2.IDKey([]byte(key), salt, 1, minMemoryKiB, 1, hashLen)
+	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=1,p=1$%s$%s", argon2.Version, minMemoryKiB,
+		b64.EncodeToString(salt), b64.EncodeToString(sum)), nil
+}
