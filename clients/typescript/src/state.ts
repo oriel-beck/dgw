@@ -72,7 +72,35 @@ export const STATE_EVENTS = [
   'THREAD_UPDATE',
   'THREAD_DELETE',
   'THREAD_LIST_SYNC',
+  'STAGE_INSTANCE_CREATE',
+  'STAGE_INSTANCE_UPDATE',
+  'STAGE_INSTANCE_DELETE',
+  'CHANNEL_PINS_UPDATE',
 ] as const;
+
+/**
+ * Events that keep more guild fields current, applied when received. They
+ * need intents a bot may not want, so `cache: true` does not ask for them:
+ * emojis, stickers and soundboard sounds need GUILD_EXPRESSIONS, scheduled
+ * events GUILD_SCHEDULED_EVENTS and member_count GUILD_MEMBERS. Without
+ * them those fields keep their GUILD_CREATE value.
+ */
+export const EXTRA_STATE_EVENTS = [
+  'GUILD_EMOJIS_UPDATE',
+  'GUILD_STICKERS_UPDATE',
+  'GUILD_SCHEDULED_EVENT_CREATE',
+  'GUILD_SCHEDULED_EVENT_UPDATE',
+  'GUILD_SCHEDULED_EVENT_DELETE',
+  'GUILD_SOUNDBOARD_SOUND_CREATE',
+  'GUILD_SOUNDBOARD_SOUND_UPDATE',
+  'GUILD_SOUNDBOARD_SOUND_DELETE',
+  'GUILD_SOUNDBOARD_SOUNDS_UPDATE',
+  'GUILD_MEMBER_ADD',
+  'GUILD_MEMBER_REMOVE',
+] as const;
+
+/** Guild fields stored apart from the guild object, or not at all. */
+const guildParts = ['channels', 'roles', 'threads', 'members', 'presences', 'voice_states'];
 
 /** Compares two positions: negative if a is before b. */
 export function comparePositions(a: string, b: string): number {
@@ -162,8 +190,54 @@ export class GuildState {
         return;
       }
       case 'GUILD_UPDATE': {
+        // GUILD_UPDATE lacks the fields only GUILD_CREATE has (joined_at,
+        // member_count, stage_instances...): merge, keeping those.
+        const update = { ...data };
+        for (const f of guildParts) delete update[f];
         const g = this.guild(data.id);
-        if (this.put(g, 'base', data.id, pos, data)) g.unavailable = false;
+        if (this.put(g, 'base', data.id, pos, { ...g.base?.data, ...update })) g.unavailable = false;
+        g.last = later(g.last, pos);
+        return;
+      }
+      case 'GUILD_EMOJIS_UPDATE':
+      case 'GUILD_STICKERS_UPDATE':
+      case 'GUILD_SOUNDBOARD_SOUNDS_UPDATE': {
+        const field = { GUILD_EMOJIS_UPDATE: 'emojis', GUILD_STICKERS_UPDATE: 'stickers' }[name as string] ?? 'soundboard_sounds';
+        this.editBase(data.guild_id, pos, (b) => ({ ...b, [field]: data[field] }));
+        return;
+      }
+      case 'STAGE_INSTANCE_CREATE':
+      case 'STAGE_INSTANCE_UPDATE':
+      case 'STAGE_INSTANCE_DELETE':
+        this.listItem(data, pos, 'stage_instances', 'id', name.endsWith('DELETE'));
+        return;
+      case 'GUILD_SCHEDULED_EVENT_CREATE':
+      case 'GUILD_SCHEDULED_EVENT_UPDATE':
+      case 'GUILD_SCHEDULED_EVENT_DELETE':
+        this.listItem(data, pos, 'guild_scheduled_events', 'id', name.endsWith('DELETE'));
+        return;
+      case 'GUILD_SOUNDBOARD_SOUND_CREATE':
+      case 'GUILD_SOUNDBOARD_SOUND_UPDATE':
+      case 'GUILD_SOUNDBOARD_SOUND_DELETE':
+        this.listItem(data, pos, 'soundboard_sounds', 'sound_id', name.endsWith('DELETE'));
+        return;
+      case 'GUILD_MEMBER_ADD':
+      case 'GUILD_MEMBER_REMOVE': {
+        const delta = name === 'GUILD_MEMBER_ADD' ? 1 : -1;
+        this.editBase(data.guild_id, pos, (b) =>
+          typeof b.member_count === 'number' ? { ...b, member_count: Math.max(b.member_count + delta, 0) } : b,
+        );
+        return;
+      }
+      case 'CHANNEL_PINS_UPDATE': {
+        const g = data.guild_id ? this.guilds.get(data.guild_id) : undefined;
+        if (!g) return;
+        for (const kind of ['channels', 'threads'] as const) {
+          const cur = g[kind].get(data.channel_id);
+          if (cur && comparePositions(cur.pos, pos) < 0) {
+            g[kind].set(data.channel_id, { pos, data: { ...cur.data, last_pin_timestamp: data.last_pin_timestamp ?? null } });
+          }
+        }
         g.last = later(g.last, pos);
         return;
       }
@@ -218,6 +292,22 @@ export class GuildState {
         return;
       }
     }
+  }
+
+  /** Changes the guild object of a guild already in the state. */
+  private editBase(guildId: string, pos: string, edit: (base: any) => any) {
+    const g = this.guilds.get(guildId);
+    if (!g?.base) return; // its snapshot or GUILD_CREATE brings it
+    this.put(g, 'base', guildId, pos, edit(g.base.data));
+  }
+
+  /** Adds, replaces or deletes an object in a list field of the guild object. */
+  private listItem(data: any, pos: string, field: string, idField: string, remove: boolean) {
+    this.editBase(data.guild_id, pos, (b) => {
+      const list: any[] = (b[field] ?? []).filter((o: any) => o[idField] !== data[idField]);
+      if (!remove) list.push(data);
+      return { ...b, [field]: list };
+    });
   }
 
   private guild(id: string): GuildSlots {

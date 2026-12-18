@@ -10,7 +10,7 @@ import type {
   GatewayPresenceUpdateData,
 } from 'discord-api-types/v10';
 import { RecentIds } from './dedupe.ts';
-import { GuildState, STATE_EVENTS, guildPartition, type CachedGuild, type GuildSnapshot } from './state.ts';
+import { EXTRA_STATE_EVENTS, GuildState, STATE_EVENTS, guildPartition, type CachedGuild, type GuildSnapshot } from './state.ts';
 import {
   PROTOCOL_VERSION,
   names,
@@ -683,7 +683,7 @@ export class Bot {
       const name = typeof p.type === 'string' ? p.type : '';
       const list = [...(this.handlers.get(name) ?? []), ...(this.handlers.get('*') ?? [])];
       const h = p.headers ?? {};
-      if (this.opts.cache && typeof h['x-dgw-pos'] === 'string' && (STATE_EVENTS as readonly string[]).includes(name)) {
+      if (this.opts.cache && typeof h['x-dgw-pos'] === 'string' && isStateEvent(name)) {
         try {
           this.guilds.applyEvent(name, JSON.parse(msg.content.toString('utf8')), h['x-dgw-pos']);
         } catch (err) {
@@ -787,3 +787,6 @@ function backoff(attempt: number): number {
   const base = Math.min(15_000, 200 * 2 ** Math.min(attempt, 10));
   return base / 2 + Math.random() * (base / 2);
 }
+
+const stateEvents = new Set<string>([...STATE_EVENTS, ...EXTRA_STATE_EVENTS]);
+const isStateEvent = (name: string) => stateEvents.has(name);

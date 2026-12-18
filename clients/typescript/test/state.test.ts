@@ -100,3 +100,25 @@ test('GUILD_CREATE, roles, threads and leaving', () => {
   s.applySnapshot(snapshot('7-5', []));
   assert.equal(s.get(G), undefined);
 });
+
+// The guild-state conformance fixture, shared with dgw's cache tests.
+test('guild-state fixture: GUILD_CREATE and every update rebuild to the current guild', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const fx = JSON.parse(await readFile(new URL('../../../spec/testdata/guild-state.json', import.meta.url), 'utf8'));
+  const s = new GuildState();
+  s.applyEvent('GUILD_CREATE', fx.create, '1-1');
+  fx.events.forEach((e: { name: string; data: unknown }, i: number) => s.applyEvent(e.name, e.data, `1-${i + 2}`));
+  const g = s.get(fx.create.id)!;
+  const rebuilt = { ...g.data, channels: [...g.channels.values()], roles: [...g.roles.values()], threads: [...g.threads.values()] };
+  assert.deepEqual(normalize(rebuilt), normalize(fx.want));
+});
+
+/** Sorts lists of objects by id (sound_id), and object keys, for comparison. */
+function normalize(v: any): any {
+  if (Array.isArray(v)) {
+    const idOf = (o: any) => String(o?.id ?? o?.sound_id ?? '');
+    return v.map(normalize).sort((a, b) => (idOf(a) < idOf(b) ? -1 : idOf(a) > idOf(b) ? 1 : 0));
+  }
+  if (v && typeof v === 'object') return Object.fromEntries(Object.keys(v).sort().map((k) => [k, normalize(v[k])]));
+  return v;
+}
