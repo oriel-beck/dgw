@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/oriel-beck/dgw/internal/session"
 	"github.com/oriel-beck/dgw/internal/store"
 	"github.com/oriel-beck/dgw/spec"
+	"github.com/oriel-beck/dgw/spec/spectest"
 	"github.com/oriel-beck/dgw/test/fakediscord"
 )
 
@@ -121,6 +123,27 @@ func TestMessageProperties(t *testing.T) {
 	ms, _ := p.Headers["x-dgw-received-ms"].(int64)
 	if ms != p.Timestamp.UnixMilli() || ms < before.UnixMilli() || ms > time.Now().UnixMilli() {
 		t.Fatalf("x-dgw-received-ms %v, timestamp %v", p.Headers["x-dgw-received-ms"], p.Timestamp)
+	}
+	// The headers are exactly those spec/amqp.json lists.
+	var contract struct {
+		Messages struct {
+			Event struct {
+				Headers map[string]any `json:"headers"`
+			} `json:"event"`
+		} `json:"messages"`
+	}
+	spectest.ReadJSON(t, "amqp.json", &contract)
+	var got, want []string
+	for k := range p.Headers {
+		got = append(got, k)
+	}
+	for k := range contract.Messages.Event.Headers {
+		want = append(want, k)
+	}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("headers %v, spec/amqp.json lists %v", got, want)
 	}
 }
 
@@ -356,6 +379,7 @@ func TestSessionLostAnnouncesGap(t *testing.T) {
 	if m.RoutingKey != "events.gap" || !strings.Contains(string(m.Publishing.Body), old) {
 		t.Fatalf("got %s %s", m.RoutingKey, m.Publishing.Body)
 	}
+	spectest.Validate(t, "status.schema.json", m.Publishing.Body)
 	waitFor(t, func() bool { return sh.State().SessionID != old && sh.State().SessionID != "" })
 	if sh.Epoch() != 2 {
 		t.Fatalf("epoch %d after a new login", sh.Epoch())

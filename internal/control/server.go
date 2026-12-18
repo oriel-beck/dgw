@@ -61,6 +61,9 @@ type Config struct {
 	HeartbeatInterval time.Duration
 	InstanceTimeout   time.Duration
 	ServiceTTL        time.Duration
+	// Observe, if set, sees every request and its reply (tests check them
+	// against spec/).
+	Observe func(request []byte, reply Reply)
 	// ExpiryInterval is how often expiry is checked. Default 1s.
 	ExpiryInterval time.Duration
 	// ShardsReady returns how many shards are connected, of how many.
@@ -289,6 +292,9 @@ func (s *Server) serve(ctx context.Context) (healthy bool, err error) {
 				return true, errors.New("request channel closed")
 			}
 			reply := s.handle(ctx, d.Body, d.ReplyTo, d.CorrelationId)
+			if s.cfg.Observe != nil {
+				s.cfg.Observe(d.Body, reply)
+			}
 			if d.ReplyTo != "" {
 				if err := s.reply(ctx, ch, d, reply); err != nil {
 					return true, err

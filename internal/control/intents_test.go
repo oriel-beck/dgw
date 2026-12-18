@@ -11,6 +11,7 @@ import (
 
 	"github.com/oriel-beck/dgw/internal/session"
 	"github.com/oriel-beck/dgw/spec"
+	"github.com/oriel-beck/dgw/spec/spectest"
 )
 
 // fakeFleet records handovers. Intents in refuse make a login fail with
@@ -273,6 +274,7 @@ func (h *harness) nextStatus(d <-chan amqp.Delivery) amqp.Delivery {
 	h.t.Helper()
 	select {
 	case m := <-d:
+		spectest.Validate(h.t, "status.schema.json", m.Body)
 		return m
 	case <-time.After(10 * time.Second):
 		h.t.Fatal("no status announcement")

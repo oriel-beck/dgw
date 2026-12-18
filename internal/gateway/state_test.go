@@ -9,6 +9,7 @@ import (
 
 	"github.com/oriel-beck/dgw/internal/cache"
 	"github.com/oriel-beck/dgw/spec"
+	"github.com/oriel-beck/dgw/spec/spectest"
 	"github.com/oriel-beck/dgw/test/fakediscord"
 )
 
@@ -26,6 +27,23 @@ func stateGet(t *testing.T, url, auth string) (int, string) {
 	sc.Buffer(nil, 1<<20)
 	for sc.Scan() {
 		b.WriteString(sc.Text() + "\n")
+	}
+	// Every response matches spec/http.openapi.json.
+	const schemas = "http.openapi.json#/components/schemas/"
+	path := req.URL.Path
+	switch {
+	case resp.StatusCode != 200:
+		spectest.Validate(t, schemas+"Error", []byte(b.String()))
+	case strings.HasSuffix(path, "/self"):
+		spectest.Validate(t, schemas+"Self", []byte(b.String()))
+	case strings.HasSuffix(path, "/guilds"):
+		for _, line := range strings.Split(strings.TrimSpace(b.String()), "\n") {
+			if line != "" {
+				spectest.Validate(t, schemas+"Guild", []byte(line))
+			}
+		}
+	default:
+		spectest.Validate(t, schemas+"Guild", []byte(b.String()))
 	}
 	return resp.StatusCode, b.String()
 }

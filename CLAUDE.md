@@ -42,6 +42,11 @@ The repo owner (Oriel Beck) is the only author.
 - Performance numbers are targets. Report what was measured, on what hardware.
 - If the plan is wrong or a library behaves differently, tell the owner and
   propose a change before working around it.
+- `spec/` is the protocol contract: put every control message, reply field,
+  error code, routing key, queue or exchange name, AMQP property or header
+  and HTTP endpoint there in the same commit that adds it, so a client can
+  be written from `spec/` alone. Tests check the code against it
+  (`spec/spectest`); keep them passing rather than loosening them.
 - After each milestone, stop and show the owner the test results, the commit
   list from `git log --format='%h %an <%ae> %s%n%b'` and any deviations from
   the plan. Wait for the go-ahead.

@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/oriel-beck/dgw/spec/spectest"
 	"github.com/oriel-beck/dgw/test/fakediscord"
 )
 
@@ -77,6 +78,14 @@ func (e *env) call(t *testing.T, method, path, auth string, body []byte, hdr ...
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
+	// A response the proxy answers itself matches spec/http.openapi.json.
+	if resp.Header.Get("X-Dgw-Local") == "true" {
+		schema := "LocalError"
+		if resp.StatusCode == 429 {
+			schema = "Local429"
+		}
+		spectest.Validate(t, "http.openapi.json#/components/schemas/"+schema, b)
+	}
 	return resp, b
 }
 

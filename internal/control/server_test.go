@@ -20,6 +20,7 @@ import (
 	"github.com/oriel-beck/dgw/internal/store"
 	"github.com/oriel-beck/dgw/internal/testutil"
 	"github.com/oriel-beck/dgw/spec"
+	"github.com/oriel-beck/dgw/spec/spectest"
 )
 
 var rabbit *testutil.Rabbit
@@ -125,6 +126,12 @@ func (h *harness) do(req map[string]any) Reply {
 			var r Reply
 			if err := json.Unmarshal(d.Body, &r); err != nil {
 				h.t.Fatal(err)
+			}
+			// Every reply matches the spec, and so does every request dgw
+			// did not refuse as malformed.
+			spectest.Validate(h.t, "control/reply.schema.json", d.Body)
+			if r.Code != CodeBadRequest && r.Code != CodeUnsupportedVersion {
+				spectest.Validate(h.t, "control/request.schema.json", body)
 			}
 			return r
 		case <-time.After(10 * time.Second):

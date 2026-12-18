@@ -29,6 +29,7 @@ import (
 	"github.com/oriel-beck/dgw/internal/store"
 	"github.com/oriel-beck/dgw/internal/testutil"
 	"github.com/oriel-beck/dgw/spec"
+	"github.com/oriel-beck/dgw/spec/spectest"
 	"github.com/oriel-beck/dgw/test/fakediscord"
 )
 
@@ -154,6 +155,16 @@ func startDGWWith(t *testing.T, fc fakediscord.Config, intents ...string) *env {
 			Session: func(c *session.Config) { c.MinBackoff = 20 * time.Millisecond },
 			Control: func(c *control.Config) {
 				c.HeartbeatInterval, c.InstanceTimeout = time.Second, 3*time.Second
+				// The TypeScript client's requests and dgw's replies match spec/.
+				c.Observe = func(req []byte, reply control.Reply) {
+					if err := spectest.Check("control/request.schema.json", req); err != nil {
+						t.Error(err)
+					}
+					b, _ := json.Marshal(reply)
+					if err := spectest.Check("control/reply.schema.json", b); err != nil {
+						t.Error(err)
+					}
+				}
 			},
 		})
 	}()

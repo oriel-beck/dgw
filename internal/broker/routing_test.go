@@ -1,6 +1,13 @@
 package broker
 
-import "testing"
+import (
+	"encoding/json"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/oriel-beck/dgw/spec/spectest"
+)
 
 func TestRoutingKeys(t *testing.T) {
 	const guild = 81384788765712384 // (id >> 22) % 64 = 2
@@ -61,5 +68,62 @@ func TestSlotKeys(t *testing.T) {
 	if n.PartitionQueue("mod", 3) != "dgw.q.mod.3" || n.InstanceQueue("mod", "x") != "dgw.q.mod.i.x" ||
 		n.InteractionsQueue("mod") != "dgw.q.mod.interactions" || n.ServiceExchange("mod") != "dgw.s.mod" {
 		t.Fatal("names")
+	}
+}
+
+// The names and routing keys follow spec/amqp.json.
+func TestNamesMatchSpec(t *testing.T) {
+	var c struct {
+		Exchanges map[string]struct {
+			Name string `json:"name"`
+		} `json:"exchanges"`
+		Queues  map[string]json.RawMessage `json:"queues"`
+		Routing struct {
+			Event struct {
+				Examples []string `json:"examples"`
+			} `json:"event"`
+			Control struct {
+				Key string `json:"key"`
+			} `json:"control"`
+		} `json:"routingKeys"`
+	}
+	spectest.ReadJSON(t, "amqp.json", &c)
+	queue := func(k string) string {
+		var q struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(c.Queues[k], &q)
+		return q.Name
+	}
+	fill := func(s string) string {
+		return strings.NewReplacer("{ns}", "bot2", "{service}", "svc", "{partition}", "3", "{instanceId}", "i1").Replace(s)
+	}
+	n := Names{Namespace: "bot2"}
+	for _, x := range []struct{ got, spec string }{
+		{n.Events(), c.Exchanges["events"].Name}, {n.Control(), c.Exchanges["control"].Name},
+		{n.Status(), c.Exchanges["status"].Name}, {n.ServiceExchange("svc"), c.Exchanges["service"].Name},
+		{n.PartitionQueue("svc", 3), queue("partition")}, {n.InstanceQueue("svc", "i1"), queue("instance")},
+		{n.InteractionsQueue("svc"), queue("interactions")}, {n.ControlQueue(), queue("control")},
+		{ControlKey, c.Routing.Control.Key},
+	} {
+		if x.got != fill(x.spec) {
+			t.Errorf("name %s, spec says %s", x.got, fill(x.spec))
+		}
+	}
+	for _, ex := range c.Routing.Event.Examples {
+		parts := strings.Split(ex, ".")
+		id, _ := strconv.ParseUint(parts[3], 10, 64)
+		var r Route
+		switch parts[1] {
+		case "guild":
+			r = RouteEvent(parts[0], id, 0, 0)
+		case "dm":
+			r = RouteEvent(parts[0], 0, id, 0)
+		default:
+			r = RouteEvent(parts[0], 0, 0, 0)
+		}
+		if got := RoutingKey(parts[0], r); got != ex {
+			t.Errorf("routing key %s, spec example %s", got, ex)
+		}
 	}
 }

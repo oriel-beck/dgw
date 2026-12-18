@@ -15,6 +15,7 @@ import (
 	"github.com/oriel-beck/dgw/internal/session"
 	"github.com/oriel-beck/dgw/internal/shard"
 	"github.com/oriel-beck/dgw/internal/testutil"
+	"github.com/oriel-beck/dgw/spec/spectest"
 	"github.com/oriel-beck/dgw/test/fakediscord"
 )
 
@@ -48,6 +49,8 @@ func TestHealthAndMetrics(t *testing.T) {
 	if rd.ShardsReady != "2/2" || !rd.Broker || !rd.Token {
 		t.Fatalf("readiness %+v", rd)
 	}
+	_, body := get(t, base+"/readyz")
+	spectest.Validate(t, "http.openapi.json#/components/schemas/Readiness", []byte(body))
 
 	e.srv.SetChannel(1<<22, map[string]any{"id": "9", "name": "c"})
 	e.next()
