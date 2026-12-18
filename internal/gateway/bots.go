@@ -62,6 +62,10 @@ type BotsConfig struct {
 	// Default 10 minutes.
 	RotateGrace time.Duration
 	Logger      *slog.Logger
+
+	// runner runs one bot (default Run, which runs everything in this
+	// process); cluster control runs only its control side.
+	runner func(ctx context.Context, cfg Config) error
 }
 
 // Saved values: in each bot's store, and the bootstrap password in the
@@ -524,7 +528,11 @@ func (m *manager) start(b *bot) {
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		err := Run(ctx, cfg)
+		run := m.cfg.runner
+		if run == nil {
+			run = Run
+		}
+		err := run(ctx, cfg)
 		cancel()
 		m.post(runtimeExit{b, err})
 	}()

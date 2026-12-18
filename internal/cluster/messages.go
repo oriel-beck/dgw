@@ -53,15 +53,13 @@ type HandoverRequest struct {
 	Intents uint64 `json:"intents"`
 }
 
-// SendRequest sends opcode Op with D on a shard. Nonce, if set, is the
-// nonce of a member request: its chunks go back to control (TypeChunk)
-// instead of being published.
+// SendRequest sends opcode Op with D on a shard. The chunks answering a
+// member request with a dgw nonce go back to control (TypeChunk).
 type SendRequest struct {
 	App   uint64          `json:"app"`
 	Shard int             `json:"shard"`
 	Op    int             `json:"op"`
 	D     json.RawMessage `json:"d"`
-	Nonce string          `json:"nonce,omitempty"`
 }
 
 // PermitRequest asks for a login for a shard.

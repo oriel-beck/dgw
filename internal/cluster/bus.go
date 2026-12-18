@@ -231,7 +231,7 @@ func (b *Bus) session(ctx context.Context) (bool, error) {
 		if !ok {
 			return true, errors.New("request channel closed")
 		}
-		go b.handle(ctx, d)
+		b.dispatch(ctx, d)
 	}
 }
 
@@ -288,10 +288,20 @@ func (b *Bus) startServing(ctx context.Context, conn *amqp.Connection, key strin
 	}
 	go func() {
 		for d := range in {
-			go b.handle(ctx, d)
+			b.dispatch(ctx, d)
 		}
 	}()
 	return ch, nil
+}
+
+// dispatch runs calls concurrently (some wait long, like a login permit)
+// and notifications in order, as they came (member chunks must).
+func (b *Bus) dispatch(ctx context.Context, d amqp.Delivery) {
+	if d.ReplyTo == "" {
+		b.handle(ctx, d)
+		return
+	}
+	go b.handle(ctx, d)
 }
 
 func (b *Bus) handle(ctx context.Context, d amqp.Delivery) {

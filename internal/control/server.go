@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -107,10 +108,12 @@ type Server struct {
 	cfg      Config
 	log      *slog.Logger
 	services map[string]*service
-	topo     *topology
-	now      func() time.Time
-	intents  intentState
-	results  chan outcome
+	// desiredNow is desired() as of the loop's last look (DesiredNow).
+	desiredNow atomic.Uint64
+	topo       *topology
+	now        func() time.Time
+	intents    intentState
+	results    chan outcome
 	// appPriv are the privileged intents the application flags enable,
 	// read at appChecked.
 	appPriv    uint64

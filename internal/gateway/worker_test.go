@@ -85,10 +85,16 @@ func newWorkersEnv(t *testing.T, guilds ...uint64) *workersEnv {
 	e.msgs, _ = ch.Consume(q.Name, "", true, true, false, false, nil)
 
 	// The fake control process.
+	var permitMu sync.Mutex
 	e.bus = cluster.NewBus(cluster.BusConfig{URL: rabbit.URL, Namespace: e.ns, ID: "testcontrol",
 		Handler: func(_ context.Context, typ string, body json.RawMessage) (any, error) {
 			switch typ {
 			case cluster.TypePermit:
+				// Spaced like real control's limiter: the fake refuses
+				// logins closer than its identify interval.
+				permitMu.Lock()
+				time.Sleep(50 * time.Millisecond)
+				permitMu.Unlock()
 				n := e.permits.Add(1)
 				return cluster.PermitReply{ID: strconv.Itoa(int(n))}, nil
 			case cluster.TypeChunk:

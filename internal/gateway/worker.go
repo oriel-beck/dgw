@@ -16,6 +16,7 @@ import (
 	"github.com/oriel-beck/dgw/internal/broker"
 	"github.com/oriel-beck/dgw/internal/cache"
 	"github.com/oriel-beck/dgw/internal/cluster"
+	"github.com/oriel-beck/dgw/internal/control"
 	"github.com/oriel-beck/dgw/internal/joinkey"
 	"github.com/oriel-beck/dgw/internal/session"
 	"github.com/oriel-beck/dgw/internal/shard"
@@ -92,7 +93,6 @@ type workerBot struct {
 
 	flushMu sync.Mutex // one flush at a time keeps writes in order
 	mu      sync.Mutex
-	nonces  map[string]time.Time // member requests control sent
 	saved   map[int]store.ShardState
 }
 
@@ -524,8 +524,7 @@ func (w *worker) botLocked(ctx context.Context, app uint64) (*workerBot, error) 
 	if err != nil {
 		return nil, err
 	}
-	b := &workerBot{app: app, token: string(token), st: st, endpoint: ep,
-		nonces: map[string]time.Time{}, saved: map[int]store.ShardState{}}
+	b := &workerBot{app: app, token: string(token), st: st, endpoint: ep, saved: map[int]store.ShardState{}}
 	log := w.log.With("app", app)
 	switch {
 	case w.cfg.NoCache && w.cfg.Redis != nil:
@@ -591,24 +590,14 @@ func (w *worker) permit(k shardKey) func(ctx context.Context, shardID int) (func
 	}
 }
 
-// onChunk passes the member chunks of commands control sent back to it.
+// onChunk passes the member chunks of commands control sent back to it;
+// they are never published.
 func (w *worker) onChunk(b *workerBot, shardID int) func(json.RawMessage) bool {
 	return func(data json.RawMessage) bool {
 		var c struct {
-			Nonce      string `json:"nonce"`
-			ChunkIndex int    `json:"chunk_index"`
-			ChunkCount int    `json:"chunk_count"`
+			Nonce string `json:"nonce"`
 		}
-		if json.Unmarshal(data, &c) != nil || c.Nonce == "" {
-			return false
-		}
-		b.mu.Lock()
-		_, ok := b.nonces[c.Nonce]
-		if ok && c.ChunkIndex >= c.ChunkCount-1 {
-			delete(b.nonces, c.Nonce)
-		}
-		b.mu.Unlock()
-		if !ok {
+		if json.Unmarshal(data, &c) != nil || !control.CommandNonce(c.Nonce) {
 			return false
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -666,17 +655,6 @@ func (w *worker) handle(ctx context.Context, typ string, body json.RawMessage) (
 		ws := w.find(r.App, r.Shard)
 		if ws == nil {
 			return nil, fmt.Errorf("shard %d of bot %d is not on worker %s", r.Shard, r.App, w.cfg.ID)
-		}
-		if r.Nonce != "" {
-			ws.bot.mu.Lock()
-			now := time.Now()
-			for n, at := range ws.bot.nonces {
-				if now.Sub(at) > 2*time.Minute {
-					delete(ws.bot.nonces, n)
-				}
-			}
-			ws.bot.nonces[r.Nonce] = now
-			ws.bot.mu.Unlock()
 		}
 		return nil, ws.sh.Send(ctx, r.Op, r.D)
 	case cluster.TypeEnd:

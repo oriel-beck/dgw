@@ -124,6 +124,10 @@ func (s *Server) desired() uint64 {
 // (the gateway uses it for first logins); the loop owns the state after.
 func (s *Server) Desired() uint64 { return s.desired() }
 
+// DesiredNow returns the desired intents as of the loop's last tick; safe
+// from any goroutine (cluster control saves them for the workers).
+func (s *Server) DesiredNow() uint64 { return s.desiredNow.Load() }
+
 // activeAll returns the intents every shard has.
 func (s *Server) activeAll() uint64 {
 	if s.cfg.Fleet == nil {
@@ -230,6 +234,7 @@ func (s *Server) checkIntents(ctx context.Context, want uint64) *rejection {
 // noteDesired records growth of the desired intents, for the debounce.
 func (s *Server) noteDesired() {
 	d := s.desired()
+	s.desiredNow.Store(d)
 	if d&^s.intents.lastDesired != 0 {
 		s.intents.lastGrow = s.now()
 	}
@@ -238,6 +243,7 @@ func (s *Server) noteDesired() {
 
 // evaluate runs on each tick: it starts a change when one is due.
 func (s *Server) evaluate(ctx context.Context) {
+	s.desiredNow.Store(s.desired())
 	st := &s.intents
 	if s.cfg.Fleet == nil || st.changing {
 		return

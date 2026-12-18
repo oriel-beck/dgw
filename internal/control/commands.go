@@ -124,7 +124,7 @@ func (r *chunkRouter) route(data json.RawMessage) bool {
 		ChunkIndex int    `json:"chunk_index"`
 		ChunkCount int    `json:"chunk_count"`
 	}
-	if json.Unmarshal(data, &c) != nil || !strings.HasPrefix(c.Nonce, noncePrefix) || len(c.Nonce) != len(noncePrefix)+24 {
+	if json.Unmarshal(data, &c) != nil || !CommandNonce(c.Nonce) {
 		return false
 	}
 	r.mu.Lock()
@@ -147,6 +147,12 @@ func (r *chunkRouter) route(data json.RawMessage) bool {
 	}
 	// A chunk with dgw's nonce is never published, even late.
 	return true
+}
+
+// CommandNonce reports whether nonce is one dgw gave a command it sent:
+// the chunks answering it are never published.
+func CommandNonce(nonce string) bool {
+	return strings.HasPrefix(nonce, noncePrefix) && len(nonce) == len(noncePrefix)+24
 }
 
 func newNonce() string {
