@@ -16,12 +16,15 @@ import (
 )
 
 // RabbitImage is the RabbitMQ image used by the tests.
-const RabbitImage = "rabbitmq:4.4.2-alpine"
+const RabbitImage = "rabbitmq:4.4.2-management-alpine"
 
 // Rabbit is a running RabbitMQ container.
 type Rabbit struct {
 	URL string
-	c   *rabbitmq.RabbitMQContainer
+	// AdminURL is the management API with the admin account:
+	// http://guest:guest@host:port.
+	AdminURL string
+	c        *rabbitmq.RabbitMQContainer
 }
 
 // StartRabbit starts RabbitMQ. Call it from TestMain and Stop the result
@@ -41,7 +44,13 @@ func StartRabbit() (*Rabbit, error) {
 		_ = testcontainers.TerminateContainer(c)
 		return nil, err
 	}
-	return &Rabbit{URL: url, c: c}, nil
+	httpURL, err := c.HttpURL(ctx)
+	if err != nil {
+		_ = testcontainers.TerminateContainer(c)
+		return nil, err
+	}
+	admin := strings.Replace(httpURL, "://", "://"+c.AdminUsername+":"+c.AdminPassword+"@", 1)
+	return &Rabbit{URL: url, AdminURL: admin, c: c}, nil
 }
 
 // Stop removes the container.
