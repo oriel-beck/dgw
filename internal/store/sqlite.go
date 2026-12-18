@@ -12,9 +12,13 @@ import (
 	_ "modernc.org/sqlite" // database/sql driver "sqlite"
 )
 
-// SQLite is the standalone store: one file, one process.
+// SQLite is the standalone store: one file, one process. OpenSQLite
+// returns the view of application 0; App returns other applications' views
+// of the same file.
 type SQLite struct {
-	db *sql.DB
+	db   *sql.DB
+	app  int64
+	root bool // closes the file
 }
 
 // migrations[i] moves the schema from version i to i+1.
@@ -55,6 +59,60 @@ var migrations = []string{
 	);
 	CREATE INDEX cache_objects_guild ON cache_objects (guild_id);`,
 	`ALTER TABLE cache_objects ADD COLUMN writer INTEGER NOT NULL DEFAULT 0;`,
+	// Every bot's state is kept apart by application ID. Rows saved before
+	// stay under application 0, which no bot uses: a bot logs in afresh
+	// once after the upgrade.
+	`CREATE TABLE shard_sessions_new (
+		app_id      INTEGER NOT NULL,
+		shard_id    INTEGER NOT NULL,
+		shard_count INTEGER NOT NULL,
+		session_id  TEXT    NOT NULL,
+		resume_url  TEXT    NOT NULL,
+		seq         INTEGER NOT NULL,
+		intents     INTEGER NOT NULL,
+		epoch       INTEGER NOT NULL,
+		updated_at  INTEGER NOT NULL,
+		PRIMARY KEY (app_id, shard_id, shard_count)
+	);
+	INSERT INTO shard_sessions_new SELECT 0, * FROM shard_sessions;
+	DROP TABLE shard_sessions;
+	ALTER TABLE shard_sessions_new RENAME TO shard_sessions;
+	CREATE TABLE services_new (
+		app_id     INTEGER NOT NULL,
+		name       TEXT    NOT NULL,
+		data       BLOB    NOT NULL,
+		updated_at INTEGER NOT NULL,
+		PRIMARY KEY (app_id, name)
+	);
+	INSERT INTO services_new SELECT 0, * FROM services;
+	DROP TABLE services;
+	ALTER TABLE services_new RENAME TO services;
+	CREATE TABLE kv_new (
+		app_id     INTEGER NOT NULL,
+		key        TEXT    NOT NULL,
+		data       BLOB    NOT NULL,
+		updated_at INTEGER NOT NULL,
+		PRIMARY KEY (app_id, key)
+	);
+	INSERT INTO kv_new SELECT 0, * FROM kv;
+	DROP TABLE kv;
+	ALTER TABLE kv_new RENAME TO kv;
+	CREATE TABLE cache_objects_new (
+		app_id   INTEGER NOT NULL,
+		kind     TEXT    NOT NULL,
+		id       INTEGER NOT NULL,
+		guild_id INTEGER NOT NULL,
+		epoch    INTEGER NOT NULL,
+		seq      INTEGER NOT NULL,
+		data     BLOB    NOT NULL,
+		writer   INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (app_id, kind, id)
+	);
+	INSERT INTO cache_objects_new (app_id, kind, id, guild_id, epoch, seq, data, writer)
+		SELECT 0, kind, id, guild_id, epoch, seq, data, writer FROM cache_objects;
+	DROP TABLE cache_objects;
+	ALTER TABLE cache_objects_new RENAME TO cache_objects;
+	CREATE INDEX cache_objects_guild ON cache_objects (app_id, guild_id);`,
 }
 
 // OpenSQLite opens (and creates) the database file at path.
@@ -74,7 +132,7 @@ func OpenSQLite(path string) (*SQLite, error) {
 	}
 	// One writer at a time; SQLite serialises writes anyway.
 	db.SetMaxOpenConns(1)
-	s := &SQLite{db: db}
+	s := &SQLite{db: db, root: true}
 	if err := s.migrate(context.Background()); err != nil {
 		db.Close()
 		return nil, err
@@ -110,10 +168,34 @@ func (s *SQLite) migrate(ctx context.Context) error {
 	return nil
 }
 
+// App implements Store.
+func (s *SQLite) App(appID uint64) Store { return &SQLite{db: s.db, app: int64(appID)} }
+
+// Apps implements Store.
+func (s *SQLite) Apps(ctx context.Context) ([]uint64, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT app_id FROM shard_sessions UNION SELECT app_id FROM services
+		UNION SELECT app_id FROM kv UNION SELECT app_id FROM cache_objects ORDER BY 1`)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: list applications: %w", err)
+	}
+	defer rows.Close()
+	var out []uint64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		if id != 0 {
+			out = append(out, uint64(id))
+		}
+	}
+	return out, rows.Err()
+}
+
 // LoadShards implements Store.
 func (s *SQLite) LoadShards(ctx context.Context) ([]ShardState, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT shard_id, shard_count, session_id, resume_url, seq, intents, epoch, updated_at
-		FROM shard_sessions ORDER BY shard_count, shard_id`)
+		FROM shard_sessions WHERE app_id = ? ORDER BY shard_count, shard_id`, s.app)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: load shards: %w", err)
 	}
@@ -143,9 +225,9 @@ func (s *SQLite) SaveShards(ctx context.Context, states []ShardState) error {
 	}
 	defer tx.Rollback()
 	stmt, err := tx.PrepareContext(ctx, `INSERT INTO shard_sessions
-		(shard_id, shard_count, session_id, resume_url, seq, intents, epoch, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (shard_id, shard_count) DO UPDATE SET
+		(app_id, shard_id, shard_count, session_id, resume_url, seq, intents, epoch, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (app_id, shard_id, shard_count) DO UPDATE SET
 			session_id = excluded.session_id, resume_url = excluded.resume_url, seq = excluded.seq,
 			intents = excluded.intents, epoch = excluded.epoch, updated_at = excluded.updated_at`)
 	if err != nil {
@@ -154,7 +236,7 @@ func (s *SQLite) SaveShards(ctx context.Context, states []ShardState) error {
 	defer stmt.Close()
 	now := time.Now().UnixMilli()
 	for _, st := range states {
-		if _, err := stmt.ExecContext(ctx, st.ShardID, st.ShardCount, st.SessionID, st.ResumeURL, st.Seq,
+		if _, err := stmt.ExecContext(ctx, s.app, st.ShardID, st.ShardCount, st.SessionID, st.ResumeURL, st.Seq,
 			int64(st.Intents), st.Epoch, now); err != nil {
 			return fmt.Errorf("sqlite: save shard %d: %w", st.ShardID, err)
 		}
@@ -164,12 +246,13 @@ func (s *SQLite) SaveShards(ctx context.Context, states []ShardState) error {
 
 // DeleteShard implements Store.
 func (s *SQLite) DeleteShard(ctx context.Context, shardID, shardCount int) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM shard_sessions WHERE shard_id = ? AND shard_count = ?`, shardID, shardCount)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM shard_sessions WHERE app_id = ? AND shard_id = ? AND shard_count = ?`, s.app, shardID, shardCount)
 	return err
 }
 
 // NextEpoch implements Store. A new file starts at the current time in
-// milliseconds, so epochs stay above those of a deleted earlier file.
+// milliseconds, so epochs stay above those of a deleted earlier file. The
+// counter is shared by every application.
 func (s *SQLite) NextEpoch(ctx context.Context) (int64, error) {
 	var v int64
 	err := s.db.QueryRowContext(ctx, `INSERT INTO counters (name, value) VALUES ('epoch', ?)
@@ -183,7 +266,7 @@ func (s *SQLite) NextEpoch(ctx context.Context) (int64, error) {
 
 // LoadServices implements Store.
 func (s *SQLite) LoadServices(ctx context.Context) ([]Service, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT name, data, updated_at FROM services ORDER BY name`)
+	rows, err := s.db.QueryContext(ctx, `SELECT name, data, updated_at FROM services WHERE app_id = ? ORDER BY name`, s.app)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: load services: %w", err)
 	}
@@ -203,9 +286,9 @@ func (s *SQLite) LoadServices(ctx context.Context) ([]Service, error) {
 
 // SaveService implements Store.
 func (s *SQLite) SaveService(ctx context.Context, name string, data []byte) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO services (name, data, updated_at) VALUES (?, ?, ?)
-		ON CONFLICT (name) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
-		name, data, time.Now().UnixMilli())
+	_, err := s.db.ExecContext(ctx, `INSERT INTO services (app_id, name, data, updated_at) VALUES (?, ?, ?, ?)
+		ON CONFLICT (app_id, name) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
+		s.app, name, data, time.Now().UnixMilli())
 	if err != nil {
 		return fmt.Errorf("sqlite: save service %s: %w", name, err)
 	}
@@ -214,14 +297,14 @@ func (s *SQLite) SaveService(ctx context.Context, name string, data []byte) erro
 
 // DeleteService implements Store.
 func (s *SQLite) DeleteService(ctx context.Context, name string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM services WHERE name = ?`, name)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM services WHERE app_id = ? AND name = ?`, s.app, name)
 	return err
 }
 
 // LoadValue implements Store.
 func (s *SQLite) LoadValue(ctx context.Context, key string) ([]byte, bool, error) {
 	var data []byte
-	err := s.db.QueryRowContext(ctx, `SELECT data FROM kv WHERE key = ?`, key).Scan(&data)
+	err := s.db.QueryRowContext(ctx, `SELECT data FROM kv WHERE app_id = ? AND key = ?`, s.app, key).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
@@ -233,9 +316,9 @@ func (s *SQLite) LoadValue(ctx context.Context, key string) ([]byte, bool, error
 
 // SaveValue implements Store.
 func (s *SQLite) SaveValue(ctx context.Context, key string, data []byte) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO kv (key, data, updated_at) VALUES (?, ?, ?)
-		ON CONFLICT (key) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
-		key, data, time.Now().UnixMilli())
+	_, err := s.db.ExecContext(ctx, `INSERT INTO kv (app_id, key, data, updated_at) VALUES (?, ?, ?, ?)
+		ON CONFLICT (app_id, key) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
+		s.app, key, data, time.Now().UnixMilli())
 	if err != nil {
 		return fmt.Errorf("sqlite: save %s: %w", key, err)
 	}
@@ -244,7 +327,7 @@ func (s *SQLite) SaveValue(ctx context.Context, key string, data []byte) error {
 
 // LoadCache implements Store.
 func (s *SQLite) LoadCache(ctx context.Context) ([]CacheRow, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT kind, guild_id, id, writer, epoch, seq, data FROM cache_objects`)
+	rows, err := s.db.QueryContext(ctx, `SELECT kind, guild_id, id, writer, epoch, seq, data FROM cache_objects WHERE app_id = ?`, s.app)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: load cache: %w", err)
 	}
@@ -272,9 +355,9 @@ func (s *SQLite) SaveCache(ctx context.Context, rows []CacheRow) error {
 		return fmt.Errorf("sqlite: save cache: %w", err)
 	}
 	defer tx.Rollback()
-	up, err := tx.PrepareContext(ctx, `INSERT INTO cache_objects (kind, id, guild_id, writer, epoch, seq, data)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (kind, id) DO UPDATE SET
+	up, err := tx.PrepareContext(ctx, `INSERT INTO cache_objects (app_id, kind, id, guild_id, writer, epoch, seq, data)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (app_id, kind, id) DO UPDATE SET
 			guild_id = excluded.guild_id, writer = excluded.writer, epoch = excluded.epoch, seq = excluded.seq,
 			data = excluded.data
 		WHERE excluded.writer >= cache_objects.writer`)
@@ -282,12 +365,12 @@ func (s *SQLite) SaveCache(ctx context.Context, rows []CacheRow) error {
 		return err
 	}
 	defer up.Close()
-	del, err := tx.PrepareContext(ctx, `DELETE FROM cache_objects WHERE kind = ? AND id = ? AND writer <= ?`)
+	del, err := tx.PrepareContext(ctx, `DELETE FROM cache_objects WHERE app_id = ? AND kind = ? AND id = ? AND writer <= ?`)
 	if err != nil {
 		return err
 	}
 	defer del.Close()
-	delGuild, err := tx.PrepareContext(ctx, `DELETE FROM cache_objects WHERE guild_id = ? AND writer <= ?`)
+	delGuild, err := tx.PrepareContext(ctx, `DELETE FROM cache_objects WHERE app_id = ? AND guild_id = ? AND writer <= ?`)
 	if err != nil {
 		return err
 	}
@@ -295,11 +378,11 @@ func (s *SQLite) SaveCache(ctx context.Context, rows []CacheRow) error {
 	for _, r := range rows {
 		switch {
 		case r.Data != nil:
-			_, err = up.ExecContext(ctx, r.Kind, int64(r.ID), int64(r.GuildID), r.Writer, r.Epoch, r.Seq, r.Data)
+			_, err = up.ExecContext(ctx, s.app, r.Kind, int64(r.ID), int64(r.GuildID), r.Writer, r.Epoch, r.Seq, r.Data)
 		case r.Kind == CacheGuild:
-			_, err = delGuild.ExecContext(ctx, int64(r.ID), r.Writer)
+			_, err = delGuild.ExecContext(ctx, s.app, int64(r.ID), r.Writer)
 		default:
-			_, err = del.ExecContext(ctx, r.Kind, int64(r.ID), r.Writer)
+			_, err = del.ExecContext(ctx, s.app, r.Kind, int64(r.ID), r.Writer)
 		}
 		if err != nil {
 			return fmt.Errorf("sqlite: save cache %s %d: %w", r.Kind, r.ID, err)
@@ -308,5 +391,11 @@ func (s *SQLite) SaveCache(ctx context.Context, rows []CacheRow) error {
 	return tx.Commit()
 }
 
-// Close implements Store.
-func (s *SQLite) Close() error { return s.db.Close() }
+// Close implements Store. Closing an application's view does nothing; the
+// file closes with the view OpenSQLite returned.
+func (s *SQLite) Close() error {
+	if !s.root {
+		return nil
+	}
+	return s.db.Close()
+}

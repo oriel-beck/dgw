@@ -86,5 +86,12 @@ type Store interface {
 	// SaveCache writes the rows in one batch, in order (see CacheRow.Data
 	// and CacheRow.Writer).
 	SaveCache(ctx context.Context, rows []CacheRow) error
+	// App returns the store of one application (bot): shard sessions,
+	// services, values and cache rows are kept apart per application.
+	// NextEpoch is shared. Closing it does nothing.
+	App(appID uint64) Store
+	// Apps lists the applications with saved state.
+	Apps(ctx context.Context) ([]uint64, error)
+
 	Close() error
 }

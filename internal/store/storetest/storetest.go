@@ -18,6 +18,78 @@ func Run(t *testing.T, open func(t *testing.T) store.Store) {
 	t.Run("values", func(t *testing.T) { testValues(t, open(t)) })
 	t.Run("cache", func(t *testing.T) { testCache(t, open(t)) })
 	t.Run("cache writers", func(t *testing.T) { testCacheWriters(t, open(t)) })
+	t.Run("applications", func(t *testing.T) { testApps(t, open(t)) })
+	// Every test again inside an application's view.
+	for name, f := range map[string]func(*testing.T, store.Store){"shards": testShards, "epochs": testEpochs,
+		"services": testServices, "values": testValues, "cache": testCache, "cache writers": testCacheWriters} {
+		t.Run("app/"+name, func(t *testing.T) { f(t, open(t).App(718177658328055932)) })
+	}
+}
+
+// Applications' state is kept apart; the epoch counter is shared.
+func testApps(t *testing.T, root store.Store) {
+	ctx := context.Background()
+	a, b := root.App(1), root.App(2)
+	if err := a.SaveShards(ctx, []store.ShardState{{ShardID: 0, ShardCount: 1, SessionID: "a"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SaveShards(ctx, []store.ShardState{{ShardID: 0, ShardCount: 1, SessionID: "b"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.SaveService(ctx, "svc", []byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SaveValue(ctx, "k", []byte("b")); err != nil {
+		t.Fatal(err)
+	}
+	rows := []store.CacheRow{{Kind: store.CacheGuild, GuildID: 9, ID: 9, Writer: 1, Data: []byte("{}")}}
+	if err := a.SaveCache(ctx, rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SaveCache(ctx, rows); err != nil {
+		t.Fatal(err)
+	}
+	// Deleting b's guild leaves a's.
+	if err := b.SaveCache(ctx, []store.CacheRow{{Kind: store.CacheGuild, GuildID: 9, ID: 9, Writer: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if sh, _ := a.LoadShards(ctx); len(sh) != 1 || sh[0].SessionID != "a" {
+		t.Fatalf("a's shards: %+v", sh)
+	}
+	if sh, _ := b.LoadShards(ctx); len(sh) != 1 || sh[0].SessionID != "b" {
+		t.Fatalf("b's shards: %+v", sh)
+	}
+	if sv, _ := b.LoadServices(ctx); len(sv) != 0 {
+		t.Fatalf("b sees a's services: %+v", sv)
+	}
+	if _, ok, _ := a.LoadValue(ctx, "k"); ok {
+		t.Fatal("a sees b's value")
+	}
+	if c, _ := a.LoadCache(ctx); len(c) != 1 {
+		t.Fatalf("a's cache: %+v", c)
+	}
+	if c, _ := b.LoadCache(ctx); len(c) != 0 {
+		t.Fatalf("b's cache: %+v", c)
+	}
+	if sh, _ := root.LoadShards(ctx); len(sh) != 0 {
+		t.Fatalf("application 0 sees others' shards: %+v", sh)
+	}
+	e1, _ := a.NextEpoch(ctx)
+	e2, _ := b.NextEpoch(ctx)
+	e3, _ := root.NextEpoch(ctx)
+	if !(e1 < e2 && e2 < e3) {
+		t.Fatalf("epochs %d %d %d: one counter for every application", e1, e2, e3)
+	}
+	apps, err := root.Apps(ctx)
+	if err != nil || len(apps) != 2 || apps[0] != 1 || apps[1] != 2 {
+		t.Fatalf("apps %v %v", apps, err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := root.LoadShards(ctx); err != nil {
+		t.Fatalf("closing an application's view closed the store: %v", err)
+	}
 }
 
 func testShards(t *testing.T, s store.Store) {
