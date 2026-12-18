@@ -7,7 +7,7 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/redis/go-redis/v9"
+	"github.com/valkey-io/valkey-go"
 
 	"github.com/oriel-beck/dgw/internal/store"
 	"github.com/oriel-beck/dgw/internal/testutil"
@@ -437,15 +437,14 @@ func eachBackend(t *testing.T, f func(t *testing.T, newCache func(writer int64) 
 	})
 }
 
-func redisClient(t *testing.T) (*redis.Client, uint64) {
+func redisClient(t *testing.T) (valkey.Client, uint64) {
 	t.Helper()
 	url, app := testutil.RedisApp(t)
-	opt, err := redis.ParseURL(url)
+	rdb, err := OpenRedis(url)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rdb := redis.NewClient(opt)
-	t.Cleanup(func() { rdb.Close() })
+	t.Cleanup(rdb.Close)
 	return rdb, app
 }
 

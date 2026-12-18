@@ -3,7 +3,6 @@ package cache
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -11,14 +10,14 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"github.com/redis/go-redis/v9"
+	"github.com/valkey-io/valkey-go"
 
 	"github.com/oriel-beck/dgw/internal/store"
 )
 
 // Redis layout. It is internal to dgw (clients read the guild state over
 // HTTP), like the store's tables. Every key of one application starts
-// with dgw:1:{<app>}: so they share a Redis Cluster slot (the braces are a
+// with dgw:{<app>}:1: so they share a Redis Cluster slot (the braces are a
 // hash tag) and a script can touch several of them. The 1 is the layout
 // version.
 //
@@ -36,7 +35,7 @@ const redisVersion = "1"
 
 // RedisPrefix is the start of every key of application app.
 func RedisPrefix(app uint64) string {
-	return "dgw:" + redisVersion + ":{" + strconv.FormatUint(app, 10) + "}:"
+	return "dgw:{" + strconv.FormatUint(app, 10) + "}:" + redisVersion + ":"
 }
 
 // saveGuild applies one guild's rows atomically. A writer below the
@@ -49,7 +48,7 @@ func RedisPrefix(app uint64) string {
 // of the guild's shard.
 // ARGV[1] = writer, ARGV[2] = guild ID, then five per row:
 // op (set|del|drop), field, epoch, seq, value.
-var saveGuild = redis.NewScript(`
+var saveGuild = valkey.NewLuaScript(`
 local w = tonumber(ARGV[1])
 if w < tonumber(redis.call('GET', KEYS[3]) or '0') then return -1 end
 local hw = tonumber(redis.call('HGET', KEYS[1], 'w') or '0')
@@ -100,7 +99,7 @@ return n
 // RedisSink saves a Memory cache to Redis/Valkey, shared by the processes
 // of a cluster. It is a Sink.
 type RedisSink struct {
-	rdb    redis.UniversalClient
+	rdb    valkey.Client
 	prefix string
 	log    *slog.Logger
 	count  atomic.Int64 // the shard count, for the fences (0: none set)
@@ -120,7 +119,7 @@ func (r *RedisSink) fenceKey(gid uint64, count int64) string {
 }
 
 // raiseFence sets a fence to ARGV[1] unless it is higher already.
-var raiseFence = redis.NewScript(`
+var raiseFence = valkey.NewLuaScript(`
 local cur = tonumber(redis.call('GET', KEYS[1]) or '0')
 if tonumber(ARGV[1]) > cur then redis.call('SET', KEYS[1], ARGV[1]) end
 return 0
@@ -132,14 +131,14 @@ return 0
 // shard before, if it still runs, can no longer change those guilds.
 func (r *RedisSink) Fence(ctx context.Context, shardID, count int, writer int64) error {
 	key := r.prefix + "f:" + strconv.Itoa(count) + ":" + strconv.Itoa(shardID)
-	if err := raiseFence.Run(ctx, r.rdb, []string{key}, writer).Err(); err != nil {
+	if err := raiseFence.Exec(ctx, r.rdb, []string{key}, []string{strconv.FormatInt(writer, 10)}).Error(); err != nil {
 		return fmt.Errorf("redis: fence shard %d: %w", shardID, err)
 	}
 	return nil
 }
 
 // NewRedisSink returns a sink for application app.
-func NewRedisSink(rdb redis.UniversalClient, app uint64, log *slog.Logger) *RedisSink {
+func NewRedisSink(rdb valkey.Client, app uint64, log *slog.Logger) *RedisSink {
 	if log == nil {
 		log = slog.Default()
 	}
@@ -164,8 +163,8 @@ func field(row store.CacheRow) string {
 	return kindField[row.Kind] + strconv.FormatUint(row.ID, 10)
 }
 
-// SaveCache implements Sink: one script call per guild, in one pipeline.
-// Rows a newer writer refuses are dropped, as the store does.
+// SaveCache implements Sink: one script call per guild, sent as one
+// pipeline. Rows a newer writer refuses are dropped, as the store does.
 func (r *RedisSink) SaveCache(ctx context.Context, rows []store.CacheRow) error {
 	if len(rows) == 0 {
 		return nil
@@ -173,7 +172,7 @@ func (r *RedisSink) SaveCache(ctx context.Context, rows []store.CacheRow) error 
 	type batch struct {
 		gid    uint64
 		writer int64
-		args   []any
+		args   []string
 	}
 	var order []*batch
 	by := map[uint64]*batch{}
@@ -181,7 +180,7 @@ func (r *RedisSink) SaveCache(ctx context.Context, rows []store.CacheRow) error 
 		b := by[row.GuildID]
 		if b == nil || b.writer != row.Writer {
 			b = &batch{gid: row.GuildID, writer: row.Writer,
-				args: []any{row.Writer, strconv.FormatUint(row.GuildID, 10)}}
+				args: []string{strconv.FormatInt(row.Writer, 10), strconv.FormatUint(row.GuildID, 10)}}
 			by[row.GuildID] = b
 			order = append(order, b)
 		}
@@ -194,34 +193,20 @@ func (r *RedisSink) SaveCache(ctx context.Context, rows []store.CacheRow) error 
 		default:
 			value = fmt.Sprintf("%d %d %d %s", row.Writer, row.Epoch, row.Seq, row.Data)
 		}
-		b.args = append(b.args, op, field(row), row.Epoch, row.Seq, value)
+		b.args = append(b.args, op, field(row),
+			strconv.FormatInt(row.Epoch, 10), strconv.FormatInt(row.Seq, 10), value)
 	}
-	run := func(eval func(p redis.Pipeliner, keys []string, args []any) *redis.Cmd) ([]*redis.Cmd, error) {
-		cmds := make([]*redis.Cmd, len(order))
-		_, err := r.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
-			count := r.count.Load()
-			for i, b := range order {
-				cmds[i] = eval(p, []string{r.guildKey(b.gid), r.setKey(), r.fenceKey(b.gid, count)}, b.args)
-			}
-			return nil
-		})
-		return cmds, err
+	count := r.count.Load()
+	calls := make([]valkey.LuaExec, len(order))
+	for i, b := range order {
+		calls[i] = valkey.LuaExec{Keys: []string{r.guildKey(b.gid), r.setKey(), r.fenceKey(b.gid, count)}, Args: b.args}
 	}
-	cmds, err := run(func(p redis.Pipeliner, keys []string, args []any) *redis.Cmd {
-		return saveGuild.EvalSha(ctx, p, keys, args...)
-	})
-	if err != nil && redis.HasErrorPrefix(err, "NOSCRIPT") {
-		// The script is not loaded on this server yet. None of the calls
-		// ran, and each is self-contained: send them with the source.
-		cmds, err = run(func(p redis.Pipeliner, keys []string, args []any) *redis.Cmd {
-			return saveGuild.Eval(ctx, p, keys, args...)
-		})
-	}
-	if err != nil {
-		return fmt.Errorf("redis: save cache: %w", err)
-	}
-	for i, c := range cmds {
-		if n, _ := c.Int64(); n < 0 {
+	for i, res := range saveGuild.ExecMulti(ctx, r.rdb, calls...) {
+		n, err := res.AsInt64()
+		if err != nil {
+			return fmt.Errorf("redis: save cache: %w", err)
+		}
+		if n < 0 {
 			r.log.Warn("guild cache write refused: a process with a newer writer epoch owns the guild",
 				"guild", order[i].gid, "writer", order[i].writer)
 		}
@@ -236,7 +221,7 @@ func (r *RedisSink) LoadCache(ctx context.Context) ([]store.CacheRow, error) {
 
 // GuildIDs returns the saved guild IDs keep accepts (nil: all), sorted.
 func (r *RedisSink) GuildIDs(ctx context.Context, keep func(uint64) bool) ([]uint64, error) {
-	members, err := r.rdb.SMembers(ctx, r.setKey()).Result()
+	members, err := r.rdb.Do(ctx, r.rdb.B().Smembers().Key(r.setKey()).Build()).AsStrSlice()
 	if err != nil {
 		return nil, fmt.Errorf("redis: guild ids: %w", err)
 	}
@@ -266,18 +251,16 @@ func (r *RedisSink) LoadGuilds(ctx context.Context, keep func(uint64) bool) ([]s
 		n := min(chunk, len(ids))
 		part := ids[:n]
 		ids = ids[n:]
-		cmds := make([]*redis.MapStringStringCmd, n)
-		_, err := r.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
-			for i, id := range part {
-				cmds[i] = p.HGetAll(ctx, r.guildKey(id))
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, fmt.Errorf("redis: load cache: %w", err)
+		cmds := make(valkey.Commands, n)
+		for i, id := range part {
+			cmds[i] = r.rdb.B().Hgetall().Key(r.guildKey(id)).Build()
 		}
-		for i, c := range cmds {
-			got, _, err := decodeGuild(part[i], c.Val())
+		for i, res := range r.rdb.DoMulti(ctx, cmds...) {
+			h, err := res.AsStrMap()
+			if err != nil {
+				return nil, fmt.Errorf("redis: load cache: %w", err)
+			}
+			got, _, err := decodeGuild(part[i], h)
 			if err != nil {
 				return nil, err
 			}
@@ -332,7 +315,7 @@ func decodeGuild(gid uint64, h map[string]string) ([]store.CacheRow, Pos, error)
 
 // Guild reads one saved guild.
 func (r *RedisSink) Guild(ctx context.Context, id uint64) (Guild, bool, error) {
-	h, err := r.rdb.HGetAll(ctx, r.guildKey(id)).Result()
+	h, err := r.rdb.Do(ctx, r.rdb.B().Hgetall().Key(r.guildKey(id)).Build()).AsStrMap()
 	if err != nil {
 		return Guild{}, false, fmt.Errorf("redis: guild: %w", err)
 	}
@@ -353,8 +336,8 @@ func (r *RedisSink) Guild(ctx context.Context, id uint64) (Guild, bool, error) {
 
 // LoadValue implements Sink.
 func (r *RedisSink) LoadValue(ctx context.Context, key string) ([]byte, bool, error) {
-	b, err := r.rdb.Get(ctx, r.prefix+"v:"+key).Bytes()
-	if errors.Is(err, redis.Nil) {
+	b, err := r.rdb.Do(ctx, r.rdb.B().Get().Key(r.prefix+"v:"+key).Build()).AsBytes()
+	if valkey.IsValkeyNil(err) {
 		return nil, false, nil
 	}
 	if err != nil {
@@ -365,7 +348,7 @@ func (r *RedisSink) LoadValue(ctx context.Context, key string) ([]byte, bool, er
 
 // SaveValue implements Sink.
 func (r *RedisSink) SaveValue(ctx context.Context, key string, data []byte) error {
-	if err := r.rdb.Set(ctx, r.prefix+"v:"+key, data, 0).Err(); err != nil {
+	if err := r.rdb.Do(ctx, r.rdb.B().Set().Key(r.prefix+"v:"+key).Value(valkey.BinaryString(data)).Build()).Error(); err != nil {
 		return fmt.Errorf("redis: save %s: %w", key, err)
 	}
 	return nil
@@ -382,7 +365,7 @@ type Redis struct {
 
 // NewRedis returns an empty Redis cache for application app, writing as
 // writer epoch writer.
-func NewRedis(rdb redis.UniversalClient, app uint64, writer int64, log *slog.Logger) *Redis {
+func NewRedis(rdb valkey.Client, app uint64, writer int64, log *slog.Logger) *Redis {
 	s := NewRedisSink(rdb, app, log)
 	return &Redis{Memory: NewMemory(s, writer, log), sink: s}
 }
@@ -412,3 +395,21 @@ func (c *Redis) Self(ctx context.Context) (json.RawMessage, error) {
 }
 
 var _ Cache = (*Redis)(nil)
+
+// OpenRedis connects to the Redis or Valkey server at url (REDIS_URL:
+// redis://[user:password@]host:port[/db], rediss:// for TLS; more
+// addresses with ?addr=host:port, which also finds a Redis Cluster).
+func OpenRedis(url string) (valkey.Client, error) {
+	opt, err := valkey.ParseURL(url)
+	if err != nil {
+		return nil, fmt.Errorf("REDIS_URL: %w", err)
+	}
+	// dgw reads nothing twice in a row; client-side caching would only
+	// need RESP3 tracking on the server.
+	opt.DisableCache = true
+	c, err := valkey.NewClient(opt)
+	if err != nil {
+		return nil, fmt.Errorf("connect to Redis: %w", err)
+	}
+	return c, nil
+}

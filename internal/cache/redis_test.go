@@ -127,7 +127,7 @@ func TestRedisScriptReloaded(t *testing.T) {
 	c := NewRedis(rdb, app, 1, nil)
 	c.Apply("GUILD_CREATE", json.RawMessage(guildCreate), Pos{1, 1})
 	flush(t, c)
-	if err := rdb.ScriptFlush(ctx).Err(); err != nil {
+	if err := rdb.Do(ctx, rdb.B().ScriptFlush().Build()).Error(); err != nil {
 		t.Fatal(err)
 	}
 	c.Apply("CHANNEL_UPDATE", json.RawMessage(`{"id":"10","guild_id":"4194304","name":"chat"}`), Pos{1, 2})
