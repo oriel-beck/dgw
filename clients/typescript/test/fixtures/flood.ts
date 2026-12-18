@@ -9,8 +9,7 @@ import { connect } from '../../src/index.ts';
 const env = process.env;
 const bot = await connect({
   amqpUrl: env.AMQP_URL ?? '',
-  token: env.BOT_TOKEN ?? '',
-  joinKey: env.JOIN_KEY ?? '',
+  ...(env.BOT_KEY ? { botKey: env.BOT_KEY } : { token: env.BOT_TOKEN ?? '', joinKey: env.JOIN_KEY ?? '' }),
   namespace: env.NAMESPACE ?? 'dgw',
   service: env.SERVICE ?? '',
   intents: [],

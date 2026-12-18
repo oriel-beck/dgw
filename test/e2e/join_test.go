@@ -3,6 +3,7 @@ package e2e
 import (
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
@@ -12,9 +13,10 @@ import (
 )
 
 // A TypeScript instance joins a bot dgw does not run yet: it registers
-// through the bootstrap vhost with the token and the join key, consumes
-// with the bot's own login, rotates that login and keeps receiving. A
-// wrong join key fails at once with JOIN_KEY_INVALID.
+// through the bootstrap vhost with the token and the join key, gets the
+// bot key and consumes with the bot's own login. A second instance starts
+// with only the bot key. Rotating renews the login and the key, and events
+// keep arriving. A wrong join key fails at once with JOIN_KEY_INVALID.
 func TestClientJoinsAndRotates(t *testing.T) {
 	e := startBots(t, fakediscord.Config{}, false, "GUILD_MESSAGES")
 	if n := len(e.srv.Sessions()); n != 0 {
@@ -33,22 +35,45 @@ func TestClientJoinsAndRotates(t *testing.T) {
 		t.Fatalf("a wrong join key took %v to fail; it must not be retried", d)
 	}
 
-	in := e.start("j1", "joined", "GUILD_MESSAGES")
+	in := e.start("j1", "joined", "GUILD_MESSAGES", "PRINT_BOT_KEY=1")
+	key := strings.TrimPrefix(nextLine(t, in, "botkey "), "botkey ")
+	if !regexp.MustCompile(`^dgwk_[A-Za-z0-9_-]{43}$`).MatchString(key) {
+		t.Fatalf("bot key %q", key)
+	}
 	waitFor(t, "the bot's shard", func() bool {
 		ss := e.srv.Sessions()
 		return len(ss) == 1 && ss[0].Connected
 	})
 	e.waitIDs("joined", []string{e.guildMessage(1, 0)})
 
-	// Rotate: the instance moves to the new login and still gets events.
+	// A second instance with only the bot key: no token, no join key.
+	e.botKey = key
+	e.start("j2", "keyonly", "GUILD_MESSAGES")
+	e.waitIDs("keyonly", []string{e.guildMessage(2, 1)})
+
+	// Rotate: the first instance moves to the new login and key and still
+	// gets events.
 	_ = in.cmd.Process.Signal(syscall.SIGUSR2)
-	select {
-	case line := <-in.lines:
-		if !strings.HasPrefix(line, "rotated ") || !strings.HasSuffix(line, "-r1") {
-			t.Fatalf("rotation: %q", line)
-		}
-	case <-time.After(20 * time.Second):
-		t.Fatalf("no rotation; stderr:\n%s", in.out.String())
+	line := nextLine(t, in, "rotate")
+	f := strings.Fields(line)
+	if len(f) != 3 || f[0] != "rotated" || !strings.HasSuffix(f[1], "-r1") || f[2] == key {
+		t.Fatalf("rotation: %q", line)
 	}
-	e.waitIDs("joined", []string{e.guildMessage(2, 1)})
+	e.waitIDs("joined", []string{e.guildMessage(3, 2)})
+}
+
+// nextLine waits for an instance's next stdout line starting with prefix.
+func nextLine(t *testing.T, in *instance, prefix string) string {
+	t.Helper()
+	deadline := time.After(20 * time.Second)
+	for {
+		select {
+		case line := <-in.lines:
+			if strings.HasPrefix(line, prefix) {
+				return line
+			}
+		case <-deadline:
+			t.Fatalf("no %q line from %s; stderr:\n%s", prefix, in.label, in.out.String())
+		}
+	}
 }

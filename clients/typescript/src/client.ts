@@ -16,6 +16,7 @@ import {
   names,
   type Mode,
   type Ordering,
+  type BotAuth,
   type QueueOptions,
   type RejectCode,
   type Reply,
@@ -59,12 +60,19 @@ export interface ConnectOptions {
    */
   amqpUrl: string;
   /**
-   * The bot token. dgw runs the bot once an instance registers with it and
-   * the join key, and every request carries it. It is never logged.
+   * The bot key (from a register reply, or `dgw bot-key`). Instances that
+   * have it need neither the Discord token nor the join key.
    */
-  token: string;
-  /** The operator's join key (from `dgw keygen`). */
-  joinKey: string;
+  botKey?: string;
+  /**
+   * The Discord bot token, with joinKey: only for a bot's first instance
+   * (or after the token was reset). dgw then runs the bot and replies with
+   * the bot key, which the client uses from then on (see `bot.botKey`).
+   * Never logged.
+   */
+  token?: string;
+  /** The operator's join key (from `dgw keygen`): with token, and for rotateCredentials(). */
+  joinKey?: string;
   service: string;
   /** Intent names, or a bitfield. */
   intents: readonly string[] | number;
@@ -273,6 +281,12 @@ export class Bot {
   /** The connection events are consumed on: the bot's login, or conn with ISOLATION=prefix. */
   private data: ChannelModel | undefined;
   private dataLogin = '';
+  private key: string | undefined;
+
+  /** The bot key: given, or from dgw's reply to the first register. Store it to start further instances with it. */
+  get botKey(): string | undefined {
+    return this.key;
+  }
   private rpc: Channel | undefined;
   private heartbeat: NodeJS.Timeout | undefined;
   private closed = false;
@@ -283,10 +297,14 @@ export class Bot {
   private openGate!: () => void;
 
   constructor(options: ConnectOptions) {
+    if (!options.botKey && !(options.token && options.joinKey)) {
+      throw new DgwError('BAD_REQUEST', 'pass botKey, or token and joinKey (a bot\'s first instance)');
+    }
     if (options.cache && (options.mode ?? 'shared') === 'shared' && options.ordering === 'none') {
       throw new DgwError('BAD_REQUEST', "cache needs ordering 'guild' or mode 'broadcast': with ordering 'none' instances split each guild's events");
     }
     this.opts = options;
+    this.key = options.botKey;
     this.service = options.service;
     this.instanceId = options.instanceId ?? randomUUID();
     this.log = options.logger ?? noopLogger;
@@ -624,22 +642,25 @@ export class Bot {
    * working for 10 minutes.
    */
   async rotateCredentials(): Promise<void> {
+    if (!this.opts.joinKey) throw new DgwError('BAD_REQUEST', 'rotateCredentials needs the joinKey option');
     const reply = await this.request({ ...this.base('rotate_credentials'), joinKey: this.opts.joinKey });
     if (reply.status === 'rejected') {
       throw new DgwError(reply.code ?? 'BAD_REQUEST', `dgw rejected rotate_credentials: ${reply.code}: ${reply.message ?? ''}`, reply);
     }
+    if (reply.botKey) this.key = reply.botKey;
     if (!reply.broker || !this.lastReply) return;
     await this.useLogin(reply);
     this.lastReply = { ...this.lastReply, broker: reply.broker };
     await this.apply(this.lastReply);
   }
 
-  /** The fields every request has. */
+  /** The fields every request has: the bot key once known, else the token. */
   private base<T extends Request['type']>(type: T) {
+    const bot: BotAuth = this.key ? { key: this.key } : { token: this.opts.token ?? '' };
     return {
       type,
       v: PROTOCOL_VERSION,
-      bot: { token: this.opts.token },
+      bot,
       service: this.service,
       instanceId: this.instanceId,
     };
@@ -666,9 +687,10 @@ export class Bot {
 
   private async register(): Promise<Reply> {
     const o = this.opts;
+    const base = this.base('register');
     const reply = await this.request({
-      ...this.base('register'),
-      joinKey: o.joinKey,
+      ...base,
+      ...(base.bot.token ? { joinKey: o.joinKey ?? '' } : {}),
       intents: !o.cache
         ? typeof o.intents === 'number' ? o.intents : [...o.intents]
         : typeof o.intents === 'number' ? o.intents | 1 : [...new Set([...o.intents, 'GUILDS'])],
@@ -681,6 +703,7 @@ export class Bot {
     if (reply.status === 'rejected') {
       throw new DgwError(reply.code ?? 'BAD_REQUEST', `dgw rejected the registration: ${reply.code}: ${reply.message ?? ''}`, reply);
     }
+    if (reply.botKey) this.key = reply.botKey;
     return reply;
   }
 
@@ -700,8 +723,11 @@ export class Bot {
         reply = await this.register();
         await this.useLogin(reply);
       }
+      if (reply.code === 'BOT_KEY_INVALID') {
+        this.error(new DgwError('BOT_KEY_INVALID', 'dgw no longer accepts this bot key (replaced by rotate_credentials or a new token); restart the instance with the current one (dgw bot-key)', reply));
+      }
       if (reply.code === 'BOT_TOKEN_INVALID') {
-        this.error(new DgwError('BOT_TOKEN_INVALID', 'dgw no longer accepts this bot token (was it reset?); restart the instance with the new one', reply));
+        this.error(new DgwError('BOT_TOKEN_INVALID', 'Discord rejected the bot token (was it reset?); register one instance with the new token and the join key', reply));
       }
       if (reply.status !== 'rejected') await this.apply({ ...reply, broker: reply.broker ?? this.lastReply?.broker });
     } catch (err) {

@@ -70,6 +70,7 @@ const (
 	keyBotToken          = "bot.token" // sealed, label "token:<app>"
 	keyBotLogin          = "bot.login" // login, password sealed with label "login:<app>"
 	keyBotState          = "bot.state" // botSaved
+	keyBotKey            = "bot.key"   // savedKeys, the key sealed with label "botkey:<app>"
 	KeyBootstrapPassword = "bootstrap.password"
 	// BootstrapPasswordLabel seals the bootstrap password.
 	BootstrapPasswordLabel = "bootstrap"
@@ -84,6 +85,30 @@ const (
 	unavailableRetry = 5 * time.Second
 )
 
+// savedKeys is a bot's key (sealed) and the keys rotate_credentials
+// replaced, valid until Until (Unix ms).
+type savedKeys struct {
+	Key []byte   `json:"key"`
+	Old []oldKey `json:"old,omitempty"`
+}
+
+type oldKey struct {
+	Hash  string `json:"hash"` // hex SHA-256 of the key
+	Until int64  `json:"until"`
+}
+
+// keyEntry is where a bot key leads: a bot, and until when (0: the
+// current key).
+type keyEntry struct {
+	app   uint64
+	until int64
+}
+
+// newBotKey is "dgwk_" and 32 random bytes, unpadded base64url.
+func newBotKey() string { return "dgwk_" + randomPassword() }
+
+func keyHash(key string) [32]byte { return sha256.Sum256([]byte(key)) }
+
 // botSaved is what the manager keeps across restarts (Unix ms, 0 unset).
 type botSaved struct {
 	EmptySince   int64 `json:"emptySince,omitempty"`
@@ -94,6 +119,8 @@ type botSaved struct {
 type bot struct {
 	app      uint64
 	token    string
+	key      string               // the current bot key
+	login    *control.BrokerLogin // nil with ISOLATION=prefix
 	requests chan control.Inbound
 	// pending are the requests forwarded to the runtime and not answered
 	// yet; those still open when it exits are answered by the manager.
@@ -126,7 +153,7 @@ type manager struct {
 	wg     sync.WaitGroup
 
 	bots    map[uint64]*bot
-	byToken map[[32]byte]uint64
+	byKey   map[[32]byte]keyEntry
 	limiter joinLimiter
 }
 
@@ -146,6 +173,8 @@ type (
 		job         joinJob
 		app         uint64
 		login       *control.BrokerLogin
+		botKey      string
+		oldKeys     []oldKey
 		oldUntil    int64
 		keyBad      bool
 		tokenBad    bool
@@ -206,7 +235,7 @@ func RunBots(ctx context.Context, cfg BotsConfig) error {
 	}
 	log := cfg.Logger
 	m := &manager{cfg: cfg, log: log, ctx: ctx, events: make(chan any, 256), jobs: make(chan any, 256),
-		quit: make(chan struct{}), bots: map[uint64]*bot{}, byToken: map[[32]byte]uint64{},
+		quit: make(chan struct{}), bots: map[uint64]*bot{}, byKey: map[[32]byte]keyEntry{},
 		limiter: joinLimiter{fails: map[string][]time.Time{}, until: map[string]time.Time{}}}
 
 	switch cfg.Isolation {
@@ -309,6 +338,7 @@ func (m *manager) loop(ctx context.Context) {
 				}
 				if m.bots[e.b.app] == e.b {
 					delete(m.bots, e.b.app)
+					m.setKeys(e.b, "", nil)
 				}
 				m.log.Info("bot left", "app", e.b.app)
 			case expireDone:
@@ -341,9 +371,23 @@ func (m *manager) load(ctx context.Context) error {
 		if raw, ok, _ := st.LoadValue(ctx, keyBotState); ok {
 			_ = json.Unmarshal(raw, &b.saved)
 		}
-		if lg, _ := m.loadLogin(ctx, app); lg != nil {
-			b.oldUntil = nextExpiry(lg.Old)
+		lg, err := m.loadLogin(ctx, app)
+		if err != nil {
+			return err
 		}
+		if lg != nil {
+			b.oldUntil = nextExpiry(lg.Old)
+			password, err := m.cfg.Box.Open(loginLabel(app), lg.Password)
+			if err != nil {
+				return fmt.Errorf("bot %d: saved login: %w", app, err)
+			}
+			b.login = brokerLogin(m.prov, app, lg.User, string(password))
+		}
+		key, old, err := m.loadKeys(ctx, app, false, false)
+		if err != nil {
+			return fmt.Errorf("bot %d: bot key: %w", app, err)
+		}
+		m.setKeys(b, key, old)
 		if b.saved.InvalidSince != 0 {
 			b.invalid = true
 			m.log.Warn("bot loaded with a token Discord rejected; it leaves after BOT_TTL unless an instance registers with a working token", "app", app)
@@ -355,15 +399,104 @@ func (m *manager) load(ctx context.Context) error {
 	return nil
 }
 
-func tokenLabel(app uint64) string   { return "token:" + strconv.FormatUint(app, 10) }
-func loginLabel(app uint64) string   { return "login:" + strconv.FormatUint(app, 10) }
-func tokenKey(token string) [32]byte { return sha256.Sum256([]byte(token)) }
+func tokenLabel(app uint64) string { return "token:" + strconv.FormatUint(app, 10) }
+func loginLabel(app uint64) string { return "login:" + strconv.FormatUint(app, 10) }
+
+// BotKeyLabel seals a bot's key in its store (dgw bot-key opens it).
+func BotKeyLabel(app uint64) string { return "botkey:" + strconv.FormatUint(app, 10) }
+
+// KeyBotKey is where a bot's key is saved (JSON, the key sealed with
+// BotKeyLabel), for dgw bot-key.
+const KeyBotKey = keyBotKey
 
 func (m *manager) add(app uint64, token string) *bot {
 	b := &bot{app: app, token: token, requests: make(chan control.Inbound, 64)}
 	m.bots[app] = b
-	m.byToken[tokenKey(token)] = app
 	return b
+}
+
+// setKeys makes key (and the replaced keys in old, until they expire)
+// lead to b; key "" removes all of b's keys.
+func (m *manager) setKeys(b *bot, key string, old []oldKey) {
+	for h, e := range m.byKey {
+		if e.app == b.app {
+			delete(m.byKey, h)
+		}
+	}
+	b.key = key
+	if key == "" {
+		return
+	}
+	m.byKey[keyHash(key)] = keyEntry{app: b.app}
+	now := time.Now().UnixMilli()
+	for _, o := range old {
+		raw, err := hex.DecodeString(o.Hash)
+		if err != nil || len(raw) != 32 || o.Until <= now {
+			continue
+		}
+		m.byKey[[32]byte(raw)] = keyEntry{app: b.app, until: o.Until}
+	}
+}
+
+// botByKey finds the bot a current (or not yet expired replaced) key
+// belongs to.
+func (m *manager) botByKey(key string) *bot {
+	e, ok := m.byKey[keyHash(key)]
+	if !ok || e.until != 0 && e.until <= time.Now().UnixMilli() {
+		return nil
+	}
+	return m.bots[e.app]
+}
+
+// loadKeys returns the bot's key and its replaced keys, making a new key
+// when there is none, when rotate is set (the old one stays valid for
+// RotateGrace) or when newToken is set (every old key ends now).
+func (m *manager) loadKeys(ctx context.Context, app uint64, rotate, newToken bool) (string, []oldKey, error) {
+	st := m.cfg.Store.App(app)
+	var rec savedKeys
+	raw, ok, err := st.LoadValue(ctx, keyBotKey)
+	if err != nil {
+		return "", nil, err
+	}
+	key := ""
+	if ok {
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			return "", nil, err
+		}
+		b, err := m.cfg.Box.Open(BotKeyLabel(app), rec.Key)
+		if err != nil {
+			return "", nil, err
+		}
+		key = string(b)
+	}
+	now := time.Now().UnixMilli()
+	var keep []oldKey
+	for _, o := range rec.Old {
+		if o.Until > now {
+			keep = append(keep, o)
+		}
+	}
+	rec.Old = keep
+	switch {
+	case key == "":
+		key = newBotKey()
+	case newToken:
+		key, rec.Old = newBotKey(), nil
+	case rotate:
+		h := keyHash(key)
+		rec.Old = append(rec.Old, oldKey{Hash: hex.EncodeToString(h[:]), Until: now + m.cfg.RotateGrace.Milliseconds()})
+		key = newBotKey()
+	default:
+		if ok {
+			return key, rec.Old, nil
+		}
+	}
+	rec.Key = m.cfg.Box.Seal(BotKeyLabel(app), []byte(key))
+	data, _ := json.Marshal(rec)
+	if err := st.SaveValue(ctx, keyBotKey, data); err != nil {
+		return "", nil, err
+	}
+	return key, rec.Old, nil
 }
 
 // start runs the bot's shards, control server and REST proxy.
@@ -416,22 +549,46 @@ func (m *manager) request(in inbound) {
 		m.reply(in, control.Reject(control.CodeBadRequest, 0, "not a JSON request: %v", err))
 		return
 	}
-	if env.Bot == nil || env.Bot.Token == "" {
-		m.reply(in, control.Reject(control.CodeBadRequest, 0, "bot.token is required on every request"))
+	switch {
+	case env.Bot == nil || env.Bot.Token == "" && env.Bot.Key == "":
+		m.reply(in, control.Reject(control.CodeBadRequest, 0, "bot.key (or, to join, bot.token) is required"))
+		return
+	case env.Bot.Token != "" && env.Bot.Key != "":
+		m.reply(in, control.Reject(control.CodeBadRequest, 0, "send bot.token or bot.key, not both"))
+		return
+	case env.Bot.Token != "" && env.Type != control.TypeRegister && env.Type != control.TypeRotateCredentials:
+		m.reply(in, control.Reject(control.CodeBadRequest, 0, "the token is only for register and rotate_credentials; send bot.key from the register reply"))
 		return
 	}
 	if !m.cfg.AllowTokens {
 		m.reply(in, control.Reject(control.CodeInsecureTransport, 0,
-			"dgw refuses tokens and join keys over plain AMQP to a public address; the operator must use amqps:// or mark the broker private"))
+			"dgw refuses tokens, bot keys and join keys over plain AMQP to a public address; the operator must use amqps:// or mark the broker private"))
 		return
 	}
-	switch env.Type {
-	case control.TypeRegister, control.TypeRotateCredentials:
+	var b *bot
+	if env.Bot.Key != "" {
+		b = m.botByKey(env.Bot.Key)
+		switch {
+		case b == nil:
+			m.reply(in, control.Reject(control.CodeBotKeyInvalid, 0, "not a current bot key: get it with dgw bot-key, or register with the token and the join key"))
+			return
+		case b.invalid:
+			m.reply(in, control.Reject(control.CodeBotTokenInvalid, 0, "Discord rejected this bot's token; register once with the new token and the join key"))
+			return
+		case b.leaving:
+			m.reply(in, control.Reject(control.CodeUnavailable, unavailableRetry, "the bot is leaving"))
+			return
+		}
+	}
+	if env.Bot.Token != "" || env.Type == control.TypeRotateCredentials {
 		if wait, refused := m.limiter.refused(in.replyTo, time.Now()); refused {
 			m.reply(in, control.Reject(control.CodeJoinRateLimited, wait, "too many wrong join keys; retry later"))
 			return
 		}
 		job := joinJob{in: in, token: env.Bot.Token, key: env.JoinKey, rotate: env.Type == control.TypeRotateCredentials}
+		if b != nil {
+			job.token = b.token // rotate_credentials with the bot key
+		}
 		select {
 		case m.jobs <- job:
 		default:
@@ -439,21 +596,29 @@ func (m *manager) request(in inbound) {
 		}
 		return
 	}
-	app, ok := m.byToken[tokenKey(env.Bot.Token)]
-	b := m.bots[app]
-	switch {
-	case !ok || b == nil:
-		m.reply(in, control.Reject(control.CodeUnknownInstance, 0, "dgw runs no bot with this token: register again"))
-	case b.invalid:
-		m.reply(in, control.Reject(control.CodeBotTokenInvalid, 0, "Discord rejected this bot's token; register with a working one"))
-	case b.leaving:
-		m.reply(in, control.Reject(control.CodeUnavailable, unavailableRetry, "the bot is leaving"))
+	switch env.Type {
+	case control.TypeRegister:
+		if !b.running {
+			m.revive(b)
+		}
+		m.forward(b, in, m.withBot(b), nil)
 	default:
 		var after func(control.Reply)
 		if env.Type == control.TypeUnregister && env.RemoveBot {
 			after = func(control.Reply) { m.post(removeBot{b}) }
 		}
 		m.forward(b, in, nil, after)
+	}
+}
+
+// withBot adds the bot's application ID, key and login to a register
+// reply.
+func (m *manager) withBot(b *bot) func(*control.Reply) {
+	appID, key, login := strconv.FormatUint(b.app, 10), b.key, b.login
+	return func(rep *control.Reply) {
+		if rep.Status != control.StatusRejected {
+			rep.ApplicationID, rep.BotKey, rep.Broker = appID, key, login
+		}
 	}
 }
 
@@ -510,11 +675,16 @@ func (p *pendingRequests) take(id uint64) bool {
 	return ok
 }
 
-func (p *pendingRequests) takeAll() []inbound {
+// takeExcept removes and returns every request except those in keep (by
+// reply address and correlation ID).
+func (p *pendingRequests) takeExcept(keep map[[2]string]bool) []inbound {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	out := make([]inbound, 0, len(p.m))
+	var out []inbound
 	for id, in := range p.m {
+		if keep[[2]string{in.replyTo, in.corr}] {
+			continue
+		}
 		out = append(out, in)
 		delete(p.m, id)
 	}
@@ -564,10 +734,8 @@ func (m *manager) joined(r joinResult) {
 		m.log.Info("bot joined", "app", r.app)
 		m.start(b)
 	case b.token != r.job.token:
-		m.log.Info("bot token replaced by a registration; restarting its sessions with it", "app", r.app)
-		delete(m.byToken, tokenKey(b.token))
+		m.log.Info("bot token replaced by a registration; restarting its sessions with it (old bot keys no longer work)", "app", r.app)
 		b.token = r.job.token
-		m.byToken[tokenKey(b.token)] = b.app
 		m.revive(b)
 	case b.invalid || !b.running:
 		m.revive(b)
@@ -575,17 +743,16 @@ func (m *manager) joined(r joinResult) {
 	if r.oldUntil != 0 && (b.oldUntil == 0 || r.oldUntil < b.oldUntil) {
 		b.oldUntil = r.oldUntil
 	}
-	appID := strconv.FormatUint(r.app, 10)
+	b.login = r.login
+	m.setKeys(b, r.botKey, r.oldKeys)
 	if r.job.rotate {
-		m.reply(in, control.Reply{Status: control.StatusOK, Queues: []string{}, Partitions: []int{}, MissingIntents: []string{},
-			BlockedIntents: []string{}, ApplicationID: appID, Broker: r.login})
+		rep := control.Reply{Status: control.StatusOK, Queues: []string{}, Partitions: []int{}, MissingIntents: []string{},
+			BlockedIntents: []string{}}
+		m.withBot(b)(&rep)
+		m.reply(in, rep)
 		return
 	}
-	m.forward(b, in, func(rep *control.Reply) {
-		if rep.Status != control.StatusRejected {
-			rep.ApplicationID, rep.Broker = appID, r.login
-		}
-	}, nil)
+	m.forward(b, in, m.withBot(b), nil)
 }
 
 // revive (re)starts a bot with its current token.
@@ -603,20 +770,39 @@ func (m *manager) revive(b *bot) {
 	m.start(b)
 }
 
+// settleRequests runs when b's runtime has exited: requests it took and
+// never answered get an answer here. Those still waiting go to the next
+// runtime when it starts right away (restartNow, a planned restart);
+// otherwise they are answered too.
+func (m *manager) settleRequests(b *bot, restartNow bool, err error) {
+	var waiting []control.Inbound
+	for len(b.requests) > 0 {
+		waiting = append(waiting, <-b.requests)
+	}
+	keep := map[[2]string]bool{}
+	if restartNow {
+		for _, in := range waiting {
+			keep[[2]string{in.ReplyTo, in.CorrelationID}] = true
+		}
+	}
+	lost := control.Reject(control.CodeUnavailable, unavailableRetry, "the bot restarted while handling this request; send it again")
+	if errors.Is(err, errTokenRejected) {
+		lost = control.Reject(control.CodeBotTokenInvalid, 0, "Discord rejected the bot token")
+	}
+	for _, in := range b.pending.takeExcept(keep) {
+		go m.reply(in, lost)
+	}
+	if restartNow {
+		for _, in := range waiting {
+			b.requests <- in
+		}
+	}
+}
+
 func (m *manager) exited(e runtimeExit) {
 	b := e.b
 	b.running, b.cancel = false, nil
-	// Requests the runtime took (or that waited for it) and never answered.
-	for len(b.requests) > 0 {
-		<-b.requests
-	}
-	lost := control.Reject(control.CodeUnavailable, unavailableRetry, "the bot restarted while handling this request; send it again")
-	if errors.Is(e.err, errTokenRejected) {
-		lost = control.Reject(control.CodeBotTokenInvalid, 0, "Discord rejected the bot token")
-	}
-	for _, in := range b.pending.takeAll() {
-		go m.reply(in, lost)
-	}
+	m.settleRequests(b, m.ctx.Err() == nil && !b.leaving && b.restart, e.err)
 	switch {
 	case m.ctx.Err() != nil:
 	case b.leaving:
@@ -687,13 +873,17 @@ func (m *manager) check(now time.Time) {
 			m.submit(expireJob{b})
 		}
 	}
+	for h, e := range m.byKey {
+		if e.until != 0 && e.until <= ms {
+			delete(m.byKey, h)
+		}
+	}
 	m.limiter.prune(now)
 }
 
 // leave ends the bot's sessions with code 1000, then deletes everything.
 func (m *manager) leave(b *bot) {
 	b.leaving = true
-	delete(m.byToken, tokenKey(b.token))
 	if !b.running {
 		m.cleanup(b)
 		return
@@ -797,9 +987,24 @@ func (m *manager) join(ctx context.Context, j joinJob) joinResult {
 		}
 		r.login = brokerLogin(m.prov, appID, lg.User, password)
 	}
+	newToken := false
+	if sealed, ok, err := st.LoadValue(ctx, keyBotToken); err != nil {
+		return joinResult{job: j, unavailable: err}
+	} else if ok {
+		old, err := m.cfg.Box.Open(tokenLabel(appID), sealed)
+		if err != nil {
+			return joinResult{job: j, unavailable: err}
+		}
+		newToken = string(old) != j.token
+	}
 	if err := st.SaveValue(ctx, keyBotToken, m.cfg.Box.Seal(tokenLabel(appID), []byte(j.token))); err != nil {
 		return joinResult{job: j, unavailable: err}
 	}
+	key, old, err := m.loadKeys(ctx, appID, j.rotate, newToken)
+	if err != nil {
+		return joinResult{job: j, unavailable: fmt.Errorf("bot key: %w", err)}
+	}
+	r.botKey, r.oldKeys = key, old
 	return r
 }
 

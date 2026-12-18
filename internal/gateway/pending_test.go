@@ -79,4 +79,32 @@ func TestExitAnswersPendingRequests(t *testing.T) {
 	if len(b.requests) != 0 {
 		t.Fatal("requests left for the next runtime")
 	}
+
+	// A planned restart: the taken request is answered, the waiting one
+	// stays for the next runtime, which answers it.
+	m.forward(b, inbound{body: []byte(`{}`), replyTo: q.Name, corr: "taken2"}, nil, nil)
+	<-b.requests
+	m.forward(b, inbound{body: []byte(`{}`), replyTo: q.Name, corr: "waiting"}, nil, nil)
+	m.settleRequests(b, true, context.Canceled)
+	select {
+	case d := <-replies:
+		if d.CorrelationId != "taken2" {
+			t.Fatalf("reply to %s", d.CorrelationId)
+		}
+	case <-deadline:
+		t.Fatal("no reply to the taken request")
+	}
+	if len(b.requests) != 1 {
+		t.Fatalf("%d requests wait for the next runtime; want 1", len(b.requests))
+	}
+	next := <-b.requests
+	next.Done(control.Reply{Status: control.StatusActive})
+	select {
+	case d := <-replies:
+		if d.CorrelationId != "waiting" {
+			t.Fatalf("reply to %s", d.CorrelationId)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the next runtime's answer was not sent")
+	}
 }

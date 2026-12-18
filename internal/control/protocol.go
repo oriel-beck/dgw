@@ -29,8 +29,9 @@ const (
 	TypeUnregister = "unregister"
 	// TypeCommand sends a gateway command (opcode 3 or 8).
 	TypeCommand = "command"
-	// TypeRotateCredentials sets a new password for the bot's RabbitMQ
-	// user (answered by the bot manager, not by a bot's control server).
+	// TypeRotateCredentials gives the bot a new RabbitMQ user and password
+	// and a new bot key (answered by the bot manager, not by a bot's
+	// control server).
 	TypeRotateCredentials = "rotate_credentials"
 )
 
@@ -71,6 +72,9 @@ const (
 	CodeJoinRateLimited = "JOIN_RATE_LIMITED"
 	// CodeBotTokenInvalid: Discord rejected the bot token.
 	CodeBotTokenInvalid = "BOT_TOKEN_INVALID"
+	// CodeBotKeyInvalid: bot.key is not a current bot key (it was replaced
+	// by a new token or rotate_credentials, or the bot left).
+	CodeBotKeyInvalid = "BOT_KEY_INVALID"
 	// CodeInsecureTransport: tokens and join keys are refused over this
 	// broker connection (plain AMQP to a public address).
 	CodeInsecureTransport = "INSECURE_TRANSPORT"
@@ -105,8 +109,9 @@ type Request struct {
 	RemoveService bool            `json:"removeService,omitempty"`
 	// RemoveBot (unregister) makes the bot leave at once.
 	RemoveBot bool `json:"removeBot,omitempty"`
-	// Bot carries the bot token: every request has it. JoinKey is needed
-	// by register and rotate_credentials. Neither is ever logged.
+	// Bot identifies the bot: its token (register and rotate_credentials
+	// only, with JoinKey) or its bot key (every request). None of them is
+	// ever logged.
 	Bot     *BotAuth `json:"bot,omitempty"`
 	JoinKey string   `json:"joinKey,omitempty"`
 	// Op and D are a command's opcode and payload.
@@ -114,12 +119,14 @@ type Request struct {
 	D  json.RawMessage `json:"d,omitempty"`
 }
 
-// BotAuth identifies the bot.
+// BotAuth identifies the bot: exactly one of Token and Key.
 type BotAuth struct {
-	Token string `json:"token"`
+	Token string `json:"token,omitempty"`
+	// Key is the bot key from a register reply.
+	Key string `json:"key,omitempty"`
 }
 
-// LogValue keeps the token out of logs.
+// LogValue keeps the token and key out of logs.
 func (b *BotAuth) LogValue() string { return "[hidden]" }
 
 // BrokerLogin is the bot's own RabbitMQ login, in a register or
@@ -171,6 +178,9 @@ type Reply struct {
 	// the instance keeps using its connection.
 	ApplicationID string       `json:"applicationId,omitempty"`
 	Broker        *BrokerLogin `json:"broker,omitempty"`
+	// BotKey (register and rotate_credentials) identifies the bot in
+	// later requests, as bot.key, instead of its token.
+	BotKey string `json:"botKey,omitempty"`
 }
 
 // Reject returns a rejected reply.

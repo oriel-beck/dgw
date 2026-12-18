@@ -105,10 +105,9 @@ func (h *harness) do(req map[string]any) Reply {
 	}
 	// The bot manager checks these; a bot's control server ignores them.
 	if _, ok := req["bot"]; !ok {
-		req["bot"] = map[string]any{"token": "test-token"}
-	}
-	if _, ok := req["joinKey"]; !ok && req["type"] == "register" {
-		req["joinKey"] = "test-join-key-test-join-key-test-join-key"
+		// A bot's control server sees the bot manager's requests, which
+		// carry the bot key (the manager has checked it already).
+		req["bot"] = map[string]any{"key": "dgwk_" + strings.Repeat("k", 43)}
 	}
 	body, _ := json.Marshal(req)
 	id := fmt.Sprint(corr.Add(1))

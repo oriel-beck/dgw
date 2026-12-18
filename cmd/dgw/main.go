@@ -4,6 +4,7 @@
 //	dgw all                       run every role in one process (standalone)
 //	dgw keygen [--own]            make a join key, its hash and a TOKEN_KEY
 //	dgw join-info                 print the bootstrap address and password for instances
+//	dgw bot-key [--app ID]        print a joined bot's key, for its instances
 //	dgw intents status|approve    show or approve a pending intent change
 //	dgw shards status|double      show the shards, or double their count
 //	dgw health                    exit 0 if the running dgw is ready (container health checks)
@@ -39,6 +40,7 @@ commands:
   all                     run the gateway in one process (standalone)
   keygen [--own]          make a join key (or hash your own, read from stdin) and a TOKEN_KEY
   join-info               print the bootstrap vhost, user and password bot instances connect with
+  bot-key [--app ID]      print a joined bot's key: instances register with it instead of the token
   intents status [--app ID]          show the intents and any change waiting for approval
   intents approve [--yes] [--app ID] approve the waiting change (shows its cost first);
                                      --app picks the bot when the state file has several
@@ -48,9 +50,10 @@ commands:
   version                 print the version
 
 Settings come from the environment. Required: JOIN_KEY_HASH and TOKEN_KEY
-(both from dgw keygen) and AMQP_URL. Bots join when an instance registers
+(both from dgw keygen) and AMQP_URL. A bot joins when an instance registers
 with the join key and the bot's token; dgw keeps the token sealed with
-TOKEN_KEY. Sessions are saved in SQLITE_PATH (default dgw.db).
+TOKEN_KEY and gives the bot a key, which its other instances register with
+instead of the token. Sessions are saved in SQLITE_PATH (default dgw.db).
 `
 
 func main() {
@@ -67,6 +70,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if len(args) > 0 && args[0] == "keygen" {
 		return runKeygen(args[1:], stdin, stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "bot-key" {
+		return runBotKey(args[1:], stdout, stderr)
 	}
 	if len(args) > 0 && args[0] == "join-info" {
 		return runJoinInfo(args[1:], stdout, stderr)

@@ -12,17 +12,18 @@ export interface QueueOptions {
   maxBytes?: number;
 }
 
-/** The bot's token: every request carries it, so dgw knows the bot. */
-export interface BotAuth {
-  token: string;
-}
+/**
+ * Which bot a request is for: its token (only to join: register and
+ * rotate_credentials, with the join key) or the bot key dgw gave it.
+ */
+export type BotAuth = { token: string; key?: never } | { key: string; token?: never };
 
 export interface RegisterRequest {
   type: 'register';
   v: number;
   bot: BotAuth;
-  /** The operator's join key (dgw keygen). */
-  joinKey: string;
+  /** The operator's join key (dgw keygen); required with bot.token. */
+  joinKey?: string;
   service: string;
   instanceId: string;
   intents: string[] | number;
@@ -87,6 +88,7 @@ export type RejectCode =
   | 'JOIN_KEY_INVALID'
   | 'JOIN_RATE_LIMITED'
   | 'BOT_TOKEN_INVALID'
+  | 'BOT_KEY_INVALID'
   | 'INSECURE_TRANSPORT'
   | 'UNAVAILABLE'
   | 'SHARD_NOT_CONNECTED'
@@ -128,6 +130,8 @@ export interface Reply {
   applicationId?: string;
   /** register and rotate_credentials: the bot's login (absent with ISOLATION=prefix). */
   broker?: BrokerLogin;
+  /** register and rotate_credentials: the bot key, for every later request instead of the token. */
+  botKey?: string;
 }
 
 /** Names under a namespace; mirrors broker.Names. */

@@ -47,16 +47,22 @@ func TestRequestSchema(t *testing.T) {
 		{`{"type":"register","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"},"joinKey":"k"}`, false},
 		{`{"type":"register","v":1,"service":"Bot.Name","instanceId":"i1","bot":{"token":"t"},"joinKey":"k","intents":[]}`, false},
 		{`{"type":"register","v":2,"service":"bot","instanceId":"i1","bot":{"token":"t"},"joinKey":"k","intents":[]}`, false},
-		{`{"type":"heartbeat","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"}}`, true},
+		{`{"type":"heartbeat","v":1,"service":"bot","instanceId":"i1","bot":{"key":"dgwk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}`, true},
 		{`{"type":"heartbeat","v":1,"service":"bot","instanceId":"i1"}`, false},
-		{`{"type":"unregister","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"},"removeService":true}`, true},
-		{`{"type":"unregister","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"},"removeBot":true}`, true},
+		{`{"type":"heartbeat","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"}}`, false},                                                          // the token only joins
+		{`{"type":"heartbeat","v":1,"service":"bot","instanceId":"i1","bot":{"key":"dgwk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","token":"t"}}`, false}, // both
+		{`{"type":"heartbeat","v":1,"service":"bot","instanceId":"i1","bot":{"key":"not-a-key"}}`, false},
+		{`{"type":"register","v":1,"service":"bot","instanceId":"i1","bot":{"key":"dgwk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},"intents":["GUILDS"]}`, true}, // later instances
+		{`{"type":"rotate_credentials","v":1,"service":"bot","instanceId":"i1","bot":{"key":"dgwk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},"joinKey":"k"}`, true},
+		{`{"type":"rotate_credentials","v":1,"service":"bot","instanceId":"i1","bot":{"key":"dgwk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}`, false},
+		{`{"type":"unregister","v":1,"service":"bot","instanceId":"i1","bot":{"key":"dgwk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},"removeService":true}`, true},
+		{`{"type":"unregister","v":1,"service":"bot","instanceId":"i1","bot":{"key":"dgwk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},"removeBot":true}`, true},
 		{`{"type":"rotate_credentials","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"},"joinKey":"k"}`, true},
 		{`{"type":"rotate_credentials","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"}}`, false},
-		{`{"type":"command","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"},"op":3,"d":{"status":"online","activities":[],"since":null,"afk":false}}`, true},
-		{`{"type":"command","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"},"op":8,"d":{"guild_id":"4194304","query":"","limit":0}}`, true},
-		{`{"type":"command","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"},"op":8,"d":{"guild_id":"4194304"}}`, false},
-		{`{"type":"command","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"},"op":2,"d":{}}`, false},
+		{`{"type":"command","v":1,"service":"bot","instanceId":"i1","bot":{"key":"dgwk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},"op":3,"d":{"status":"online","activities":[],"since":null,"afk":false}}`, true},
+		{`{"type":"command","v":1,"service":"bot","instanceId":"i1","bot":{"key":"dgwk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},"op":8,"d":{"guild_id":"4194304","query":"","limit":0}}`, true},
+		{`{"type":"command","v":1,"service":"bot","instanceId":"i1","bot":{"key":"dgwk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},"op":8,"d":{"guild_id":"4194304"}}`, false},
+		{`{"type":"command","v":1,"service":"bot","instanceId":"i1","bot":{"key":"dgwk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},"op":2,"d":{}}`, false},
 		{`{"type":"dance","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"}}`, false},
 	} {
 		v, _ := unmarshal(c.body)

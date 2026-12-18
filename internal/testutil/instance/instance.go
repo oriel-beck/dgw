@@ -1,7 +1,9 @@
 // Package instance is a bot instance's control connection for tests: it
-// connects to the bootstrap vhost like a real instance, and sends control
-// requests carrying the bot token (and the join key where needed),
-// checking requests and replies against spec/.
+// connects to the bootstrap vhost like a real instance and sends control
+// requests that identify the bot as a real client does: with the bot key
+// once it has one (from a register or rotate_credentials reply, or set
+// directly), otherwise with the token and the join key. Requests and
+// replies are checked against spec/.
 package instance
 
 import (
@@ -27,8 +29,10 @@ type Client struct {
 	replies <-chan amqp.Delivery
 	names   broker.Names
 	Token   string
-	Key     string
-	n       atomic.Int64
+	Key     string // the join key
+	// BotKey, once known, replaces Token in requests.
+	BotKey string
+	n      atomic.Int64
 }
 
 // BootstrapURL is rootURL (the operator's AMQP URL) with the bootstrap
@@ -94,18 +98,37 @@ func Dial(t testing.TB, connURL, watchURL, ns, token, key string) *Client {
 }
 
 // Do sends req (v, bot and joinKey are added when missing) and returns
-// the reply.
+// the reply. A botKey in the reply is used from then on.
 func (c *Client) Do(req map[string]any) control.Reply {
+	c.t.Helper()
+	return c.do(req, true)
+}
+
+// DoUnchecked is Do without checking the request against the spec, to
+// test what dgw does with requests the spec forbids.
+func (c *Client) DoUnchecked(req map[string]any) control.Reply {
+	c.t.Helper()
+	return c.do(req, false)
+}
+
+func (c *Client) do(req map[string]any, check bool) control.Reply {
 	c.t.Helper()
 	req["v"] = 1
 	if _, ok := req["bot"]; !ok {
-		req["bot"] = map[string]any{"token": c.Token}
+		if c.BotKey != "" {
+			req["bot"] = map[string]any{"key": c.BotKey}
+		} else {
+			req["bot"] = map[string]any{"token": c.Token}
+		}
 	}
-	if t := req["type"]; (t == "register" || t == "rotate_credentials") && req["joinKey"] == nil {
+	bot, _ := req["bot"].(map[string]any)
+	if t := req["type"]; (t == "rotate_credentials" || t == "register" && bot["token"] != nil) && req["joinKey"] == nil {
 		req["joinKey"] = c.Key
 	}
 	body, _ := json.Marshal(req)
-	spectest.Validate(c.t, "control/request.schema.json", body)
+	if check {
+		spectest.Validate(c.t, "control/request.schema.json", body)
+	}
 	id := fmt.Sprint(c.n.Add(1))
 	if err := c.ch.PublishWithContext(context.Background(), c.names.Control(), broker.ControlKey, false, false,
 		amqp.Publishing{ReplyTo: "amq.rabbitmq.reply-to", CorrelationId: id, Body: body}); err != nil {
@@ -121,6 +144,9 @@ func (c *Client) Do(req map[string]any) control.Reply {
 			spectest.Validate(c.t, "control/reply.schema.json", d.Body)
 			var rep control.Reply
 			_ = json.Unmarshal(d.Body, &rep)
+			if rep.BotKey != "" {
+				c.BotKey = rep.BotKey
+			}
 			return rep
 		case <-timeout:
 			c.t.Fatalf("no reply to %s", req["type"])

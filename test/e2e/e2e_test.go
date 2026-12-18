@@ -113,12 +113,14 @@ func (s *sink) ids(service, instance string) map[string]int {
 
 // env is a running dgw with the fake Discord.
 type env struct {
-	t    *testing.T
-	ns   string
-	key  string // the join key
-	srv  *fakediscord.Server
-	sink *sink
-	next atomic.Int64 // event IDs
+	t   *testing.T
+	ns  string
+	key string // the join key
+	// botKey is set once the bot joined; clients then use it.
+	botKey string
+	srv    *fakediscord.Server
+	sink   *sink
+	next   atomic.Int64 // event IDs
 }
 
 var nsCounter atomic.Int64
@@ -126,11 +128,15 @@ var nsCounter atomic.Int64
 const bootstrapPW = "e2e-bootstrap-password"
 
 // clientEnv is what a client process needs: the bootstrap URL, the
-// namespace, the bot token (as BOT_TOKEN and DISCORD_TOKEN) and the join
+// namespace, and the bot key (as BOT_KEY and DGW_BOT_KEY) once the bot
+// joined, else the bot token (as BOT_TOKEN and DISCORD_TOKEN) and the join
 // key.
 func (e *env) clientEnv() []string {
-	return []string{"AMQP_URL=" + inst.BootstrapURL(rabbit.URL, e.ns, bootstrapPW), "NAMESPACE=" + e.ns,
-		"BOT_TOKEN=" + e.srv.Token(), "DISCORD_TOKEN=" + e.srv.Token(), "JOIN_KEY=" + e.key}
+	env := []string{"AMQP_URL=" + inst.BootstrapURL(rabbit.URL, e.ns, bootstrapPW), "NAMESPACE=" + e.ns}
+	if e.botKey != "" {
+		return append(env, "BOT_KEY="+e.botKey, "DGW_BOT_KEY="+e.botKey)
+	}
+	return append(env, "BOT_TOKEN="+e.srv.Token(), "DISCORD_TOKEN="+e.srv.Token(), "JOIN_KEY="+e.key)
 }
 
 func startDGW(t *testing.T, intents ...string) *env {
@@ -220,9 +226,11 @@ func startBots(t *testing.T, fc fakediscord.Config, join bool, intents ...string
 	// would; that service is removed again.
 	c := inst.Dial(t, inst.BootstrapURL(rabbit.URL, e.ns, bootstrapPW), inst.VhostURL(rabbit.URL, gateway.BootstrapVhost(e.ns)),
 		e.ns, e.srv.Token(), key)
-	if r := c.Register("e2e-join", "join"); r.Status == control.StatusRejected {
+	r := c.Register("e2e-join", "join")
+	if r.Status == control.StatusRejected || r.BotKey == "" {
 		t.Fatalf("joining the bot: %+v", r)
 	}
+	e.botKey = r.BotKey
 	if r := c.Do(map[string]any{"type": "unregister", "service": "e2e-join", "instanceId": "join", "removeService": true}); r.Status == control.StatusRejected {
 		t.Fatalf("unregister: %+v", r)
 	}

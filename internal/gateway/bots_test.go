@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -297,17 +298,16 @@ func TestBotsJoin(t *testing.T) {
 		t.Fatalf("wrong secret: %d", code)
 	}
 
-	// Later requests carry the token; an unknown one must register.
+	// Later requests carry the bot key.
+	if !regexp.MustCompile(`^dgwk_[A-Za-z0-9_-]{43}$`).MatchString(ra.BotKey) || ra.BotKey == rb.BotKey {
+		t.Fatalf("bot keys %q %q", ra.BotKey, rb.BotKey)
+	}
 	if r := ca.Heartbeat("svc", "i1"); r.Status == control.StatusRejected {
 		t.Fatalf("heartbeat: %+v", r)
 	}
-	other := e.client("token-unknown")
-	if r := other.Heartbeat("svc", "i1"); r.Code != control.CodeUnknownInstance {
-		t.Fatalf("heartbeat with an unknown token: %+v", r)
-	}
 
 	// Nothing secret in the logs or the state file.
-	secrets := []string{a.Token(), b.Token(), e.key, ra.Broker.Password, rb.Broker.Password, bootstrapPW}
+	secrets := []string{a.Token(), b.Token(), e.key, ra.Broker.Password, rb.Broker.Password, bootstrapPW, ra.BotKey, rb.BotKey}
 	logs := e.logs.String()
 	files, _ := filepath.Glob(filepath.Join(filepath.Dir(e.db.Path()), "*"))
 	var saved []byte
@@ -407,6 +407,7 @@ func TestBotsLeave(t *testing.T) {
 	if r := ca.Register("svc", "i1", "GUILDS"); r.ApplicationID != "5021" {
 		t.Fatalf("%+v", r)
 	}
+	start := time.Now() // A's last request: from here A goes silent
 	rb := cb.Register("svc", "i1", "GUILDS")
 	waitFor(t, "both sessions", func() bool { return connected(a) == 1 && connected(b) == 1 })
 	// B keeps sending heartbeats; A goes silent.
@@ -422,10 +423,9 @@ func TestBotsLeave(t *testing.T) {
 		ss := srv.Sessions()
 		return !e.vhostExists(app) && len(ss) > 0 && !ss[0].Connected && !ss[0].Resumable
 	}
-	start := time.Now()
 	waitFor(t, "bot A to leave", func() bool { return gone(a, 5021) })
-	if took := time.Since(start); took < time.Second {
-		t.Fatalf("left after %v, before BOT_TTL", took)
+	if took := time.Since(start); took < 1500*time.Millisecond {
+		t.Fatalf("left %v after its last request, before BOT_TTL", took)
 	}
 	// The saved state goes last, so a crash halfway leaves the record to
 	// finish from.
@@ -442,7 +442,7 @@ func TestBotsLeave(t *testing.T) {
 	if users, _ := e.admin.Users(context.Background(), e.ns+"-5021"); len(users) != 0 {
 		t.Fatalf("users left behind: %v", users)
 	}
-	if r := ca.Heartbeat("svc", "i1"); r.Code != control.CodeUnknownInstance {
+	if r := ca.Heartbeat("svc", "i1"); r.Code != control.CodeBotKeyInvalid {
 		t.Fatalf("heartbeat after leaving: %+v", r)
 	}
 	if connected(b) != 1 || !e.vhostExists(5022) {
@@ -479,8 +479,9 @@ func TestBotsRedeploy(t *testing.T) {
 	if a.Stats().Identifies != before.Identifies {
 		t.Fatal("the restart logged in again")
 	}
-	// The instance carries on: same login, same queue.
-	ca = e.client(a.Token())
+	// The instance carries on: same bot key, login and queue.
+	ca = e.client("")
+	ca.BotKey = ra.BotKey
 	if r := ca.Heartbeat("svc", "i1"); r.Status == control.StatusRejected {
 		t.Fatalf("heartbeat after the restart: %+v", r)
 	}
@@ -546,10 +547,79 @@ func TestRevokedTokenStopsOneBot(t *testing.T) {
 	}
 	_ = rb
 	a.SetTokenValid(true)
-	if r := ca.Register("svc", "i1", "GUILDS"); r.Status == control.StatusRejected {
+	// The operator registers once with the (again) working token; the
+	// bot key stays the same, since the token did not change.
+	key := ca.BotKey
+	ca.BotKey = ""
+	if r := ca.Register("svc", "i1", "GUILDS"); r.Status == control.StatusRejected || r.BotKey != key {
 		t.Fatalf("register with the working token: %+v", r)
 	}
 	waitFor(t, "bot A back", func() bool { return connected(a) == 1 })
+}
+
+// The token only joins: later instances register with the bot key alone,
+// the token is refused on other requests, rotate_credentials renews the
+// key (the old one works for RotateGrace), and a new token replaces the
+// key at once.
+func TestBotKey(t *testing.T) {
+	a := fakeBot(5061, 1<<22)
+	defer a.Close()
+	e := newBotsEnv(t, func(c *BotsConfig) { c.RotateGrace = 1500 * time.Millisecond }, a)
+	e.run()
+	ca := e.client(a.Token())
+	k1 := ca.Register("svc", "i1", "GUILDS").BotKey
+	if k1 == "" {
+		t.Fatal("no bot key")
+	}
+
+	// A second instance with only the bot key: no token, no join key.
+	cb := e.client("")
+	cb.BotKey = k1
+	r := cb.Register("svc", "i2", "GUILDS")
+	if r.Status == control.StatusRejected || r.ApplicationID != "5061" || r.BotKey != k1 || r.Broker == nil || r.RestSecret == "" {
+		t.Fatalf("register with the bot key: %+v", r)
+	}
+	if r := cb.DoUnchecked(map[string]any{"type": "heartbeat", "service": "svc", "instanceId": "i2", "bot": map[string]any{"token": a.Token()}}); r.Code != control.CodeBadRequest {
+		t.Fatalf("heartbeat with the token: %+v", r)
+	}
+	if r := cb.DoUnchecked(map[string]any{"type": "heartbeat", "service": "svc", "instanceId": "i2", "bot": map[string]any{"token": a.Token(), "key": k1}}); r.Code != control.CodeBadRequest {
+		t.Fatalf("heartbeat with both: %+v", r)
+	}
+	unknown := e.client("")
+	unknown.BotKey = "dgwk_" + strings.Repeat("A", 43)
+	if r := unknown.Heartbeat("svc", "i2"); r.Code != control.CodeBotKeyInvalid {
+		t.Fatalf("unknown key: %+v", r)
+	}
+	if r := cb.Do(map[string]any{"type": "rotate_credentials", "service": "svc", "instanceId": "i2", "joinKey": "wrong-wrong-wrong-wrong-wrong-wrong"}); r.Code != control.CodeJoinKeyInvalid {
+		t.Fatalf("rotate without the join key: %+v", r)
+	}
+
+	// Rotate with the key: a new key; the old one works for RotateGrace.
+	r = cb.Do(map[string]any{"type": "rotate_credentials", "service": "svc", "instanceId": "i2"})
+	k2 := r.BotKey
+	if r.Status != control.StatusOK || k2 == "" || k2 == k1 {
+		t.Fatalf("rotate: %+v", r)
+	}
+	if r := ca.Heartbeat("svc", "i1"); r.Status == control.StatusRejected {
+		t.Fatalf("the old key within the grace: %+v", r)
+	}
+	waitFor(t, "the old key to expire", func() bool { return ca.Heartbeat("svc", "i1").Code == control.CodeBotKeyInvalid })
+	if r := cb.Heartbeat("svc", "i2"); r.Status == control.StatusRejected {
+		t.Fatalf("the new key: %+v", r)
+	}
+
+	// A reset token: registering with the new one replaces the key at once.
+	a.SetToken("token-5061-new")
+	cn := e.client("token-5061-new")
+	r = cn.Register("svc", "i3", "GUILDS")
+	k3 := r.BotKey
+	if r.Status == control.StatusRejected || k3 == "" || k3 == k2 {
+		t.Fatalf("register with the new token: %+v", r)
+	}
+	if r := cb.Heartbeat("svc", "i2"); r.Code != control.CodeBotKeyInvalid {
+		t.Fatalf("the key before the new token: %+v", r)
+	}
+	waitFor(t, "a session with the new token", func() bool { return connected(a) == 1 })
 }
 
 // With ISOLATION=prefix every bot shares AMQP_URL's vhost under its own

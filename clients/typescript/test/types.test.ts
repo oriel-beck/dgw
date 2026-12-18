@@ -44,6 +44,14 @@ test('rest uses the secret from the reply', () => {
   assert.equal(bot.rest, rest, 'one client while the target stays the same');
 });
 
+test('needs a bot key, or a token with the join key', () => {
+  assert.throws(() => new Bot({ amqpUrl: 'amqp://unused', service: 'svc', intents: [] }), /botKey, or token and joinKey/);
+  assert.throws(() => new Bot({ amqpUrl: 'amqp://unused', token: 't', service: 'svc', intents: [] }), /botKey, or token and joinKey/);
+  const k = new Bot({ amqpUrl: 'amqp://unused', botKey: 'dgwk_x', service: 'svc', intents: [] });
+  assert.equal(k.botKey, 'dgwk_x');
+  assert.equal(new Bot({ amqpUrl: 'amqp://unused', token: 't', joinKey: 'k', service: 'svc', intents: [] }).botKey, undefined);
+});
+
 test('cache refuses shared delivery without guild ordering', () => {
   assert.throws(
     () => new Bot({ amqpUrl: 'amqp://unused', token: 't', joinKey: 'k', service: 'svc', intents: [], cache: true, ordering: 'none' }),

@@ -334,10 +334,23 @@ func TestCleanRestart(t *testing.T) {
 		t.Errorf("%d repeats after a clean restart; want none", d)
 	}
 	k, _, _ := joinSettings(t)
-	for _, s := range []string{token, k, bootstrapPW, h.reg.Broker.Password} {
+	for _, s := range []string{token, k, bootstrapPW, h.reg.Broker.Password, h.reg.BotKey} {
 		if strings.Contains(h.out.String(), s) {
 			t.Fatalf("%q printed", s)
 		}
+	}
+
+	// dgw bot-key prints the key the register reply gave.
+	bk := exec.Command(h.bin, "bot-key")
+	bk.Env = h.env
+	out, err := bk.CombinedOutput()
+	if err != nil || h.reg.BotKey == "" || !strings.Contains(string(out), "  "+h.reg.BotKey+"\n") {
+		t.Fatalf("dgw bot-key: %v\n%s", err, out)
+	}
+	bk = exec.Command(h.bin, "bot-key", "--app", "999")
+	bk.Env = h.env
+	if out, err := bk.CombinedOutput(); err == nil || !strings.Contains(string(out), "no key yet") {
+		t.Fatalf("dgw bot-key for an unknown bot: %v\n%s", err, out)
 	}
 }
 

@@ -8,8 +8,7 @@ const env = process.env;
 const label = env.LABEL ?? 'instance';
 const bot = await connect({
   amqpUrl: env.AMQP_URL ?? '',
-  token: env.BOT_TOKEN ?? '',
-  joinKey: env.JOIN_KEY ?? '',
+  ...(env.BOT_KEY ? { botKey: env.BOT_KEY } : { token: env.BOT_TOKEN ?? '', joinKey: env.JOIN_KEY ?? '' }),
   namespace: env.NAMESPACE ?? 'dgw',
   service: env.SERVICE ?? '',
   intents: (env.INTENTS ?? '').split(',').filter(Boolean),
@@ -27,6 +26,7 @@ bot.on('*', async (data, meta) => {
 });
 bot.onError((err) => console.error(`${label}: ${err.message}`));
 console.log(`ready ${JSON.stringify(bot.queues)} ${bot.status}`);
+if (env.PRINT_BOT_KEY) console.log(`botkey ${bot.botKey}`);
 
 process.on('SIGTERM', () => {
   void bot.close().then(() => process.exit(0));
@@ -34,7 +34,7 @@ process.on('SIGTERM', () => {
 // SIGUSR2: rotate the bot's broker login and print "rotated <username>".
 process.on('SIGUSR2', () => {
   bot.rotateCredentials().then(
-    () => console.log(`rotated ${bot.lastReply?.broker?.username ?? ''}`),
+    () => console.log(`rotated ${bot.lastReply?.broker?.username ?? ''} ${bot.botKey}`),
     (err: Error) => console.log(`rotate failed ${err.message}`),
   );
 });
