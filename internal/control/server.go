@@ -82,6 +82,28 @@ type Config struct {
 	MinBackoff, MaxBackoff time.Duration
 	ConnectionName         string
 	Logger                 *slog.Logger
+
+	// Requests, if set, delivers the bot's requests instead of a control
+	// queue on AMQPURL: several bots share one control queue, and the bot
+	// manager passes each its own. Replies go to Inbound.Done; Send
+	// publishes the GUILD_MEMBERS_CHUNK messages that follow a command.
+	Requests <-chan Inbound
+	Send     func(ctx context.Context, replyTo, correlationID, typ string, body []byte) error
+	// Live, if set, is called with the number of live instances (every
+	// service) when control starts and whenever it changes.
+	Live func(n int)
+}
+
+// Inbound is one request passed by the bot manager.
+type Inbound struct {
+	Body                   []byte
+	ReplyTo, CorrelationID string
+	// Done gets the reply.
+	Done func(Reply)
+	// Leave, instead of a request, removes every service with its queues
+	// and the bot's exchanges (the bot leaves). Done gets a removed reply,
+	// or a rejected one if RabbitMQ failed.
+	Leave bool
 }
 
 // Server answers control requests. It keeps all state in one goroutine.
@@ -99,6 +121,7 @@ type Server struct {
 	appChecked time.Time
 	limiter    commandLimiter
 	chunks     *chunkRouter
+	lastLive   int
 }
 
 // New loads the saved services.
@@ -145,6 +168,9 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if cfg.BlockBackoffMax <= 0 {
 		cfg.BlockBackoffMax = time.Hour
 	}
+	if cfg.Requests != nil && cfg.Send == nil {
+		return nil, errors.New("control: Requests needs Send")
+	}
 	if cfg.Fleet != nil && cfg.Budget == nil {
 		return nil, errors.New("control: a Fleet needs a Budget")
 	}
@@ -166,7 +192,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	s := &Server{cfg: cfg, log: cfg.Logger.With("component", "control"), services: map[string]*service{}, now: time.Now,
+	s := &Server{cfg: cfg, log: cfg.Logger.With("component", "control"), services: map[string]*service{}, now: time.Now, lastLive: -1,
 		results: make(chan outcome, 1), limiter: commandLimiter{sent: map[int][]time.Time{}},
 		chunks: newChunkRouter(time.Now)}
 	saved, err := cfg.Store.LoadServices(ctx)
@@ -218,13 +244,6 @@ func (s *Server) Run(ctx context.Context) error {
 // serve runs one connection. healthy reports whether it got as far as
 // consuming requests.
 func (s *Server) serve(ctx context.Context) (healthy bool, err error) {
-	conn, err := amqp.DialConfig(s.cfg.AMQPURL, amqp.Config{
-		Properties: amqp.Table{"connection_name": s.cfg.ConnectionName},
-	})
-	if err != nil {
-		return false, err
-	}
-	defer conn.Close()
 	// The bot's own connection: its topology and status messages.
 	botConn, err := amqp.DialConfig(s.cfg.Bot.URL, amqp.Config{
 		Properties: amqp.Table{"connection_name": s.cfg.ConnectionName + " (bot)"},
@@ -240,21 +259,42 @@ func (s *Server) serve(ctx context.Context) (healthy bool, err error) {
 	if err := broker.DeclareExchanges(bch, s.cfg.Bot.Names, broker.BotExchanges(s.cfg.Bot.Names)...); err != nil {
 		return false, err
 	}
-	ch, err := conn.Channel()
-	if err != nil {
-		return false, err
-	}
-	if err := broker.DeclareExchanges(ch, s.cfg.Names, broker.ControlExchange(s.cfg.Names)); err != nil {
-		return false, err
-	}
-	q := s.cfg.Names.ControlQueue()
-	// Requests are answered within seconds or not at all; an old one is
-	// useless to the instance that sent it.
-	if _, err := ch.QueueDeclare(q, true, false, false, false, amqp.Table{"x-message-ttl": int64(30000)}); err != nil {
-		return false, err
-	}
-	if err := ch.QueueBind(q, broker.ControlKey, s.cfg.Names.Control(), false, nil); err != nil {
-		return false, err
+	// Requests: from the bot manager, or from a control queue of our own.
+	var (
+		reqs   <-chan amqp.Delivery
+		closed chan *amqp.Error
+		ch     *amqp.Channel
+	)
+	if s.cfg.Requests == nil {
+		conn, err := amqp.DialConfig(s.cfg.AMQPURL, amqp.Config{
+			Properties: amqp.Table{"connection_name": s.cfg.ConnectionName},
+		})
+		if err != nil {
+			return false, err
+		}
+		defer conn.Close()
+		if ch, err = conn.Channel(); err != nil {
+			return false, err
+		}
+		if err := broker.DeclareExchanges(ch, s.cfg.Names, broker.ControlExchange(s.cfg.Names)); err != nil {
+			return false, err
+		}
+		q := s.cfg.Names.ControlQueue()
+		// Requests are answered within seconds or not at all; an old one
+		// is useless to the instance that sent it.
+		if _, err := ch.QueueDeclare(q, true, false, false, false, amqp.Table{"x-message-ttl": int64(30000)}); err != nil {
+			return false, err
+		}
+		if err := ch.QueueBind(q, broker.ControlKey, s.cfg.Names.Control(), false, nil); err != nil {
+			return false, err
+		}
+		if err := ch.Qos(50, 0, false); err != nil {
+			return false, err
+		}
+		if reqs, err = ch.Consume(q, "", false, true, false, false, nil); err != nil {
+			return false, err
+		}
+		closed = conn.NotifyClose(make(chan *amqp.Error, 1))
 	}
 	s.topo = &topology{conn: botConn, names: s.cfg.Bot.Names, queueType: s.cfg.QueueType}
 	now := s.now()
@@ -270,18 +310,21 @@ func (s *Server) serve(ctx context.Context) (healthy bool, err error) {
 			}
 		}
 	}
-	if err := ch.Qos(50, 0, false); err != nil {
-		return false, err
-	}
-	reqs, err := ch.Consume(q, "", false, true, false, false, nil)
-	if err != nil {
-		return false, err
-	}
+	s.noteLive()
 	s.log.Info("control ready", "services", len(s.services))
 	tick := time.NewTicker(s.cfg.ExpiryInterval)
 	defer tick.Stop()
-	closed := conn.NotifyClose(make(chan *amqp.Error, 1))
 	botClosed := botConn.NotifyClose(make(chan *amqp.Error, 1))
+	send := func(replyTo, corr, typ string, body []byte) error {
+		pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if s.cfg.Send != nil {
+			return s.cfg.Send(pctx, replyTo, corr, typ, body)
+		}
+		return ch.PublishWithContext(pctx, "", replyTo, false, false, amqp.Publishing{
+			ContentType: "application/json", CorrelationId: corr, Type: typ, Body: body,
+		})
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -298,6 +341,7 @@ func (s *Server) serve(ctx context.Context) (healthy bool, err error) {
 			return true, e
 		case <-tick.C:
 			s.expire(ctx)
+			s.noteLive()
 			if s.intents.blocked != 0 && s.now().Sub(s.appChecked) >= s.cfg.AppRefresh {
 				if err := s.refreshApp(ctx); err != nil {
 					s.log.Warn("reading the application's privileged intents failed", "err", err)
@@ -307,14 +351,26 @@ func (s *Server) serve(ctx context.Context) (healthy bool, err error) {
 		case o := <-s.results:
 			s.finish(ctx, bch, o)
 		case c := <-s.chunks.out:
-			pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			err := ch.PublishWithContext(pctx, "", c.to.replyTo, false, false, amqp.Publishing{
-				ContentType: "application/json", CorrelationId: c.to.correlationID,
-				Type: "GUILD_MEMBERS_CHUNK", Body: c.data,
-			})
-			cancel()
-			if err != nil {
+			if err := send(c.to.replyTo, c.to.correlationID, "GUILD_MEMBERS_CHUNK", c.data); err != nil {
+				if s.cfg.Send != nil {
+					s.log.Warn("a member chunk was not sent", "err", err)
+					continue
+				}
 				return true, err
+			}
+		case in := <-s.cfg.Requests:
+			var reply Reply
+			if in.Leave {
+				reply = s.leave(ctx)
+			} else {
+				reply = s.handle(ctx, in.Body, in.ReplyTo, in.CorrelationID)
+				if s.cfg.Observe != nil {
+					s.cfg.Observe(in.Body, reply)
+				}
+			}
+			s.noteLive()
+			if in.Done != nil {
+				in.Done(reply)
 			}
 		case d, ok := <-reqs:
 			if !ok {
@@ -324,6 +380,7 @@ func (s *Server) serve(ctx context.Context) (healthy bool, err error) {
 			if s.cfg.Observe != nil {
 				s.cfg.Observe(d.Body, reply)
 			}
+			s.noteLive()
 			if d.ReplyTo != "" {
 				if err := s.reply(ctx, ch, d, reply); err != nil {
 					return true, err
@@ -332,6 +389,43 @@ func (s *Server) serve(ctx context.Context) (healthy bool, err error) {
 			_ = d.Ack(false)
 		}
 	}
+}
+
+// noteLive reports the number of live instances when it changed.
+func (s *Server) noteLive() {
+	if s.cfg.Live == nil {
+		return
+	}
+	n := 0
+	for _, sv := range s.services {
+		n += len(sv.Instances)
+	}
+	if n != s.lastLive {
+		s.lastLive = n
+		s.cfg.Live(n)
+	}
+}
+
+// leave removes every service and the bot's exchanges.
+func (s *Server) leave(ctx context.Context) Reply {
+	for _, sv := range s.services {
+		s.removeService(ctx, sv, "the bot leaves")
+		if s.services[sv.Name] != nil {
+			return Reject(CodeUnavailable, time.Second, "deleting service %s failed", sv.Name)
+		}
+	}
+	err := s.topo.do(func(ch *amqp.Channel) error {
+		for _, ex := range broker.BotExchanges(s.cfg.Bot.Names) {
+			if err := ch.ExchangeDelete(ex.Name, false, false); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return Reject(CodeUnavailable, time.Second, "deleting the bot's exchanges failed: %v", err)
+	}
+	return Reply{Status: StatusRemoved, Queues: []string{}, Partitions: []int{}, MissingIntents: []string{}, BlockedIntents: []string{}}
 }
 
 func (s *Server) reply(ctx context.Context, ch *amqp.Channel, d amqp.Delivery, r Reply) error {

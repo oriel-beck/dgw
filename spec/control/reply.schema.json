@@ -7,14 +7,15 @@
   "required": ["status", "queues", "partitions", "missingIntents", "blockedIntents"],
   "properties": {
     "status": {
-      "description": "register and heartbeat: active (every intent is on), pending (dgw is turning intents on; consume now, missingIntents arrive later), approval_needed (an operator must approve the intents first: dgw intents approve). unregister: removed. command: ok. Any request: rejected, with code and message.",
+      "description": "register and heartbeat: active (every intent is on), pending (dgw is turning intents on; consume now, missingIntents arrive later), approval_needed (an operator must approve the intents first: dgw intents approve). unregister: removed. command and rotate_credentials: ok. Any request: rejected, with code and message.",
       "enum": ["active", "pending", "approval_needed", "rejected", "removed", "ok"]
     },
     "code": {
       "description": "With status rejected. See errors.json (where: control).",
       "enum": [
         "BAD_REQUEST", "UNSUPPORTED_VERSION", "INTENT_NOT_ALLOWED", "EVENT_NOT_COVERED",
-        "QUEUE_CONFIG_CONFLICT", "UNKNOWN_INSTANCE", "RATE_LIMITED", "SHARD_NOT_CONNECTED"
+        "QUEUE_CONFIG_CONFLICT", "UNKNOWN_INSTANCE", "RATE_LIMITED", "SHARD_NOT_CONNECTED",
+        "JOIN_KEY_INVALID", "JOIN_RATE_LIMITED", "BOT_TOKEN_INVALID", "INSECURE_TRANSPORT", "UNAVAILABLE"
       ]
     },
     "message": { "description": "Human-readable detail. Not stable: match on code.", "type": "string" },
@@ -35,14 +36,21 @@
     "shardsReady": { "description": "Connected shards of all, e.g. \"3/4\".", "type": "string", "pattern": "^[0-9]+/[0-9]+$" },
     "heartbeatSeconds": { "description": "How often to send heartbeat.", "type": "integer", "minimum": 1 },
     "restUrl": { "description": "The REST proxy's base URL, ending in /api/v10 (http.openapi.json).", "type": "string" },
-    "restSecret": { "description": "The REST proxy secret, sent only when dgw generated it. Send \"Authorization: Bot <restSecret>\".", "type": "string" },
+    "restSecret": { "description": "The bot's REST proxy secret. Send \"Authorization: Bot <restSecret>\" to restUrl and the /dgw/v1 endpoints; it reaches only this bot.", "type": "string" },
+    "applicationId": { "description": "register and rotate_credentials: the bot's application ID.", "type": "string", "pattern": "^[0-9]{1,20}$" },
+    "broker": {
+      "description": "register and rotate_credentials: the bot's own RabbitMQ login. Connect to the same broker with it, in this vhost, and consume the queues there; keep the bootstrap connection for control requests. Absent with ISOLATION=prefix (keep using the current connection). The user may only consume (read ^{ns}\\.q\\..*).",
+      "type": "object",
+      "required": ["vhost", "username", "password"],
+      "properties": { "vhost": { "type": "string" }, "username": { "type": "string" }, "password": { "type": "string" } }
+    },
     "nonce": { "description": "Opcode 8 commands: the nonce dgw gave the request. Its GUILD_MEMBERS_CHUNK events follow on the reply queue.", "type": "string", "pattern": "^dgw[0-9a-f]{24}$" },
-    "retryAfterMs": { "description": "With RATE_LIMITED: when to retry.", "type": "integer", "minimum": 0 },
+    "retryAfterMs": { "description": "With RATE_LIMITED, JOIN_RATE_LIMITED and UNAVAILABLE: when to retry.", "type": "integer", "minimum": 0 },
     "supportedVersions": { "description": "With UNSUPPORTED_VERSION: the versions dgw accepts.", "type": "array", "items": { "type": "integer" } }
   },
   "allOf": [
     { "if": { "properties": { "status": { "const": "rejected" } } }, "then": { "required": ["code", "message"] } },
     { "if": { "properties": { "code": { "const": "UNSUPPORTED_VERSION" } }, "required": ["code"] }, "then": { "required": ["supportedVersions"] } },
-    { "if": { "properties": { "code": { "const": "RATE_LIMITED" } }, "required": ["code"] }, "then": { "required": ["retryAfterMs"] } }
+    { "if": { "properties": { "code": { "enum": ["RATE_LIMITED", "JOIN_RATE_LIMITED", "UNAVAILABLE"] } }, "required": ["code"] }, "then": { "required": ["retryAfterMs"] } }
   ]
 }

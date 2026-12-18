@@ -29,6 +29,9 @@ const (
 	TypeUnregister = "unregister"
 	// TypeCommand sends a gateway command (opcode 3 or 8).
 	TypeCommand = "command"
+	// TypeRotateCredentials sets a new password for the bot's RabbitMQ
+	// user (answered by the bot manager, not by a bot's control server).
+	TypeRotateCredentials = "rotate_credentials"
 )
 
 // Reply statuses.
@@ -60,6 +63,20 @@ const (
 	// CodeUnsupportedVersion: "v" is not in SupportedVersions, listed in
 	// the reply's supportedVersions.
 	CodeUnsupportedVersion = "UNSUPPORTED_VERSION"
+	// CodeJoinKeyInvalid: register or rotate_credentials without the
+	// correct join key.
+	CodeJoinKeyInvalid = "JOIN_KEY_INVALID"
+	// CodeJoinRateLimited: too many wrong join keys from this reply
+	// address; retry after retryAfterMs.
+	CodeJoinRateLimited = "JOIN_RATE_LIMITED"
+	// CodeBotTokenInvalid: Discord rejected the bot token.
+	CodeBotTokenInvalid = "BOT_TOKEN_INVALID"
+	// CodeInsecureTransport: tokens and join keys are refused over this
+	// broker connection (plain AMQP to a public address).
+	CodeInsecureTransport = "INSECURE_TRANSPORT"
+	// CodeUnavailable: dgw cannot answer for this bot right now (it is
+	// being set up, restarting or leaving); retry after retryAfterMs.
+	CodeUnavailable = "UNAVAILABLE"
 )
 
 // Modes and orderings.
@@ -86,9 +103,31 @@ type Request struct {
 	Partitions    int             `json:"partitions,omitempty"`
 	Queue         *QueueOptions   `json:"queue,omitempty"`
 	RemoveService bool            `json:"removeService,omitempty"`
+	// RemoveBot (unregister) makes the bot leave at once.
+	RemoveBot bool `json:"removeBot,omitempty"`
+	// Bot carries the bot token: every request has it. JoinKey is needed
+	// by register and rotate_credentials. Neither is ever logged.
+	Bot     *BotAuth `json:"bot,omitempty"`
+	JoinKey string   `json:"joinKey,omitempty"`
 	// Op and D are a command's opcode and payload.
 	Op int             `json:"op,omitempty"`
 	D  json.RawMessage `json:"d,omitempty"`
+}
+
+// BotAuth identifies the bot.
+type BotAuth struct {
+	Token string `json:"token"`
+}
+
+// LogValue keeps the token out of logs.
+func (b *BotAuth) LogValue() string { return "[hidden]" }
+
+// BrokerLogin is the bot's own RabbitMQ login, in a register or
+// rotate_credentials reply.
+type BrokerLogin struct {
+	Vhost    string `json:"vhost"`
+	Username string `json:"username"`
+	Password string `json:"password"`
 }
 
 // QueueOptions change a service's queue limits.
@@ -128,6 +167,18 @@ type Reply struct {
 	RetryAfterMs int64 `json:"retryAfterMs,omitempty"`
 	// SupportedVersions comes with UNSUPPORTED_VERSION.
 	SupportedVersions []int `json:"supportedVersions,omitempty"`
+	// ApplicationID and Broker come with register and rotate_credentials
+	// replies from the bot manager. Broker is absent with ISOLATION=prefix:
+	// the instance keeps using its connection.
+	ApplicationID string       `json:"applicationId,omitempty"`
+	Broker        *BrokerLogin `json:"broker,omitempty"`
+}
+
+// Reject returns a rejected reply.
+func Reject(code string, retryAfter time.Duration, format string, args ...any) Reply {
+	r := reject(code, format, args...)
+	r.retryAfter = retryAfter
+	return r.reply()
 }
 
 // rejection is a request control refuses.

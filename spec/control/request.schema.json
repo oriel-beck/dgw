@@ -2,11 +2,21 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/oriel-beck/dgw/spec/control/request.schema.json",
   "title": "Control request",
-  "description": "A message an instance publishes to the control exchange with routing key \"request\", reply_to \"amq.rabbitmq.reply-to\" and a correlation_id. dgw answers on the reply queue with a reply (reply.schema.json) carrying the same correlation_id. Unknown fields are ignored, so later minor versions can add some.",
+  "description": "A message an instance publishes to the control exchange with routing key \"request\", reply_to \"amq.rabbitmq.reply-to\" and a correlation_id. dgw answers on the reply queue with a reply (reply.schema.json) carrying the same correlation_id. Unknown fields are ignored, so later minor versions can add some. With per-bot vhosts (the default) the control exchange is in the bootstrap vhost (amqp.json bootstrap), reached with the bootstrap user; with ISOLATION=prefix it is in AMQP_URL's vhost. Every request carries the bot token, and dgw refuses requests carrying a token or join key over plain AMQP to a public address (INSECURE_TRANSPORT).",
   "type": "object",
-  "required": ["type", "v", "service", "instanceId"],
+  "required": ["type", "v", "service", "instanceId", "bot"],
   "properties": {
-    "type": { "enum": ["register", "heartbeat", "unregister", "command"] },
+    "type": { "enum": ["register", "heartbeat", "unregister", "command", "rotate_credentials"] },
+    "bot": {
+      "description": "The bot's token, on every request: it says which bot the request is for and proves the instance holds the token. dgw compares it with the token the bot joined with (no Discord call, except on register and rotate_credentials). A heartbeat, unregister or command with a token dgw does not know gets UNKNOWN_INSTANCE (register again); one whose token Discord rejected gets BOT_TOKEN_INVALID. Never logged or stored in plain text.",
+      "type": "object",
+      "required": ["token"],
+      "properties": { "token": { "type": "string", "minLength": 1 } }
+    },
+    "joinKey": {
+      "description": "The join key from the operator (register and rotate_credentials). Wrong keys get JOIN_KEY_INVALID; 5 wrong keys a minute from one reply address get JOIN_RATE_LIMITED for a minute. Never logged.",
+      "type": "string", "minLength": 1
+    },
     "v": {
       "description": "Protocol version. dgw accepts the current major version and the previous one; others get UNSUPPORTED_VERSION.",
       "type": "integer",
@@ -27,13 +37,14 @@
     { "$ref": "#/$defs/register" },
     { "$ref": "#/$defs/heartbeat" },
     { "$ref": "#/$defs/unregister" },
-    { "$ref": "#/$defs/command" }
+    { "$ref": "#/$defs/command" },
+    { "$ref": "#/$defs/rotate_credentials" }
   ],
   "$defs": {
     "register": {
-      "description": "Join or update a service. The reply says which queues to consume. Send it again after any reconnect, and whenever a heartbeat gets UNKNOWN_INSTANCE.",
+      "description": "Join or update a service. The reply says which queues to consume. Send it again after any reconnect, and whenever a heartbeat gets UNKNOWN_INSTANCE. dgw checks the join key and the token (GET /applications/@me); a bot it does not run yet joins: dgw creates its vhost and RabbitMQ user, saves the token encrypted and starts its shards. The reply adds applicationId, the bot's RabbitMQ login (broker) and restSecret; consume the queues through that login, in the bot's vhost. A token Discord rejects gets BOT_TOKEN_INVALID.",
       "type": "object",
-      "required": ["intents"],
+      "required": ["intents", "joinKey"],
       "properties": {
         "type": { "const": "register" },
         "intents": {
@@ -81,8 +92,15 @@
       "type": "object",
       "properties": {
         "type": { "const": "unregister" },
-        "removeService": { "type": "boolean" }
+        "removeService": { "type": "boolean" },
+        "removeBot": { "description": "The bot leaves at once: its sessions close and its token, state, queues, vhost and RabbitMQ user are deleted. Without it, a bot leaves once it has had no live instance for BOT_TTL (24 hours by default).", "type": "boolean" }
       }
+    },
+    "rotate_credentials": {
+      "description": "Set a new password for the bot's RabbitMQ user, e.g. after a leak. The reply carries the new login (broker); the old login stops working 10 minutes later, so other instances can switch. Needs the join key and checks the token like register.",
+      "type": "object",
+      "required": ["joinKey"],
+      "properties": { "type": { "const": "rotate_credentials" } }
     },
     "command": {
       "description": "Send a Gateway command. Each shard accepts 60 commands a minute (RATE_LIMITED beyond that).",

@@ -103,6 +103,13 @@ func (h *harness) do(req map[string]any) Reply {
 	if _, ok := req["v"]; !ok {
 		req["v"] = 1
 	}
+	// The bot manager checks these; a bot's control server ignores them.
+	if _, ok := req["bot"]; !ok {
+		req["bot"] = map[string]any{"token": "test-token"}
+	}
+	if _, ok := req["joinKey"]; !ok && req["type"] == "register" {
+		req["joinKey"] = "test-join-key-test-join-key-test-join-key"
+	}
 	body, _ := json.Marshal(req)
 	id := fmt.Sprint(corr.Add(1))
 	err := h.ch.PublishWithContext(context.Background(), h.names.Control(), broker.ControlKey, false, false,

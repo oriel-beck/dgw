@@ -40,18 +40,24 @@ func TestRequestSchema(t *testing.T) {
 		body string
 		ok   bool
 	}{
-		{`{"type":"register","v":1,"service":"bot","instanceId":"i1","intents":["GUILDS"]}`, true},
-		{`{"type":"register","v":1,"service":"bot","instanceId":"i1","intents":513,"events":["MESSAGE_CREATE"],"mode":"shared","ordering":"guild","partitions":4,"queue":{"messageTtlSeconds":60}}`, true},
-		{`{"type":"register","v":1,"service":"bot","instanceId":"i1"}`, false},
-		{`{"type":"register","v":1,"service":"Bot.Name","instanceId":"i1","intents":[]}`, false},
-		{`{"type":"register","v":2,"service":"bot","instanceId":"i1","intents":[]}`, false},
-		{`{"type":"heartbeat","v":1,"service":"bot","instanceId":"i1"}`, true},
-		{`{"type":"unregister","v":1,"service":"bot","instanceId":"i1","removeService":true}`, true},
-		{`{"type":"command","v":1,"service":"bot","instanceId":"i1","op":3,"d":{"status":"online","activities":[],"since":null,"afk":false}}`, true},
-		{`{"type":"command","v":1,"service":"bot","instanceId":"i1","op":8,"d":{"guild_id":"4194304","query":"","limit":0}}`, true},
-		{`{"type":"command","v":1,"service":"bot","instanceId":"i1","op":8,"d":{"guild_id":"4194304"}}`, false},
-		{`{"type":"command","v":1,"service":"bot","instanceId":"i1","op":2,"d":{}}`, false},
-		{`{"type":"dance","v":1,"service":"bot","instanceId":"i1"}`, false},
+		{`{"type":"register","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"},"joinKey":"k","intents":["GUILDS"]}`, true},
+		{`{"type":"register","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"},"joinKey":"k","intents":513,"events":["MESSAGE_CREATE"],"mode":"shared","ordering":"guild","partitions":4,"queue":{"messageTtlSeconds":60}}`, true},
+		{`{"type":"register","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"},"intents":["GUILDS"]}`, false}, // no join key
+		{`{"type":"register","v":1,"service":"bot","instanceId":"i1","joinKey":"k","intents":["GUILDS"]}`, false},       // no token
+		{`{"type":"register","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"},"joinKey":"k"}`, false},
+		{`{"type":"register","v":1,"service":"Bot.Name","instanceId":"i1","bot":{"token":"t"},"joinKey":"k","intents":[]}`, false},
+		{`{"type":"register","v":2,"service":"bot","instanceId":"i1","bot":{"token":"t"},"joinKey":"k","intents":[]}`, false},
+		{`{"type":"heartbeat","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"}}`, true},
+		{`{"type":"heartbeat","v":1,"service":"bot","instanceId":"i1"}`, false},
+		{`{"type":"unregister","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"},"removeService":true}`, true},
+		{`{"type":"unregister","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"},"removeBot":true}`, true},
+		{`{"type":"rotate_credentials","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"},"joinKey":"k"}`, true},
+		{`{"type":"rotate_credentials","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"}}`, false},
+		{`{"type":"command","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"},"op":3,"d":{"status":"online","activities":[],"since":null,"afk":false}}`, true},
+		{`{"type":"command","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"},"op":8,"d":{"guild_id":"4194304","query":"","limit":0}}`, true},
+		{`{"type":"command","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"},"op":8,"d":{"guild_id":"4194304"}}`, false},
+		{`{"type":"command","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"},"op":2,"d":{}}`, false},
+		{`{"type":"dance","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"}}`, false},
 	} {
 		v, _ := unmarshal(c.body)
 		if err := s.Validate(v); (err == nil) != c.ok {
