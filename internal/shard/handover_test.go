@@ -202,7 +202,7 @@ func handoverRun(t *testing.T, seed uint64, rate int) (dups, checked int) {
 		Session: func(c *session.Config) { c.MinBackoff = 10 * time.Millisecond },
 		// The plan's windows scaled down 10x, so a run takes seconds.
 		BurstTimeout: 1500 * time.Millisecond, BufferWindow: time.Second,
-		FingerprintWindow: 2 * time.Second, CompareWindow: time.Second,
+		FingerprintWindow: 2 * time.Second, CompareWindow: time.Second, ContentHold: 200 * time.Millisecond,
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	runDone := make(chan struct{})
@@ -229,25 +229,40 @@ func handoverRun(t *testing.T, seed uint64, rate int) (dups, checked int) {
 		t.Fatalf("seed %d: intents %d, want %d", seed, sh.Intents(), to)
 	}
 	got := map[string]int{}
+	noContent := map[string]bool{}
 	creates := 0
 	for _, m := range pub.snapshot() {
 		if m.Publishing.Type == "GUILD_CREATE" {
 			creates++
 			continue
 		}
-		got[eventKey(m.Publishing.Type, m.Publishing.Body)]++
+		k := eventKey(m.Publishing.Type, m.Publishing.Body)
+		got[k]++
+		var msg struct {
+			Content *string `json:"content"`
+		}
+		if contentEvent(m.Publishing.Type) && json.Unmarshal(m.Publishing.Body, &msg) == nil && msg.Content != nil && *msg.Content == "" {
+			noContent[k] = true
+		}
 	}
 	// Neither session's burst is published.
 	if creates != 0 {
 		t.Errorf("seed %d: %d GUILD_CREATE published, want 0", seed, creates)
 	}
 	want := map[string]int{}
+	// With MESSAGE_CONTENT added and nothing dropped, messages sent after
+	// the switch carry their content: the new session's copy is published,
+	// not the old session's.
+	hold := to&from == from
 	tr.mu.Lock()
 	for _, s := range tr.sent {
 		inOld, inNew := spec.Allowed(s.name, s.scope, from), spec.Allowed(s.name, s.scope, to)
 		if (inOld && inNew) || (inNew && s.at.After(switched)) {
 			want[s.key]++
 			checked++
+		}
+		if hold && s.at.After(switched) && noContent[s.key] {
+			t.Errorf("seed %d: %s sent after the switch was published without content", seed, s.key)
 		}
 	}
 	tr.mu.Unlock()
@@ -399,5 +414,67 @@ func TestHandoverFailureKeepsOld(t *testing.T) {
 			}
 			t.Logf("%d events, all published once", n)
 		})
+	}
+}
+
+// A held message whose copy the new session delivers too late is published
+// anyway, once, and the old session closes after the held ones are out.
+func TestContentHoldReleased(t *testing.T) {
+	var logins atomic.Int32
+	lat := []time.Duration{0, 400 * time.Millisecond}
+	srv := fakediscord.New(fakediscord.Config{IdentifyInterval: time.Millisecond, Guilds: []fakediscord.Guild{{ID: 1 << 22}},
+		Latency: func(string, int) time.Duration { return lat[min(int(logins.Add(1))-1, 1)] }})
+	defer srv.Close()
+	from := mustIntents("GUILDS", "GUILD_MESSAGES")
+	pub := &counting{}
+	closed := make(chan struct{})
+	sh := New(Config{
+		Token: srv.Token(), GatewayURL: srv.GatewayURL(), Intents: from,
+		Names: broker.Names{Namespace: "dgw"}, Publisher: pub,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Session:      func(c *session.Config) { c.MinBackoff = 10 * time.Millisecond },
+		BurstTimeout: 1500 * time.Millisecond, BufferWindow: time.Second,
+		FingerprintWindow: 2 * time.Second, CompareWindow: 1500 * time.Millisecond, ContentHold: 100 * time.Millisecond,
+		OnHandover: func(s HandoverStep) {
+			if s == StepClosed {
+				close(closed)
+			}
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() { _ = sh.Run(ctx); close(runDone) }()
+	defer func() { cancel(); <-runDone }()
+	waitFor(t, sh.Connected)
+	if err := sh.Handover(context.Background(), from|mustIntents("MESSAGE_CONTENT")); err != nil {
+		t.Fatal(err)
+	}
+	const n = 20
+	for i := range n {
+		srv.Dispatch(fakediscord.Event{Name: "MESSAGE_CREATE", GuildID: 1 << 22, Data: map[string]any{
+			"id": strconv.Itoa(1000 + i), "guild_id": strconv.Itoa(1 << 22), "channel_id": "5", "content": "hi"}})
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("old session not closed")
+	}
+	pub.settle(200 * time.Millisecond)
+	got := map[string]int{}
+	for _, m := range pub.snapshot() {
+		if m.Publishing.Type == "MESSAGE_CREATE" {
+			var msg struct{ ID, Content string }
+			_ = json.Unmarshal(m.Publishing.Body, &msg)
+			got[msg.ID]++
+			if msg.Content != "" {
+				t.Errorf("message %s published with content: the new session's copy should have been too late", msg.ID)
+			}
+		}
+	}
+	for i := range n {
+		if id := strconv.Itoa(1000 + i); got[id] != 1 {
+			t.Errorf("message %s published %d times, want 1", id, got[id])
+		}
 	}
 }

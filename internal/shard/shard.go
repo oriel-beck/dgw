@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,11 +62,13 @@ type Config struct {
 	Logger  *slog.Logger
 
 	// Handover timings. Defaults: BurstTimeout 15s, BufferWindow 10s,
-	// FingerprintWindow 20s, CompareWindow 10s (see Handover).
+	// FingerprintWindow 20s, CompareWindow 10s, ContentHold 2s (see
+	// Handover and compare).
 	BurstTimeout      time.Duration
 	BufferWindow      time.Duration
 	FingerprintWindow time.Duration
 	CompareWindow     time.Duration
+	ContentHold       time.Duration
 	// OnHandover, if set, is called at each handover step, on the goroutine
 	// doing it (tests use it to crash at a chosen step).
 	OnHandover func(HandoverStep)
@@ -186,9 +189,27 @@ type buffered struct {
 // events with identical payloads (a reaction removed twice): a one-way
 // match could pair the new session's copy with an older one it never got,
 // while the old session's copy arrives after the switch.
+//
+// When the handover adds MESSAGE_CONTENT (and drops no intent), the old
+// session's messages lack the content the new session's copies carry. A
+// message the old session gets first is then held for ContentHold: if the
+// new session's copy comes in that time, that one is published instead;
+// otherwise the held one is, late. The comparison ends once nothing is
+// held.
 type compare struct {
 	old, new *line
 	o, n     map[string]int
+	hold     bool
+	held     map[string][]*held
+	closing  bool // CompareWindow is over: the old session's events are skipped
+}
+
+// held is a message of the old session waiting for the new session's copy.
+type held struct {
+	ev    session.Event
+	epoch int64
+	done  func()
+	timer *time.Timer
 }
 
 // New creates a shard.
@@ -208,6 +229,7 @@ func New(cfg Config) *Shard {
 	}{
 		{&cfg.BurstTimeout, 15 * time.Second}, {&cfg.BufferWindow, 10 * time.Second},
 		{&cfg.FingerprintWindow, 20 * time.Second}, {&cfg.CompareWindow, 10 * time.Second},
+		{&cfg.ContentHold, 2 * time.Second},
 	} {
 		if *d.v <= 0 {
 			*d.v = d.def
@@ -509,11 +531,37 @@ func (sh *Shard) publish(l *line, ev session.Event) {
 	c := sh.cmp
 	var fp string
 	switch {
+	case c != nil && l == c.old && c.closing:
+		// The comparison is over; it only waits for held messages.
+		sh.mu.Unlock()
+		t.skip(ev.Seq)
+		return
 	case c != nil && (l == c.old || l == c.new):
 		fp = fingerprint(ev.Name, ev.Data)
+		if l == c.new {
+			if hs := c.held[fp]; len(hs) > 0 {
+				// The held copy without content is replaced by this one.
+				h := hs[0]
+				if c.held[fp] = hs[1:]; len(c.held[fp]) == 0 {
+					delete(c.held, fp)
+				}
+				h.timer.Stop()
+				c.o[fp]++
+				c.n[fp]++
+				defer h.done()
+				break
+			}
+		}
 		mine, other := c.n, c.o
 		if l == c.old {
 			mine, other = c.o, c.n
+		}
+		if l == c.old && mine[fp] >= other[fp] && c.hold && contentEvent(ev.Name) {
+			h := &held{ev: ev, epoch: l.epoch, done: t.add(ev.Seq)}
+			c.held[fp] = append(c.held[fp], h)
+			h.timer = time.AfterFunc(sh.cfg.ContentHold, func() { sh.release(c, fp, h) })
+			sh.mu.Unlock()
+			return
 		}
 		if mine[fp]++; mine[fp] <= other[fp] {
 			sh.mu.Unlock()
@@ -556,6 +604,32 @@ func (sh *Shard) publish(l *line, ev session.Event) {
 	sh.apply(ev, epoch)
 	sh.send(msg, ev)
 }
+
+// release publishes a held message whose copy the new session did not
+// deliver in time.
+func (sh *Shard) release(c *compare, fp string, h *held) {
+	sh.mu.Lock()
+	hs := c.held[fp]
+	i := slices.Index(hs, h)
+	if i < 0 {
+		sh.mu.Unlock() // replaced meanwhile
+		return
+	}
+	if c.held[fp] = slices.Delete(hs, i, i+1); len(c.held[fp]) == 0 {
+		delete(c.held, fp)
+	}
+	c.o[fp]++
+	msg := sh.message(h.ev, h.epoch)
+	msg.Confirmed = h.done
+	sh.mu.Unlock()
+	sh.log.Debug("handover: published a held message without the new session's copy", "event", h.ev.Name, "seq", h.ev.Seq)
+	sh.apply(h.ev, h.epoch)
+	sh.send(msg, h.ev)
+}
+
+// contentEvent reports whether an event's payload depends on
+// MESSAGE_CONTENT.
+func contentEvent(name string) bool { return name == "MESSAGE_CREATE" || name == "MESSAGE_UPDATE" }
 
 // apply gives an event to the guild cache.
 func (sh *Shard) apply(ev session.Event, epoch int64) {
@@ -663,7 +737,8 @@ func (sh *Shard) switchOver(ho *handover, why string) {
 	sh.ho = nil
 	old, l := sh.cur, ho.cand
 	sh.cur = l
-	c := &compare{old: old, new: l, o: map[string]int{}, n: map[string]int{}}
+	c := &compare{old: old, new: l, o: map[string]int{}, n: map[string]int{}, held: map[string][]*held{},
+		hold: l.intents&messageContentIntent != 0 && old.intents&messageContentIntent == 0 && l.intents&old.intents == old.intents}
 	for _, e := range ho.old.order[anchor(ho.old.order, ho.buf):] {
 		c.o[e.fp]++
 	}
@@ -698,8 +773,16 @@ func (sh *Shard) switchOver(ho *handover, why string) {
 	sh.step(StepSaved)
 	sh.log.Info("handover: switched", "why", why, "intents", ho.intents, "buffered_published", len(pub),
 		"buffered_dropped", dropped, "burst_skipped", ho.skipped)
-	time.AfterFunc(sh.cfg.CompareWindow, func() {
+	var end func()
+	end = func() {
 		sh.mu.Lock()
+		c.closing = true
+		if len(c.held) > 0 {
+			// Wait for the held messages to be replaced or released.
+			sh.mu.Unlock()
+			time.AfterFunc(sh.cfg.ContentHold, end)
+			return
+		}
 		if sh.cmp == c {
 			sh.cmp = nil
 		}
@@ -707,7 +790,8 @@ func (sh *Shard) switchOver(ho *handover, why string) {
 		old.sess.Close(1000)
 		sh.step(StepClosed)
 		sh.log.Info("handover done: old session closed")
-	})
+	}
+	time.AfterFunc(sh.cfg.CompareWindow, end)
 	ho.finish(nil)
 }
 
@@ -822,7 +906,10 @@ func (sh *Shard) onReady(l *line, ev session.Event) {
 }
 
 // guildsIntent is GUILDS: without it there is no GUILD_CREATE burst.
-const guildsIntent = 1 << 0
+const (
+	guildsIntent         = 1 << 0
+	messageContentIntent = 1 << 15
+)
 
 // onState runs on the session's read loop and must not block.
 func (sh *Shard) onState(l *line, st session.State) {

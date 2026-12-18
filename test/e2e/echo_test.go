@@ -44,8 +44,9 @@ func TestEchoBot(t *testing.T) {
 		t.Fatalf("echo bot did not start; stderr:\n%s", stderr.String())
 	}
 	// It asked for MESSAGE_CONTENT: wait until the handover is over, i.e.
-	// the only connected session has it. Before that, the old session may
-	// publish a message first, without its content.
+	// the only connected session has it. Until the switch, the old session
+	// publishes messages without their content (after it, they are held
+	// for the new session's copy), and the switch is not visible here.
 	waitFor(t, "the echo bot's intents", func() bool {
 		ss := e.srv.Sessions()
 		n, content := 0, false
