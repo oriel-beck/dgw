@@ -35,6 +35,14 @@ func (s *Session) connect() (healthy bool, err error) {
 	s.mu.Unlock()
 	resuming := rs.SessionID != ""
 
+	if s.cfg.WaitConnect != nil {
+		if err := s.cfg.WaitConnect(ctx); err != nil {
+			if s.stopping() {
+				return false, errStopped
+			}
+			return false, stopError{fmt.Errorf("connection not permitted: %w", err)}
+		}
+	}
 	identified := func() {}
 	if !resuming && s.cfg.WaitIdentify != nil {
 		done, err := s.cfg.WaitIdentify(ctx, s.cfg.ShardID)

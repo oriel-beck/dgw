@@ -495,6 +495,10 @@ func (sh *Shard) End() {
 	sh.cur.sess.Close(1000)
 }
 
+// Unconfirmed returns how many of the publishing session's events wait for
+// a confirm. After Run returns, a planned move waits for 0 before saving.
+func (sh *Shard) Unconfirmed() int { return sh.tracker(sh.current()).Pending() }
+
 // Confirmed returns the publishing session's confirmed sequence.
 func (sh *Shard) Confirmed() int64 { return sh.tracker(sh.current()).Confirmed() }
 

@@ -55,6 +55,11 @@ type Config struct {
 	// before that: Discord counts the interval between logins from when
 	// they arrive, not from when the connection was opened.
 	WaitIdentify func(ctx context.Context, shardID int) (done func(), err error)
+	// WaitConnect, if set, is called before every connection, resume or
+	// login, and must block until one is allowed (in a cluster: while the
+	// worker holds a valid lease for the shard). If it returns an error
+	// the session stops with it.
+	WaitConnect func(ctx context.Context) error
 
 	// Handler receives every dispatch in order, on one goroutine.
 	Handler func(Event)

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -401,6 +402,42 @@ func TestWaitIdentify(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Fatalf("WaitIdentify called %d times", calls)
+	}
+}
+
+// WaitConnect gates every connection, resumes included: the reconnect
+// waits until it allows one.
+func TestWaitConnect(t *testing.T) {
+	var allowed atomic.Bool
+	allowed.Store(true)
+	var calls atomic.Int32
+	h := start(t, fakediscord.Config{}, func(c *Config) {
+		c.MinBackoff, c.MaxBackoff = 10*time.Millisecond, 20*time.Millisecond
+		c.WaitConnect = func(ctx context.Context) error {
+			calls.Add(1)
+			for !allowed.Load() {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+			return nil
+		}
+	})
+	h.waitState(StateReady)
+	allowed.Store(false)
+	if err := h.srv.SendReconnect(h.sessionID()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if st := h.srv.Stats(); st.Resumes != 0 {
+		t.Fatalf("resumed while not allowed: %+v", st)
+	}
+	allowed.Store(true)
+	h.waitState(StateResumed)
+	if calls.Load() < 2 {
+		t.Fatalf("WaitConnect called %d times", calls.Load())
 	}
 }
 
