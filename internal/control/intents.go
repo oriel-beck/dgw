@@ -436,7 +436,7 @@ func (s *Server) announce(ctx context.Context, ch statusPublisher, key string, b
 	b, _ := json.Marshal(map[string]any{"v": Version, "type": key, "at": s.now().UnixMilli(), "data": body})
 	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if err := ch.PublishWithContext(pctx, s.cfg.Names.Status(), key, false, false, amqp.Publishing{
+	if err := ch.PublishWithContext(pctx, s.cfg.Bot.Names.Status(), key, false, false, amqp.Publishing{
 		ContentType: "application/json", Type: key, Body: b,
 	}); err != nil {
 		s.log.Warn("announcing failed", "type", key, "err", err)

@@ -76,6 +76,7 @@ func TestNamesMatchSpec(t *testing.T) {
 	var c struct {
 		Exchanges map[string]struct {
 			Name string `json:"name"`
+			Type string `json:"type"`
 		} `json:"exchanges"`
 		Queues  map[string]json.RawMessage `json:"queues"`
 		Routing struct {
@@ -108,6 +109,21 @@ func TestNamesMatchSpec(t *testing.T) {
 	} {
 		if x.got != fill(x.spec) {
 			t.Errorf("name %s, spec says %s", x.got, fill(x.spec))
+		}
+	}
+	// The exchange types too.
+	for _, ex := range append(BotExchanges(n), ControlExchange(n)) {
+		found := false
+		for _, se := range c.Exchanges {
+			if fill(se.Name) == ex.Name {
+				found = true
+				if se.Type != ex.Kind {
+					t.Errorf("%s is %s, spec says %s", ex.Name, ex.Kind, se.Type)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("exchange %s not in spec/amqp.json", ex.Name)
 		}
 	}
 	for _, ex := range c.Routing.Event.Examples {

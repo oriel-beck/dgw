@@ -19,9 +19,14 @@ import (
 
 // Config configures the control server.
 type Config struct {
+	// AMQPURL and Names are where requests arrive: the control exchange
+	// and queue, and the replies.
 	AMQPURL string
 	Names   broker.Names
-	Store   store.Store
+	// Bot is where the bot's exchanges, queues, bindings and status
+	// messages are. Zero: AMQPURL and Names.
+	Bot   broker.Endpoint
+	Store store.Store
 	// Intents are always requested, registered or not (INTENTS).
 	Intents uint64
 	// Allowed are the intents registrations may ask for (ALLOWED_INTENTS).
@@ -103,6 +108,9 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	}
 	if cfg.QueueType != "classic" && cfg.QueueType != "quorum" {
 		return nil, fmt.Errorf("control: queue type %q: want classic or quorum", cfg.QueueType)
+	}
+	if cfg.Bot.URL == "" {
+		cfg.Bot = broker.Endpoint{URL: cfg.AMQPURL, Names: cfg.Names}
 	}
 	if cfg.HeartbeatInterval <= 0 {
 		cfg.HeartbeatInterval = 15 * time.Second
@@ -217,11 +225,26 @@ func (s *Server) serve(ctx context.Context) (healthy bool, err error) {
 		return false, err
 	}
 	defer conn.Close()
+	// The bot's own connection: its topology and status messages.
+	botConn, err := amqp.DialConfig(s.cfg.Bot.URL, amqp.Config{
+		Properties: amqp.Table{"connection_name": s.cfg.ConnectionName + " (bot)"},
+	})
+	if err != nil {
+		return false, err
+	}
+	defer botConn.Close()
+	bch, err := botConn.Channel()
+	if err != nil {
+		return false, err
+	}
+	if err := broker.DeclareExchanges(bch, s.cfg.Bot.Names, broker.BotExchanges(s.cfg.Bot.Names)...); err != nil {
+		return false, err
+	}
 	ch, err := conn.Channel()
 	if err != nil {
 		return false, err
 	}
-	if err := broker.DeclareExchanges(ch, s.cfg.Names); err != nil {
+	if err := broker.DeclareExchanges(ch, s.cfg.Names, broker.ControlExchange(s.cfg.Names)); err != nil {
 		return false, err
 	}
 	q := s.cfg.Names.ControlQueue()
@@ -233,7 +256,7 @@ func (s *Server) serve(ctx context.Context) (healthy bool, err error) {
 	if err := ch.QueueBind(q, broker.ControlKey, s.cfg.Names.Control(), false, nil); err != nil {
 		return false, err
 	}
-	s.topo = &topology{conn: conn, names: s.cfg.Names, queueType: s.cfg.QueueType}
+	s.topo = &topology{conn: botConn, names: s.cfg.Bot.Names, queueType: s.cfg.QueueType}
 	now := s.now()
 	for _, sv := range s.services {
 		// Heartbeats could not arrive while control was disconnected.
@@ -258,6 +281,7 @@ func (s *Server) serve(ctx context.Context) (healthy bool, err error) {
 	tick := time.NewTicker(s.cfg.ExpiryInterval)
 	defer tick.Stop()
 	closed := conn.NotifyClose(make(chan *amqp.Error, 1))
+	botClosed := botConn.NotifyClose(make(chan *amqp.Error, 1))
 	for {
 		select {
 		case <-ctx.Done():
@@ -265,6 +289,11 @@ func (s *Server) serve(ctx context.Context) (healthy bool, err error) {
 		case e := <-closed:
 			if e == nil {
 				return true, errors.New("connection closed")
+			}
+			return true, e
+		case e := <-botClosed:
+			if e == nil {
+				return true, errors.New("bot connection closed")
 			}
 			return true, e
 		case <-tick.C:
@@ -276,7 +305,7 @@ func (s *Server) serve(ctx context.Context) (healthy bool, err error) {
 			}
 			s.evaluate(ctx)
 		case o := <-s.results:
-			s.finish(ctx, ch, o)
+			s.finish(ctx, bch, o)
 		case c := <-s.chunks.out:
 			pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			err := ch.PublishWithContext(pctx, "", c.to.replyTo, false, false, amqp.Publishing{
@@ -506,13 +535,13 @@ func (s *Server) active(sv *service, id string) Reply {
 	}
 	r.Partitions = sv.partitionsFor(id)
 	if sv.Mode == ModeBroadcast {
-		r.Queues = append(r.Queues, s.cfg.Names.InstanceQueue(sv.Name, id))
+		r.Queues = append(r.Queues, s.cfg.Bot.Names.InstanceQueue(sv.Name, id))
 	}
 	for _, p := range r.Partitions {
-		r.Queues = append(r.Queues, s.cfg.Names.PartitionQueue(sv.Name, p))
+		r.Queues = append(r.Queues, s.cfg.Bot.Names.PartitionQueue(sv.Name, p))
 	}
 	if sv.Interactions {
-		r.InteractionsQueue = s.cfg.Names.InteractionsQueue(sv.Name)
+		r.InteractionsQueue = s.cfg.Bot.Names.InteractionsQueue(sv.Name)
 	}
 	if s.cfg.ShardsReady != nil {
 		ready, total := s.cfg.ShardsReady()

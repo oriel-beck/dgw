@@ -238,7 +238,7 @@ func (p *Publisher) session() error {
 	if err != nil {
 		return fmt.Errorf("channel: %w", err)
 	}
-	if err := DeclareExchanges(ch, p.cfg.Names); err != nil {
+	if err := DeclareExchanges(ch, p.cfg.Names, BotExchanges(p.cfg.Names)...); err != nil {
 		return err
 	}
 	if err := ch.Confirm(false); err != nil {
@@ -349,15 +349,26 @@ func (p *Publisher) confirmLoop(confirms <-chan amqp.Confirmation) {
 	}
 }
 
-// DeclareExchanges declares the events, control and status exchanges.
-func DeclareExchanges(ch *amqp.Channel, n Names) error {
-	for _, ex := range []struct{ name, kind string }{
-		{n.Events(), amqp.ExchangeTopic},
-		{n.Control(), amqp.ExchangeDirect},
-		{n.Status(), amqp.ExchangeTopic},
-	} {
-		if err := ch.ExchangeDeclare(ex.name, ex.kind, true, false, false, false, nil); err != nil {
-			return fmt.Errorf("declare exchange %s: %w", ex.name, err)
+// Exchange is an exchange dgw declares.
+type Exchange struct{ Name, Kind string }
+
+// BotExchanges are the exchanges in a bot's vhost: events and status.
+func BotExchanges(n Names) []Exchange {
+	return []Exchange{{n.Events(), amqp.ExchangeTopic}, {n.Status(), amqp.ExchangeTopic}}
+}
+
+// ControlExchange is the exchange instances send requests to.
+func ControlExchange(n Names) Exchange { return Exchange{n.Control(), amqp.ExchangeDirect} }
+
+// DeclareExchanges declares the exchanges given, or with none every
+// exchange of n (the bot's and control).
+func DeclareExchanges(ch *amqp.Channel, n Names, exs ...Exchange) error {
+	if len(exs) == 0 {
+		exs = append(BotExchanges(n), ControlExchange(n))
+	}
+	for _, ex := range exs {
+		if err := ch.ExchangeDeclare(ex.Name, ex.Kind, true, false, false, false, nil); err != nil {
+			return fmt.Errorf("declare exchange %s: %w", ex.Name, err)
 		}
 	}
 	return nil

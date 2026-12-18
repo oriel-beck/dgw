@@ -1,5 +1,5 @@
 {
-  "$comment": "dgw's RabbitMQ contract, protocol version 1: exchanges, routing keys, queue names and message properties. {ns} is the namespace (NAMESPACE, default \"dgw\"). Headers starting with x-dgw- are dgw's; clients must ignore headers and fields they do not know.",
+  "$comment": "dgw's RabbitMQ contract, protocol version 1: exchanges, routing keys, queue names and message properties. {ns} is the namespace (NAMESPACE, default \"dgw\"). Headers starting with x-dgw- are dgw's; clients must ignore headers and fields they do not know. The control exchange and its replies are on AMQP_URL; the bot's exchanges and queues are on the bot's endpoint, which today is the same URL and namespace (per-bot vhosts and users come later).",
   "version": 1,
   "slot": {
     "description": "A snowflake's routing slot: (id >> 22) % 64. A guild's events always use the guild ID's slot, so one guild always lands in one partition: slot % partitions.",
@@ -12,7 +12,7 @@
       "description": "Every published Discord event. dgw binds each service's exchange to it with the keys its instances' intents and events need."
     },
     "control": {
-      "name": "{ns}.control", "type": "topic", "durable": true,
+      "name": "{ns}.control", "type": "direct", "durable": true,
       "description": "Control requests (control/request.schema.json), routing key \"request\", reply_to \"amq.rabbitmq.reply-to\". Before registering, a client can check that this exchange exists (a passive declare) to see whether dgw has started."
     },
     "status": {

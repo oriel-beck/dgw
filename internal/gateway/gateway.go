@@ -71,6 +71,11 @@ type Config struct {
 	RESTMaxBody, RESTMaxTotalBody   int64
 	REST                            func(*rest.Config)
 
+	// Broker returns the bot's RabbitMQ endpoint: its URL (vhost and user)
+	// and names. Nil: AMQPURL and Namespace, for every bot. Control
+	// requests always use AMQPURL and Namespace.
+	Broker func(ctx context.Context, appID uint64) (broker.Endpoint, error)
+
 	// TokenRecheck is how often a rejected bot token is checked again.
 	// Default 5 minutes.
 	TokenRecheck time.Duration
@@ -173,8 +178,14 @@ func Run(ctx context.Context, cfg Config) error {
 		"logins_remaining", gb.SessionStartLimit.Remaining, "logins_total", gb.SessionStartLimit.Total)
 
 	names := broker.Names{Namespace: cfg.Namespace}
+	bot := broker.Endpoint{URL: cfg.AMQPURL, Names: names}
+	if cfg.Broker != nil {
+		if bot, err = cfg.Broker(ctx, appID); err != nil {
+			return fmt.Errorf("the bot's RabbitMQ endpoint: %w", err)
+		}
+	}
 	shards := make([]*shard.Shard, count)
-	ccfg := control.Config{AMQPURL: cfg.AMQPURL, Names: names, Store: st, Intents: cfg.Intents,
+	ccfg := control.Config{AMQPURL: cfg.AMQPURL, Names: names, Bot: bot, Store: st, Intents: cfg.Intents,
 		Allowed: cfg.AllowedIntents, Policy: cfg.IntentPolicy, Fleet: fleet(shards), Commands: fleet(shards),
 		AppIntents: func(ctx context.Context) (uint64, error) {
 			app, err := api.Application(ctx)
@@ -210,7 +221,7 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	pub := broker.NewPublisher(broker.PublisherConfig{URL: cfg.AMQPURL, Names: names, MaxPendingBytes: cfg.MaxPendingBytes, Logger: log})
+	pub := broker.NewPublisher(broker.PublisherConfig{URL: bot.URL, Names: bot.Names, MaxPendingBytes: cfg.MaxPendingBytes, Logger: log})
 	rs.status.pub.Store(pub)
 	limiter := NewIdentifyLimiter(gb.SessionStartLimit.MaxConcurrency, cfg.IdentifyInterval)
 	waitIdentify := func(ctx context.Context, shardID int) error {
@@ -230,7 +241,7 @@ func Run(ctx context.Context, cfg Config) error {
 	for id := 0; id < count; id++ {
 		scfg := shard.Config{
 			ID: id, Count: count, Token: cfg.Token, GatewayURL: gb.URL, Intents: firstIntents,
-			Names: names, Publisher: countingPublisher{pub}, WaitIdentify: waitIdentify,
+			Names: bot.Names, Publisher: countingPublisher{pub}, WaitIdentify: waitIdentify,
 			Saved: savedByID[id], NextEpoch: st.NextEpoch, QueueBytes: cfg.QueueBytes,
 			SaveNew: func(ctx context.Context, s store.ShardState) error {
 				return st.SaveShards(ctx, []store.ShardState{s})

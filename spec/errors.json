@@ -12,7 +12,7 @@
     "INVALID_REQUEST_BUDGET": { "where": ["rest"], "status": 503, "meaning": "Too many 401, 403 and 429 responses from Discord in the last 10 minutes; dgw answers locally until the count drops, so Discord does not ban the IP." },
     "BOT_TOKEN_INVALID": { "where": ["rest"], "status": 503, "meaning": "Discord rejected the bot token. Bot-token requests are refused until Discord accepts it again." },
     "UNAUTHORIZED": { "where": ["http"], "status": 401, "meaning": "Missing or wrong Authorization: Bot <REST secret>." },
-    "NOT_READY": { "where": ["http"], "status": 503, "meaning": "No session has been ready yet, so there is nothing to serve." },
+    "NOT_READY": { "where": ["http"], "status": 503, "meaning": "dgw is still starting, or no session has been ready yet, so there is nothing to serve. Retry." },
     "CACHE_OFF": { "where": ["http"], "status": 404, "meaning": "The guild cache is off (CACHE=off)." },
     "CACHE_UNAVAILABLE": { "where": ["http"], "status": 503, "meaning": "The cache backend failed to answer. Retry." },
     "UNKNOWN_GUILD": { "where": ["http"], "status": 404, "meaning": "The bot is not in this guild, or its GUILD_CREATE has not come yet." }

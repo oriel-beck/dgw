@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -434,5 +436,84 @@ func TestStateKeyedByApplication(t *testing.T) {
 	}
 	if sh, _ := e.store.LoadShards(ctx); len(sh) != 0 {
 		t.Errorf("shards saved outside the application: %+v", sh)
+	}
+}
+
+// The bot's exchanges, queues and status messages live in its own
+// endpoint (here a vhost and user of its own), while control requests stay
+// on AMQP_URL.
+func TestBotEndpoint(t *testing.T) {
+	testutil.NeedRabbit(t, rabbit)
+	rabbit.Ctl(t, "add_vhost", "dgw-4243")
+	rabbit.Ctl(t, "add_user", "dgw-4243", "botpass")
+	rabbit.Ctl(t, "set_permissions", "-p", "dgw-4243", "dgw-4243", ".*", ".*", ".*")
+	u, err := url.Parse(rabbit.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.User, u.Path = url.UserPassword("dgw-4243", "botpass"), "/dgw-4243"
+	botURL := u.String()
+
+	srv := fakediscord.New(fakediscord.Config{ApplicationID: 4243, HeartbeatInterval: 200 * time.Millisecond,
+		Guilds: []fakediscord.Guild{{ID: 1 << 22}}})
+	t.Cleanup(srv.Close)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	var asked atomic.Uint64
+	go func() {
+		done <- Run(ctx, Config{Token: srv.Token(), APIURL: srv.URL() + "/api/v10", AMQPURL: rabbit.URL,
+			Namespace: "botep", IdentifyInterval: 10 * time.Millisecond, Logger: logger(), Store: openStore(t),
+			Intents: 1 | 1<<9, // GUILDS, GUILD_MESSAGES
+			Session: func(c *session.Config) { c.MinBackoff = 20 * time.Millisecond },
+			Broker: func(_ context.Context, appID uint64) (broker.Endpoint, error) {
+				asked.Store(appID)
+				return broker.Endpoint{URL: botURL, Names: broker.Names{Namespace: "botep"}}, nil
+			}})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	rep := newRPC(t, "botep").register("svc", "i1", "GUILDS", "GUILD_MESSAGES")
+	if asked.Load() != 4243 || len(rep.Queues) != 1 {
+		t.Fatalf("asked for %d; reply %+v", asked.Load(), rep)
+	}
+	conn, err := amqp.Dial(botURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	ch, _ := conn.Channel()
+	msgs, err := ch.Consume(rep.Queues[0], "", true, false, false, false, nil)
+	if err != nil {
+		t.Fatalf("the reply's queue is not in the bot's vhost: %v", err)
+	}
+	srv.Dispatch(fakediscord.Event{Name: "MESSAGE_CREATE", GuildID: 1 << 22,
+		Data: map[string]any{"id": "7", "guild_id": "4194304", "channel_id": "5", "content": "hi"}})
+	select {
+	case d := <-msgs:
+		if d.Type != "MESSAGE_CREATE" {
+			t.Fatalf("got %s", d.Type)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("no event in the bot's vhost")
+	}
+
+	// The default vhost holds only control: no events exchange, no queues.
+	dconn, err := amqp.Dial(rabbit.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { dconn.Close() })
+	for _, ex := range []string{"botep.events", "botep.status", "botep.s.svc"} {
+		c, _ := dconn.Channel()
+		if err := c.ExchangeDeclarePassive(ex, "topic", true, false, false, false, nil); err == nil {
+			t.Errorf("%s exists on the control vhost", ex)
+		}
+	}
+	c, _ := dconn.Channel()
+	if _, err := c.QueueDeclarePassive(rep.Queues[0], true, false, false, false, nil); err == nil {
+		t.Errorf("%s exists on the control vhost", rep.Queues[0])
 	}
 }
