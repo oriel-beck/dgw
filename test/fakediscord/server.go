@@ -235,7 +235,20 @@ func (s *Server) GatewayURL() string { return "ws" + strings.TrimPrefix(s.hs.URL
 func (s *Server) ResumeURL() string { return s.GatewayURL() + "/resume" }
 
 // Token returns the bot token clients must use.
-func (s *Server) Token() string { return s.cfg.Token }
+func (s *Server) Token() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg.Token
+}
+
+// SetToken replaces the bot token, as a reset in the Developer Portal does:
+// the old one is rejected from now on (sessions logged in with it stay
+// until they reconnect), the new one is accepted.
+func (s *Server) SetToken(token string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cfg.Token, s.tokenReset = token, false
+}
 
 // ApplicationID returns the bot's application ID.
 func (s *Server) ApplicationID() uint64 { return s.cfg.ApplicationID }
@@ -644,9 +657,9 @@ func (s *Server) botUser() map[string]any {
 
 func (s *Server) authorized(w http.ResponseWriter, r *http.Request) bool {
 	s.mu.Lock()
-	reset := s.tokenReset
+	reset, token := s.tokenReset, s.cfg.Token
 	s.mu.Unlock()
-	if reset || r.Header.Get("Authorization") != "Bot "+s.cfg.Token {
+	if reset || r.Header.Get("Authorization") != "Bot "+token {
 		s.rest.mu.Lock()
 		s.rest.stats.Unauthorized++
 		s.rest.mu.Unlock()

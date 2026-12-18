@@ -34,4 +34,12 @@ func TestMulti(t *testing.T) {
 	if code, _ := get("nope"); code != 401 {
 		t.Fatalf("unknown token: %d", code)
 	}
+	// A reset token: the old one is refused, the new one reaches the bot.
+	a.SetToken("token-a2")
+	if code, _ := get("token-a"); code != 401 {
+		t.Fatalf("old token: %d", code)
+	}
+	if code, id := get("token-a2"); code != 200 || id != "11" {
+		t.Fatalf("new token: %d %s", code, id)
+	}
 }
