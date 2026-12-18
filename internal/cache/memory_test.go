@@ -3,6 +3,7 @@ package cache
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"sort"
 	"testing"
@@ -263,4 +264,145 @@ func TestWriterEpoch(t *testing.T) {
 			t.Fatalf("row %+v", r)
 		}
 	}
+}
+
+// rebuild puts a served guild back together as a GUILD_CREATE payload.
+func rebuild(t *testing.T, g Guild) map[string]any {
+	t.Helper()
+	var out map[string]any
+	if err := json.Unmarshal(g.Guild.Data, &out); err != nil {
+		t.Fatal(err)
+	}
+	for field, es := range map[string][]Entry{"channels": g.Channels, "roles": g.Roles, "threads": g.Threads} {
+		list := []any{}
+		for _, e := range es {
+			var o any
+			if err := json.Unmarshal(e.Data, &o); err != nil {
+				t.Fatal(err)
+			}
+			list = append(list, o)
+		}
+		out[field] = list
+	}
+	return normalize(out).(map[string]any)
+}
+
+// normalize sorts lists of objects by id (or sound_id), so payloads compare
+// regardless of order.
+func normalize(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, e := range x {
+			x[k] = normalize(e)
+		}
+	case []any:
+		for i, e := range x {
+			x[i] = normalize(e)
+		}
+		idOf := func(e any) string {
+			m, _ := e.(map[string]any)
+			for _, k := range []string{"id", "sound_id"} {
+				if s, ok := m[k].(string); ok {
+					return s
+				}
+			}
+			return ""
+		}
+		sort.SliceStable(x, func(i, j int) bool { return idOf(x[i]) < idOf(x[j]) })
+	}
+	return v
+}
+
+func decode(t *testing.T, s string) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal([]byte(s), &m); err != nil {
+		t.Fatal(err)
+	}
+	return normalize(m).(map[string]any)
+}
+
+// The guild-state conformance fixture: a GUILD_CREATE with every field
+// Discord sends, then every event that changes a cached field, rebuilds to
+// the payload a new GUILD_CREATE would carry (members, presences and voice
+// states aside: not cached). The TypeScript client runs the same fixture.
+func TestRebuildGuildCreate(t *testing.T) {
+	raw, err := os.ReadFile("../../spec/testdata/guild-state.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fx struct {
+		Create json.RawMessage `json:"create"`
+		Events []struct {
+			Name string          `json:"name"`
+			Data json.RawMessage `json:"data"`
+		} `json:"events"`
+		Want json.RawMessage `json:"want"`
+	}
+	if err := json.Unmarshal(raw, &fx); err != nil {
+		t.Fatal(err)
+	}
+	want := decode(t, string(fx.Want))
+	apply := func(c *Memory) {
+		c.Apply("GUILD_CREATE", fx.Create, Pos{1, 1})
+		for i, e := range fx.Events {
+			c.Apply(e.Name, e.Data, Pos{1, int64(i + 2)})
+		}
+	}
+
+	// GUILD_CREATE alone keeps every field.
+	c := NewMemory(nil, 1, nil)
+	c.Apply("GUILD_CREATE", fx.Create, Pos{1, 1})
+	g, _ := guildOf(t, c, 4194304)
+	created := decode(t, string(fx.Create))
+	for _, f := range []string{"members", "presences", "voice_states"} {
+		delete(created, f)
+	}
+	if got := rebuild(t, g); !jsonEqual(got, created) {
+		t.Fatalf("after GUILD_CREATE:\n got %v\nwant %v", got, created)
+	}
+
+	c = NewMemory(nil, 1, nil)
+	apply(c)
+	g, _ = guildOf(t, c, 4194304)
+	if got := rebuild(t, g); !jsonEqual(got, want) {
+		gb, _ := json.MarshalIndent(got, "", " ")
+		wb, _ := json.MarshalIndent(want, "", " ")
+		t.Fatalf("after the events:\n got %s\nwant %s", gb, wb)
+	}
+	if g.AsOf != (Pos{1, int64(len(fx.Events) + 1)}) {
+		t.Fatalf("asOf %v", g.AsOf)
+	}
+
+	// The saved snapshot holds the same.
+	st := openTestStore(t)
+	c2 := NewMemory(st, 1, nil)
+	apply(c2)
+	if err := c2.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	c3 := NewMemory(st, 2, nil)
+	if err := c3.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	g, _ = guildOf(t, c3, 4194304)
+	if got := rebuild(t, g); !jsonEqual(got, want) {
+		t.Fatalf("after a restart: %v", got)
+	}
+}
+
+func jsonEqual(a, b any) bool {
+	ab, _ := json.Marshal(a)
+	bb, _ := json.Marshal(b)
+	return string(ab) == string(bb)
+}
+
+func openTestStore(t *testing.T) store.Store {
+	t.Helper()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "s.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	return st
 }

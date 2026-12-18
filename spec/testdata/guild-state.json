@@ -1,0 +1,471 @@
+{
+  "$comment": "Guild state conformance: apply create as GUILD_CREATE at position 1-1, then events[i] at 1-(i+2), in order. Rebuilding the guild (its object plus channels, roles and threads) must give want, comparing lists of objects by id (sound_id for soundboard sounds) regardless of order and objects regardless of key order. members, presences and voice_states are not cached.",
+  "create": {
+    "id": "4194304",
+    "name": "g",
+    "icon": null,
+    "icon_hash": null,
+    "splash": null,
+    "discovery_splash": null,
+    "owner_id": "1",
+    "afk_channel_id": null,
+    "afk_timeout": 300,
+    "widget_enabled": false,
+    "widget_channel_id": null,
+    "verification_level": 1,
+    "default_message_notifications": 0,
+    "explicit_content_filter": 0,
+    "emojis": [
+      {
+        "id": "50",
+        "name": "e1",
+        "roles": [],
+        "require_colons": true,
+        "managed": false,
+        "animated": false,
+        "available": true
+      }
+    ],
+    "features": [
+      "COMMUNITY"
+    ],
+    "mfa_level": 0,
+    "application_id": null,
+    "system_channel_id": "10",
+    "system_channel_flags": 0,
+    "rules_channel_id": null,
+    "max_presences": null,
+    "max_members": 500000,
+    "vanity_url_code": null,
+    "description": null,
+    "banner": null,
+    "premium_tier": 0,
+    "premium_subscription_count": 0,
+    "preferred_locale": "en-US",
+    "public_updates_channel_id": null,
+    "max_video_channel_users": 25,
+    "max_stage_video_channel_users": 50,
+    "nsfw_level": 0,
+    "nsfw": false,
+    "stickers": [
+      {
+        "id": "60",
+        "name": "s1",
+        "format_type": 1,
+        "type": 2
+      }
+    ],
+    "premium_progress_bar_enabled": false,
+    "safety_alerts_channel_id": null,
+    "incidents_data": null,
+    "hub_type": null,
+    "latest_onboarding_question_id": null,
+    "home_header": null,
+    "version": 1733,
+    "joined_at": "2024-01-01T00:00:00.000000+00:00",
+    "large": false,
+    "unavailable": false,
+    "member_count": 3,
+    "lazy": true,
+    "embedded_activities": [],
+    "application_command_counts": {},
+    "stage_instances": [
+      {
+        "id": "70",
+        "guild_id": "4194304",
+        "channel_id": "11",
+        "topic": "talk",
+        "privacy_level": 2
+      }
+    ],
+    "guild_scheduled_events": [
+      {
+        "id": "80",
+        "guild_id": "4194304",
+        "name": "party",
+        "status": 1,
+        "entity_type": 2
+      }
+    ],
+    "soundboard_sounds": [
+      {
+        "sound_id": "90",
+        "name": "boom",
+        "volume": 1,
+        "guild_id": "4194304",
+        "available": true
+      }
+    ],
+    "channels": [
+      {
+        "id": "10",
+        "name": "general",
+        "type": 0,
+        "position": 0,
+        "last_message_id": "5",
+        "last_pin_timestamp": null,
+        "some_new_field": {
+          "x": [
+            1,
+            2
+          ]
+        }
+      },
+      {
+        "id": "11",
+        "name": "stage",
+        "type": 13,
+        "position": 1
+      }
+    ],
+    "roles": [
+      {
+        "id": "4194304",
+        "name": "@everyone",
+        "permissions": "1024",
+        "colors": {
+          "primary_color": 0
+        },
+        "flags": 0
+      }
+    ],
+    "threads": [
+      {
+        "id": "20",
+        "name": "t",
+        "type": 11,
+        "parent_id": "10",
+        "guild_id": "4194304",
+        "member_count": 2,
+        "thread_metadata": {
+          "archived": false,
+          "auto_archive_duration": 1440
+        }
+      }
+    ],
+    "members": [
+      {
+        "user": {
+          "id": "1"
+        }
+      }
+    ],
+    "presences": [],
+    "voice_states": []
+  },
+  "events": [
+    {
+      "name": "GUILD_UPDATE",
+      "data": {
+        "id": "4194304",
+        "name": "renamed",
+        "icon": "abc",
+        "owner_id": "1",
+        "features": [
+          "COMMUNITY",
+          "NEWS"
+        ],
+        "emojis": [
+          {
+            "id": "50",
+            "name": "e1"
+          }
+        ],
+        "stickers": [
+          {
+            "id": "60",
+            "name": "s1"
+          }
+        ],
+        "roles": [
+          {
+            "id": "4194304",
+            "name": "@everyone"
+          }
+        ]
+      }
+    },
+    {
+      "name": "GUILD_EMOJIS_UPDATE",
+      "data": {
+        "guild_id": "4194304",
+        "emojis": [
+          {
+            "id": "51",
+            "name": "e2"
+          }
+        ]
+      }
+    },
+    {
+      "name": "GUILD_STICKERS_UPDATE",
+      "data": {
+        "guild_id": "4194304",
+        "stickers": []
+      }
+    },
+    {
+      "name": "STAGE_INSTANCE_UPDATE",
+      "data": {
+        "id": "70",
+        "guild_id": "4194304",
+        "channel_id": "11",
+        "topic": "new topic",
+        "privacy_level": 2
+      }
+    },
+    {
+      "name": "STAGE_INSTANCE_CREATE",
+      "data": {
+        "id": "71",
+        "guild_id": "4194304",
+        "channel_id": "11",
+        "topic": "second",
+        "privacy_level": 2
+      }
+    },
+    {
+      "name": "STAGE_INSTANCE_DELETE",
+      "data": {
+        "id": "70",
+        "guild_id": "4194304",
+        "channel_id": "11",
+        "topic": "new topic",
+        "privacy_level": 2
+      }
+    },
+    {
+      "name": "GUILD_SCHEDULED_EVENT_CREATE",
+      "data": {
+        "id": "81",
+        "guild_id": "4194304",
+        "name": "later",
+        "status": 1,
+        "entity_type": 2
+      }
+    },
+    {
+      "name": "GUILD_SCHEDULED_EVENT_DELETE",
+      "data": {
+        "id": "80",
+        "guild_id": "4194304",
+        "name": "party",
+        "status": 3,
+        "entity_type": 2
+      }
+    },
+    {
+      "name": "GUILD_SCHEDULED_EVENT_UPDATE",
+      "data": {
+        "id": "81",
+        "guild_id": "4194304",
+        "name": "later",
+        "status": 2,
+        "entity_type": 2
+      }
+    },
+    {
+      "name": "GUILD_SOUNDBOARD_SOUND_CREATE",
+      "data": {
+        "sound_id": "91",
+        "name": "bang",
+        "volume": 0.5,
+        "guild_id": "4194304",
+        "available": true
+      }
+    },
+    {
+      "name": "GUILD_SOUNDBOARD_SOUND_UPDATE",
+      "data": {
+        "sound_id": "90",
+        "name": "boom2",
+        "volume": 1,
+        "guild_id": "4194304",
+        "available": true
+      }
+    },
+    {
+      "name": "GUILD_SOUNDBOARD_SOUND_DELETE",
+      "data": {
+        "sound_id": "91",
+        "guild_id": "4194304"
+      }
+    },
+    {
+      "name": "GUILD_MEMBER_ADD",
+      "data": {
+        "guild_id": "4194304",
+        "user": {
+          "id": "2"
+        }
+      }
+    },
+    {
+      "name": "GUILD_MEMBER_ADD",
+      "data": {
+        "guild_id": "4194304",
+        "user": {
+          "id": "3"
+        }
+      }
+    },
+    {
+      "name": "GUILD_MEMBER_REMOVE",
+      "data": {
+        "guild_id": "4194304",
+        "user": {
+          "id": "2"
+        }
+      }
+    },
+    {
+      "name": "CHANNEL_PINS_UPDATE",
+      "data": {
+        "guild_id": "4194304",
+        "channel_id": "10",
+        "last_pin_timestamp": "2026-12-18T00:00:00+00:00"
+      }
+    },
+    {
+      "name": "CHANNEL_PINS_UPDATE",
+      "data": {
+        "guild_id": "4194304",
+        "channel_id": "20"
+      }
+    }
+  ],
+  "want": {
+    "id": "4194304",
+    "name": "renamed",
+    "icon": "abc",
+    "icon_hash": null,
+    "splash": null,
+    "discovery_splash": null,
+    "owner_id": "1",
+    "afk_channel_id": null,
+    "afk_timeout": 300,
+    "widget_enabled": false,
+    "widget_channel_id": null,
+    "verification_level": 1,
+    "default_message_notifications": 0,
+    "explicit_content_filter": 0,
+    "emojis": [
+      {
+        "id": "51",
+        "name": "e2"
+      }
+    ],
+    "features": [
+      "COMMUNITY",
+      "NEWS"
+    ],
+    "mfa_level": 0,
+    "application_id": null,
+    "system_channel_id": "10",
+    "system_channel_flags": 0,
+    "rules_channel_id": null,
+    "max_presences": null,
+    "max_members": 500000,
+    "vanity_url_code": null,
+    "description": null,
+    "banner": null,
+    "premium_tier": 0,
+    "premium_subscription_count": 0,
+    "preferred_locale": "en-US",
+    "public_updates_channel_id": null,
+    "max_video_channel_users": 25,
+    "max_stage_video_channel_users": 50,
+    "nsfw_level": 0,
+    "nsfw": false,
+    "stickers": [],
+    "premium_progress_bar_enabled": false,
+    "safety_alerts_channel_id": null,
+    "incidents_data": null,
+    "hub_type": null,
+    "latest_onboarding_question_id": null,
+    "home_header": null,
+    "version": 1733,
+    "joined_at": "2024-01-01T00:00:00.000000+00:00",
+    "large": false,
+    "unavailable": false,
+    "member_count": 4,
+    "lazy": true,
+    "embedded_activities": [],
+    "application_command_counts": {},
+    "stage_instances": [
+      {
+        "id": "71",
+        "guild_id": "4194304",
+        "channel_id": "11",
+        "topic": "second",
+        "privacy_level": 2
+      }
+    ],
+    "guild_scheduled_events": [
+      {
+        "id": "81",
+        "guild_id": "4194304",
+        "name": "later",
+        "status": 2,
+        "entity_type": 2
+      }
+    ],
+    "soundboard_sounds": [
+      {
+        "sound_id": "90",
+        "name": "boom2",
+        "volume": 1,
+        "guild_id": "4194304",
+        "available": true
+      }
+    ],
+    "channels": [
+      {
+        "id": "10",
+        "name": "general",
+        "type": 0,
+        "position": 0,
+        "last_message_id": "5",
+        "last_pin_timestamp": "2026-12-18T00:00:00+00:00",
+        "some_new_field": {
+          "x": [
+            1,
+            2
+          ]
+        }
+      },
+      {
+        "id": "11",
+        "name": "stage",
+        "type": 13,
+        "position": 1
+      }
+    ],
+    "roles": [
+      {
+        "id": "4194304",
+        "name": "@everyone",
+        "permissions": "1024",
+        "colors": {
+          "primary_color": 0
+        },
+        "flags": 0
+      }
+    ],
+    "threads": [
+      {
+        "id": "20",
+        "name": "t",
+        "type": 11,
+        "parent_id": "10",
+        "guild_id": "4194304",
+        "member_count": 2,
+        "thread_metadata": {
+          "archived": false,
+          "auto_archive_duration": 1440
+        },
+        "last_pin_timestamp": null
+      }
+    ]
+  }
+}

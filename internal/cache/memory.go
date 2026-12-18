@@ -281,6 +281,30 @@ func (c *Memory) Apply(name string, data json.RawMessage, pos Pos) {
 		}
 	case "THREAD_LIST_SYNC":
 		err = c.threadListSync(data, pos)
+	case "GUILD_EMOJIS_UPDATE":
+		err = c.replaceField(data, pos, "emojis")
+	case "GUILD_STICKERS_UPDATE":
+		err = c.replaceField(data, pos, "stickers")
+	case "GUILD_SOUNDBOARD_SOUNDS_UPDATE":
+		err = c.replaceField(data, pos, "soundboard_sounds")
+	case "STAGE_INSTANCE_CREATE", "STAGE_INSTANCE_UPDATE":
+		err = c.listItem(data, pos, "stage_instances", "id", false)
+	case "STAGE_INSTANCE_DELETE":
+		err = c.listItem(data, pos, "stage_instances", "id", true)
+	case "GUILD_SCHEDULED_EVENT_CREATE", "GUILD_SCHEDULED_EVENT_UPDATE":
+		err = c.listItem(data, pos, "guild_scheduled_events", "id", false)
+	case "GUILD_SCHEDULED_EVENT_DELETE":
+		err = c.listItem(data, pos, "guild_scheduled_events", "id", true)
+	case "GUILD_SOUNDBOARD_SOUND_CREATE", "GUILD_SOUNDBOARD_SOUND_UPDATE":
+		err = c.listItem(data, pos, "soundboard_sounds", "sound_id", false)
+	case "GUILD_SOUNDBOARD_SOUND_DELETE":
+		err = c.listItem(data, pos, "soundboard_sounds", "sound_id", true)
+	case "GUILD_MEMBER_ADD":
+		err = c.memberCount(data, pos, 1)
+	case "GUILD_MEMBER_REMOVE":
+		err = c.memberCount(data, pos, -1)
+	case "CHANNEL_PINS_UPDATE":
+		err = c.pins(data, pos)
 	}
 	if err != nil {
 		c.log.Warn("cache: event not applied", "event", name, "err", err)
@@ -336,29 +360,194 @@ func (c *Memory) guildCreate(data json.RawMessage, pos Pos) error {
 	return nil
 }
 
+// guildUpdate merges a GUILD_UPDATE into the stored guild. GUILD_UPDATE
+// lacks the fields only GUILD_CREATE has (joined_at, large, member_count,
+// stage_instances, guild_scheduled_events, soundboard_sounds...), so those
+// are kept.
 func (c *Memory) guildUpdate(data json.RawMessage, pos Pos) error {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
+	var update map[string]json.RawMessage
+	if err := json.Unmarshal(data, &update); err != nil {
 		return err
 	}
 	var id string
-	if err := json.Unmarshal(fields["id"], &id); err != nil {
+	if err := json.Unmarshal(update["id"], &id); err != nil {
 		return fmt.Errorf("guild id: %w", err)
 	}
-	g := c.guilds[snowflake(id)]
+	for _, f := range guildParts {
+		delete(update, f)
+	}
+	return c.editBase(snowflake(id), pos, func(fields map[string]json.RawMessage) error {
+		for k, v := range update {
+			fields[k] = v
+		}
+		c.guilds[snowflake(id)].unavailable = false
+		return nil
+	})
+}
+
+// editBase changes the stored guild object (not its channels, roles or
+// threads) of a cached guild.
+func (c *Memory) editBase(gid uint64, pos Pos, edit func(fields map[string]json.RawMessage) error) error {
+	g := c.guilds[gid]
 	if g == nil {
 		return nil // not cached yet; its GUILD_CREATE brings it
 	}
-	for _, f := range guildParts {
-		delete(fields, f)
+	fields := map[string]json.RawMessage{}
+	if g.base.data != nil {
+		if err := json.Unmarshal(g.base.data, &fields); err != nil {
+			return err
+		}
+	}
+	if err := edit(fields); err != nil {
+		return err
 	}
 	base, err := json.Marshal(fields)
 	if err != nil {
 		return err
 	}
-	g.base, g.unavailable = object{pos: pos, writer: c.writer, data: base}, false
+	g.base = object{pos: pos, writer: c.writer, data: base}
 	g.touch(pos)
-	c.dirty[key{store.CacheGuild, snowflake(id), snowflake(id)}] = true
+	c.dirty[key{store.CacheGuild, gid, gid}] = true
+	return nil
+}
+
+// eventGuild reads guild_id from an event.
+func eventGuild(data json.RawMessage) (uint64, error) {
+	var d struct {
+		GuildID string `json:"guild_id"`
+	}
+	if err := json.Unmarshal(data, &d); err != nil {
+		return 0, err
+	}
+	return snowflake(d.GuildID), nil
+}
+
+// replaceField sets a guild field to the event's field of the same name
+// (GUILD_EMOJIS_UPDATE and the like carry the whole new list).
+func (c *Memory) replaceField(data json.RawMessage, pos Pos, field string) error {
+	var d map[string]json.RawMessage
+	if err := json.Unmarshal(data, &d); err != nil {
+		return err
+	}
+	gid, err := eventGuild(data)
+	if err != nil {
+		return err
+	}
+	v, ok := d[field]
+	if !ok {
+		return fmt.Errorf("no %s", field)
+	}
+	return c.editBase(gid, pos, func(fields map[string]json.RawMessage) error {
+		fields[field] = append(json.RawMessage(nil), v...)
+		return nil
+	})
+}
+
+// listItem adds, replaces or (remove) deletes the event's object in a list
+// field of the guild, matched by idField.
+func (c *Memory) listItem(data json.RawMessage, pos Pos, field, idField string, remove bool) error {
+	gid, err := eventGuild(data)
+	if err != nil {
+		return err
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return err
+	}
+	id := string(obj[idField])
+	if id == "" {
+		return fmt.Errorf("no %s", idField)
+	}
+	return c.editBase(gid, pos, func(fields map[string]json.RawMessage) error {
+		var list []json.RawMessage
+		if raw, ok := fields[field]; ok && string(raw) != "null" {
+			if err := json.Unmarshal(raw, &list); err != nil {
+				return fmt.Errorf("%s: %w", field, err)
+			}
+		}
+		out := list[:0]
+		found := false
+		for _, it := range list {
+			var o map[string]json.RawMessage
+			if json.Unmarshal(it, &o) == nil && string(o[idField]) == id {
+				found = true
+				if remove {
+					continue
+				}
+				it = append(json.RawMessage(nil), data...)
+			}
+			out = append(out, it)
+		}
+		if !found && !remove {
+			out = append(out, append(json.RawMessage(nil), data...))
+		}
+		if out == nil {
+			out = []json.RawMessage{}
+		}
+		b, err := json.Marshal(out)
+		fields[field] = b
+		return err
+	})
+}
+
+// memberCount adjusts member_count, if the guild has one.
+func (c *Memory) memberCount(data json.RawMessage, pos Pos, delta int64) error {
+	gid, err := eventGuild(data)
+	if err != nil {
+		return err
+	}
+	return c.editBase(gid, pos, func(fields map[string]json.RawMessage) error {
+		raw, ok := fields["member_count"]
+		if !ok {
+			return nil
+		}
+		n, err := strconv.ParseInt(string(raw), 10, 64)
+		if err != nil {
+			return fmt.Errorf("member_count: %w", err)
+		}
+		fields["member_count"] = json.RawMessage(strconv.FormatInt(max(n+delta, 0), 10))
+		return nil
+	})
+}
+
+// pins sets last_pin_timestamp on the channel or thread.
+func (c *Memory) pins(data json.RawMessage, pos Pos) error {
+	var d struct {
+		GuildID   string          `json:"guild_id"`
+		ChannelID string          `json:"channel_id"`
+		Last      json.RawMessage `json:"last_pin_timestamp"`
+	}
+	if err := json.Unmarshal(data, &d); err != nil {
+		return err
+	}
+	gid, id := snowflake(d.GuildID), snowflake(d.ChannelID)
+	g := c.guilds[gid]
+	if g == nil {
+		return nil // a DM channel, or a guild not cached yet
+	}
+	last := d.Last
+	if last == nil {
+		last = json.RawMessage("null")
+	}
+	for _, kind := range []string{store.CacheChannel, store.CacheThread} {
+		o, ok := g.objects(kind)[id]
+		if !ok {
+			continue
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(o.data, &fields); err != nil {
+			return err
+		}
+		fields["last_pin_timestamp"] = append(json.RawMessage(nil), last...)
+		b, err := json.Marshal(fields)
+		if err != nil {
+			return err
+		}
+		o.data, o.pos, o.writer = b, pos, c.writer
+		g.objects(kind)[id] = o
+		c.dirty[key{kind, gid, id}] = true
+	}
+	g.touch(pos)
 	return nil
 }
 
