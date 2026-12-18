@@ -101,3 +101,63 @@ type Store interface {
 
 	Close() error
 }
+
+// Cluster is the coordination state of cluster mode, kept in PostgreSQL
+// only (*Postgres implements it). Times come from the database's clock,
+// so processes on hosts with skewed clocks agree.
+type Cluster interface {
+	// AcquireLease takes or renews lease name for holder, valid for ttl.
+	// It succeeds when the lease is free, expired or already holder's. A
+	// new holder gets a new epoch from the NextEpoch sequence; a renewal
+	// keeps it. info is stored with the lease (an address, say).
+	AcquireLease(ctx context.Context, name, holder string, ttl time.Duration, info []byte) (Lease, bool, error)
+	// ReleaseLease ends holder's lease at once, so another process may
+	// take it without waiting for it to expire.
+	ReleaseLease(ctx context.Context, name, holder string) error
+	// Leases returns the leases whose names start with prefix, with
+	// Valid set for those not expired.
+	Leases(ctx context.Context, prefix string) ([]Lease, error)
+
+	// SaveWorker records that worker id is alive and can hold capacity
+	// shards; DeleteWorker removes it (a clean shutdown).
+	SaveWorker(ctx context.Context, id string, capacity int, info []byte) error
+	DeleteWorker(ctx context.Context, id string) error
+	// Workers returns every recorded worker with the time since it last
+	// called SaveWorker.
+	Workers(ctx context.Context) ([]Worker, error)
+
+	// SaveAssignments replaces the application's shard assignments: shard
+	// ID -> worker ID, for shard count count.
+	SaveAssignments(ctx context.Context, app uint64, count int, owners map[int]string) error
+	// DeleteAssignments removes every assignment of the application.
+	DeleteAssignments(ctx context.Context, app uint64) error
+	// Assignments returns every assignment.
+	Assignments(ctx context.Context) ([]Assignment, error)
+}
+
+// Lease is a time-limited right: to be the active control or rest
+// process, or to run a shard.
+type Lease struct {
+	Name, Holder string
+	Epoch        int64
+	// Left is how long the lease had left when it was read.
+	Left  time.Duration
+	Valid bool
+	Info  []byte
+}
+
+// Worker is a gateway process.
+type Worker struct {
+	ID       string
+	Capacity int
+	Info     []byte
+	// Age is the time since the worker last reported.
+	Age time.Duration
+}
+
+// Assignment says which worker runs a shard.
+type Assignment struct {
+	App          uint64
+	Count, Shard int
+	Worker       string
+}

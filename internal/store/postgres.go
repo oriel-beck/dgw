@@ -64,6 +64,28 @@ var pgMigrations = []string{
 	-- those of an earlier (deleted) database or SQLite file.
 	CREATE SEQUENCE dgw_epoch;
 	SELECT setval('dgw_epoch', (extract(epoch FROM clock_timestamp()) * 1000)::bigint, false);`,
+	// Cluster mode: leases (control, rest, shards), the gateway workers and
+	// which worker runs which shard. Times are the database's clock in ms.
+	`CREATE TABLE leases (
+		name       TEXT   PRIMARY KEY,
+		holder     TEXT   NOT NULL,
+		epoch      BIGINT NOT NULL,
+		expires_ms BIGINT NOT NULL,
+		info       BYTEA  NOT NULL
+	);
+	CREATE TABLE workers (
+		id       TEXT    PRIMARY KEY,
+		capacity INTEGER NOT NULL,
+		info     BYTEA   NOT NULL,
+		seen_ms  BIGINT  NOT NULL
+	);
+	CREATE TABLE shard_assignments (
+		app_id      BIGINT  NOT NULL,
+		shard_count INTEGER NOT NULL,
+		shard_id    INTEGER NOT NULL,
+		worker      TEXT    NOT NULL,
+		PRIMARY KEY (app_id, shard_count, shard_id)
+	);`,
 }
 
 // OpenPostgres connects to the database at url (a postgres:// URL or a
@@ -150,6 +172,8 @@ func (s *Postgres) DeleteApp(ctx context.Context, appID uint64) error {
 	for _, table := range []string{"shard_sessions", "services", "kv", "cache_objects"} {
 		b.Queue("DELETE FROM "+table+" WHERE app_id = $1", int64(appID))
 	}
+	b.Queue("DELETE FROM shard_assignments WHERE app_id = $1", int64(appID))
+	b.Queue("DELETE FROM leases WHERE starts_with(name, $1)", ShardLeasePrefix(appID))
 	if err := s.sendTx(ctx, &b); err != nil {
 		return fmt.Errorf("postgres: delete application: %w", err)
 	}
