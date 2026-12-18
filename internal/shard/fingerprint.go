@@ -72,8 +72,9 @@ type fpSet struct {
 }
 
 type fpEntry struct {
-	fp string
-	at time.Time
+	fp     string
+	at     time.Time
+	target int // the successor shard of a split it belongs to
 }
 
 func newFPSet(window time.Duration) *fpSet {
@@ -81,9 +82,12 @@ func newFPSet(window time.Duration) *fpSet {
 }
 
 // add records one occurrence and forgets those older than the window.
-func (s *fpSet) add(fp string, now time.Time) {
+func (s *fpSet) add(fp string, now time.Time) { s.addFor(fp, 0, now) }
+
+// addFor is add for an event belonging to successor shard target.
+func (s *fpSet) addFor(fp string, target int, now time.Time) {
 	s.counts[fp]++
-	s.order = append(s.order, fpEntry{fp, now})
+	s.order = append(s.order, fpEntry{fp, now, target})
 	i := 0
 	for ; i < len(s.order) && now.Sub(s.order[i].at) > s.window; i++ {
 		if fp := s.order[i].fp; s.counts[fp] <= 1 {

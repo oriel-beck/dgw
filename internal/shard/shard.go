@@ -129,6 +129,16 @@ type Shard struct {
 	// pubCtx is cancelled when Run has given up on publishing.
 	pubCtx    context.Context
 	pubCancel context.CancelFunc
+
+	// sp is the split this shard is part of (see Split), as the old shard
+	// or a successor. pending is a successor's state until the switch.
+	// Both are guarded by mu; sp is read once per event, then sp.mu is
+	// held while the event is handled.
+	sp      *Split
+	pending *pending
+
+	exited chan struct{} // closed when Run returns
+	runErr error         // what Run returned; guarded by mu
 }
 
 // line is one Discord session of the shard.
@@ -236,10 +246,11 @@ func New(cfg Config) *Shard {
 		}
 	}
 	sh := &Shard{
-		cfg:   cfg,
-		log:   cfg.Logger.With("shard", cfg.ID),
-		label: fmt.Sprintf("%d/%d", cfg.ID, cfg.Count),
-		exits: make(chan lineExit, 4),
+		cfg:    cfg,
+		log:    cfg.Logger.With("shard", cfg.ID),
+		label:  fmt.Sprintf("%d/%d", cfg.ID, cfg.Count),
+		exits:  make(chan lineExit, 4),
+		exited: make(chan struct{}),
 	}
 	sh.pubCtx, sh.pubCancel = context.WithCancel(context.Background())
 	sh.scfg = session.Config{
@@ -343,7 +354,7 @@ func (sh *Shard) Handover(ctx context.Context, intents uint64) error {
 	case sh.runCtx == nil:
 		sh.mu.Unlock()
 		return errNotRunning
-	case sh.ho != nil:
+	case sh.ho != nil || sh.sp != nil || sh.pending != nil:
 		sh.mu.Unlock()
 		return ErrBusy
 	}
@@ -412,7 +423,13 @@ func (sh *Shard) Intents() uint64 {
 // Run runs the session until ctx is done or Discord refuses it. When it
 // returns, every received event has been handed to the publisher (or the
 // drain timed out); confirms may still be outstanding.
-func (sh *Shard) Run(ctx context.Context) error {
+func (sh *Shard) Run(ctx context.Context) (err error) {
+	defer close(sh.exited)
+	defer func() {
+		sh.mu.Lock()
+		sh.runErr = err
+		sh.mu.Unlock()
+	}()
 	defer sh.pubCancel()
 	sh.mu.Lock()
 	if sh.runCtx != nil {
@@ -509,10 +526,22 @@ func (sh *Shard) handle(l *line, ev session.Event) {
 	sh.mu.Lock()
 	ho := sh.ho
 	cand := ho != nil && ho.cand == l
+	sp := sh.sp
 	sh.mu.Unlock()
 	if cand {
 		sh.handleNew(ho, l, ev)
 		return
+	}
+	if sp != nil {
+		// The switch of a split happens under sp.mu: hold it for the
+		// whole event, on all three shards.
+		sp.mu.Lock()
+		defer sp.mu.Unlock()
+		if sp.over {
+			sp = nil
+		} else if sh.handlePending(l, ev) {
+			return
+		}
 	}
 	switch ev.Name {
 	case "READY":
@@ -520,17 +549,36 @@ func (sh *Shard) handle(l *line, ev session.Event) {
 	case "RESUMED":
 		sh.tracker(l).skip(ev.Seq)
 	default:
-		sh.publish(l, ev)
+		sh.publish(l, ev, sp)
 	}
 }
 
-// publish publishes an event of l if l is the publishing session.
-func (sh *Shard) publish(l *line, ev session.Event) {
+// publish publishes an event of l if l is the publishing session. sp is
+// the split the shard is part of, if any; the caller holds sp.mu.
+func (sh *Shard) publish(l *line, ev session.Event, sp *Split) {
 	sh.mu.Lock()
 	t := l.track
 	c := sh.cmp
 	var fp string
 	switch {
+	case sp != nil && sp.switched:
+		// After a split's switch: the old shard and its successors are
+		// compared like the two sessions of a handover.
+		if sh == sp.old && sp.closing {
+			sh.mu.Unlock()
+			t.skip(ev.Seq)
+			return
+		}
+		fp = fingerprint(ev.Name, ev.Data)
+		mine, other := sp.n, sp.o
+		if sh == sp.old {
+			mine, other = sp.o, sp.n
+		}
+		if mine[fp]++; mine[fp] <= other[fp] {
+			sh.mu.Unlock()
+			t.skip(ev.Seq) // another session of the split published it
+			return
+		}
 	case c != nil && l == c.old && c.closing:
 		// The comparison is over; it only waits for held messages.
 		sh.mu.Unlock()
@@ -596,6 +644,13 @@ func (sh *Shard) publish(l *line, ev session.Event) {
 			fp = fingerprint(ev.Name, ev.Data)
 		}
 		ho.old.add(fp, now)
+	}
+	if sp != nil && sh == sp.old && !sp.switched {
+		// Remember what the old shard published, and for which successor.
+		if fp == "" {
+			fp = fingerprint(ev.Name, ev.Data)
+		}
+		sp.published.addFor(fp, sp.target(ev), now)
 	}
 	msg := sh.message(ev, l.epoch)
 	msg.Confirmed = t.add(ev.Seq)
@@ -876,6 +931,22 @@ func (sh *Shard) onReady(l *line, ev session.Event) {
 		}
 		return
 	}
+	if p := sh.pending; p != nil && l == sh.cur {
+		// A successor of a split: wait for its burst; nothing is saved or
+		// handed to the cache before the switch.
+		var ids []uint64
+		if l.intents&guildsIntent != 0 {
+			for _, g := range ready.Guilds {
+				if id, err := strconv.ParseUint(g.ID, 10, 64); err == nil {
+					ids = append(ids, id)
+				}
+			}
+		}
+		sh.mu.Unlock()
+		sh.log.Info("split: successor ready", "session", ready.SessionID, "burst_guilds", len(ids))
+		sh.pendingReady(p, ids)
+		return
+	}
 	var gap *store.ShardState
 	if l == sh.cur {
 		gap, sh.pendingGap = sh.pendingGap, nil
@@ -925,12 +996,15 @@ func (sh *Shard) onState(l *line, st session.State) {
 	sh.mu.Lock()
 	cur := l == sh.cur
 	ho := sh.ho
+	pend := sh.pending != nil
 	sh.mu.Unlock()
 	reason := "session lost"
 	if st.Err != nil {
 		reason = st.Err.Error()
 	}
 	switch {
+	case cur && pend:
+		go sh.failPending(fmt.Errorf("the successor's session was lost before the switch: %s", reason))
 	case cur:
 		go sh.announceGap(st.SessionID, sh.tracker(l).Confirmed(), reason)
 	case ho != nil && ho.cand == l:
