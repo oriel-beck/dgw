@@ -24,40 +24,12 @@ func runIntents(args []string, in io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
-	yes, appArg := false, ""
-	for i := 1; i < len(args); i++ {
-		switch {
-		case args[i] == "--yes" || args[i] == "-y":
-			yes = true
-		case args[i] == "--app" && i+1 < len(args):
-			i++
-			appArg = args[i]
-		default:
-			fmt.Fprint(stderr, usage)
-			return 2
-		}
+	st, appID, yes, done, code := openBot(args[1:], stderr)
+	if done == nil {
+		return code
 	}
-	path := strings.TrimSpace(os.Getenv("SQLITE_PATH"))
-	if path == "" {
-		path = "dgw.db"
-	}
-	if _, err := os.Stat(path); err != nil {
-		fmt.Fprintf(stderr, "dgw: no state file at %s (set SQLITE_PATH): %v\n", path, err)
-		return 1
-	}
-	root, err := store.OpenSQLite(path)
-	if err != nil {
-		fmt.Fprintf(stderr, "dgw: %v\n", err)
-		return 1
-	}
-	defer root.Close()
+	defer done()
 	ctx := context.Background()
-	appID, err := pickApp(ctx, root, appArg)
-	if err != nil {
-		fmt.Fprintf(stderr, "dgw: %v\n", err)
-		return 1
-	}
-	st := root.App(appID)
 	fmt.Fprintf(stdout, "Application %d\n", appID)
 
 	shards, err := st.LoadShards(ctx)
@@ -118,6 +90,44 @@ func names(mask uint64) string {
 		return "(none)"
 	}
 	return strings.Join(n, ", ")
+}
+
+// openBot parses [--yes] [--app ID], opens the state file (SQLITE_PATH)
+// and picks the bot. If done is nil, the command exits with code.
+func openBot(args []string, stderr io.Writer) (st store.Store, appID uint64, yes bool, done func(), code int) {
+	appArg := ""
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "--yes" || args[i] == "-y":
+			yes = true
+		case args[i] == "--app" && i+1 < len(args):
+			i++
+			appArg = args[i]
+		default:
+			fmt.Fprint(stderr, usage)
+			return nil, 0, false, nil, 2
+		}
+	}
+	path := strings.TrimSpace(os.Getenv("SQLITE_PATH"))
+	if path == "" {
+		path = "dgw.db"
+	}
+	if _, err := os.Stat(path); err != nil {
+		fmt.Fprintf(stderr, "dgw: no state file at %s (set SQLITE_PATH): %v\n", path, err)
+		return nil, 0, false, nil, 1
+	}
+	root, err := store.OpenSQLite(path)
+	if err != nil {
+		fmt.Fprintf(stderr, "dgw: %v\n", err)
+		return nil, 0, false, nil, 1
+	}
+	appID, err = pickApp(context.Background(), root, appArg)
+	if err != nil {
+		root.Close()
+		fmt.Fprintf(stderr, "dgw: %v\n", err)
+		return nil, 0, false, nil, 1
+	}
+	return root.App(appID), appID, yes, func() { root.Close() }, 0
 }
 
 // pickApp returns the application to act on: --app, or the only one with

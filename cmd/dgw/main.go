@@ -3,6 +3,7 @@
 //
 //	dgw all                       run every role in one process (standalone)
 //	dgw intents status|approve    show or approve a pending intent change
+//	dgw shards status|double      show the shards, or double their count
 //	dgw health                    exit 0 if the running dgw is ready (container health checks)
 //	dgw version                   print the version
 package main
@@ -36,6 +37,8 @@ commands:
   intents status [--app ID]          show the intents and any change waiting for approval
   intents approve [--yes] [--app ID] approve the waiting change (shows its cost first);
                                      --app picks the bot when the state file has several
+  shards status [--app ID]           show the shards and their server counts
+  shards double [--yes] [--app ID]   double the shard count without a gap (shows its cost first)
   health                  exit 0 if the dgw on REST_LISTEN is ready
   version                 print the version
 
@@ -55,6 +58,9 @@ var testHooks []func(*gateway.Config)
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "intents" {
 		return runIntents(args[1:], stdin, stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "shards" {
+		return runShards(args[1:], stdin, stdout, stderr)
 	}
 	if len(args) != 1 {
 		fmt.Fprint(stderr, usage)
