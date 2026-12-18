@@ -22,6 +22,7 @@ type IdentifyLimiter struct {
 
 	mu      sync.Mutex
 	buckets map[int]*bucket
+	hold    time.Time // no bucket's login before this
 }
 
 type bucket struct {
@@ -48,6 +49,9 @@ func (l *IdentifyLimiter) Wait(ctx context.Context, shardID int) (done func(), e
 	}
 	l.mu.Lock()
 	wait := time.Until(b.next)
+	if h := time.Until(l.hold); h > wait {
+		wait = h
+	}
 	l.mu.Unlock()
 	if wait > 0 {
 		t := time.NewTimer(wait)
@@ -65,6 +69,20 @@ func (l *IdentifyLimiter) Wait(ctx context.Context, shardID int) (done func(), e
 		l.mu.Unlock()
 		b.slot <- struct{}{}
 	}), nil
+}
+
+// HoldUntil keeps every bucket closed until one interval (plus the
+// margin) after last, a login whose bucket is unknown (made by the
+// previous run).
+func (l *IdentifyLimiter) HoldUntil(last time.Time) {
+	if last.IsZero() {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if t := last.Add(l.interval + l.interval/20); t.After(l.hold) {
+		l.hold = t
+	}
 }
 
 func (l *IdentifyLimiter) bucket(id int) *bucket {

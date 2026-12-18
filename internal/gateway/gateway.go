@@ -216,13 +216,19 @@ func Run(ctx context.Context, cfg Config) error {
 	pub := broker.NewPublisher(broker.PublisherConfig{URL: bot.URL, Names: bot.Names, MaxPendingBytes: cfg.MaxPendingBytes, Logger: log})
 	rs.status.pub.Store(pub)
 	limiter := NewIdentifyLimiter(gb.SessionStartLimit.MaxConcurrency, cfg.IdentifyInterval)
+	// The previous run may have logged in just before it stopped; which
+	// bucket is not saved, so every bucket waits.
+	limiter.HoldUntil(lastLogin(ctx, st))
 	waitIdentify := func(ctx context.Context, shardID int) (func(), error) {
 		done, err := limiter.Wait(ctx, shardID)
 		if err != nil {
 			return nil, err
 		}
 		budget.spend(ctx)
-		return done, nil
+		return func() {
+			done()
+			budget.sent(context.WithoutCancel(ctx))
+		}, nil
 	}
 	firstIntents := ctl.Desired()
 	log.Info("intents", "first_login", spec.Names(firstIntents), "allowed", spec.Names(ctl.Allowed()))
@@ -421,6 +427,25 @@ type loginBudget struct {
 	log   *slog.Logger
 	limit discord.SessionStartLimit
 	at    time.Time
+	last  time.Time // when the last identify was sent
+}
+
+// keyLoginBudget holds the budget as of the last login.
+const keyLoginBudget = "login_budget"
+
+// lastLogin returns when the previous run last sent an identify.
+func lastLogin(ctx context.Context, st store.Store) time.Time {
+	b, ok, err := st.LoadValue(ctx, keyLoginBudget)
+	if err != nil || !ok {
+		return time.Time{}
+	}
+	var v struct {
+		LastLogin int64 `json:"lastLogin"`
+	}
+	if json.Unmarshal(b, &v) != nil || v.LastLogin == 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(v.LastLogin)
 }
 
 func (b *loginBudget) set(l discord.SessionStartLimit) {
@@ -433,15 +458,34 @@ func (b *loginBudget) set(l discord.SessionStartLimit) {
 func (b *loginBudget) spend(ctx context.Context) {
 	b.mu.Lock()
 	b.limit.Remaining--
-	data, _ := json.Marshal(map[string]any{"total": b.limit.Total, "remaining": b.limit.Remaining,
-		"resetAt":        b.at.Add(time.Duration(b.limit.ResetAfter) * time.Millisecond).UnixMilli(),
-		"maxConcurrency": b.limit.MaxConcurrency})
 	remaining := b.limit.Remaining
 	b.mu.Unlock()
-	if err := b.store.SaveValue(ctx, "login_budget", data); err != nil {
-		b.log.Warn("saving the login budget failed", "err", err)
-	}
+	b.save(ctx)
 	if remaining < 100 {
 		b.log.Warn("few logins left today", "remaining", remaining)
+	}
+}
+
+// sent records that an identify went out, so a quick restart waits the
+// login interval after it.
+func (b *loginBudget) sent(ctx context.Context) {
+	b.mu.Lock()
+	b.last = time.Now()
+	b.mu.Unlock()
+	b.save(ctx)
+}
+
+func (b *loginBudget) save(ctx context.Context) {
+	b.mu.Lock()
+	v := map[string]any{"total": b.limit.Total, "remaining": b.limit.Remaining,
+		"resetAt":        b.at.Add(time.Duration(b.limit.ResetAfter) * time.Millisecond).UnixMilli(),
+		"maxConcurrency": b.limit.MaxConcurrency}
+	if !b.last.IsZero() {
+		v["lastLogin"] = b.last.UnixMilli()
+	}
+	data, _ := json.Marshal(v)
+	b.mu.Unlock()
+	if err := b.store.SaveValue(ctx, keyLoginBudget, data); err != nil {
+		b.log.Warn("saving the login budget failed", "err", err)
 	}
 }

@@ -90,3 +90,22 @@ func TestIdentifyLimiterCountsFromSend(t *testing.T) {
 		t.Fatal("bucket 0 is held; Wait must time out")
 	}
 }
+
+// A login of the previous run holds every bucket for one interval.
+func TestIdentifyLimiterHold(t *testing.T) {
+	const interval = 100 * time.Millisecond
+	l := NewIdentifyLimiter(4, interval)
+	last := time.Now().Add(-40 * time.Millisecond)
+	l.HoldUntil(last)
+	l.HoldUntil(time.Time{}) // no saved login: no change
+	for shard := range 4 {
+		done, err := l.Wait(context.Background(), shard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if since := time.Since(last); since < interval {
+			t.Fatalf("shard %d logged in %v after the previous run's login", shard, since)
+		}
+		done()
+	}
+}
