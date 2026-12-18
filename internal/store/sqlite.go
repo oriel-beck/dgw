@@ -192,6 +192,21 @@ func (s *SQLite) Apps(ctx context.Context) ([]uint64, error) {
 	return out, rows.Err()
 }
 
+// DeleteApp implements Store.
+func (s *SQLite) DeleteApp(ctx context.Context, appID uint64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("sqlite: delete application: %w", err)
+	}
+	defer tx.Rollback()
+	for _, table := range []string{"shard_sessions", "services", "kv", "cache_objects"} {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE app_id = ?", int64(appID)); err != nil {
+			return fmt.Errorf("sqlite: delete application: %w", err)
+		}
+	}
+	return tx.Commit()
+}
+
 // LoadShards implements Store.
 func (s *SQLite) LoadShards(ctx context.Context) ([]ShardState, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT shard_id, shard_count, session_id, resume_url, seq, intents, epoch, updated_at

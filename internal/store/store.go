@@ -92,6 +92,9 @@ type Store interface {
 	App(appID uint64) Store
 	// Apps lists the applications with saved state.
 	Apps(ctx context.Context) ([]uint64, error)
+	// DeleteApp deletes everything saved for an application, in one
+	// transaction.
+	DeleteApp(ctx context.Context, appID uint64) error
 
 	Close() error
 }

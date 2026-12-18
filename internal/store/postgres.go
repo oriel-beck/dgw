@@ -144,6 +144,18 @@ func (s *Postgres) Apps(ctx context.Context) ([]uint64, error) {
 	return out, nil
 }
 
+// DeleteApp implements Store.
+func (s *Postgres) DeleteApp(ctx context.Context, appID uint64) error {
+	var b pgx.Batch
+	for _, table := range []string{"shard_sessions", "services", "kv", "cache_objects"} {
+		b.Queue("DELETE FROM "+table+" WHERE app_id = $1", int64(appID))
+	}
+	if err := s.sendTx(ctx, &b); err != nil {
+		return fmt.Errorf("postgres: delete application: %w", err)
+	}
+	return nil
+}
+
 // LoadShards implements Store.
 func (s *Postgres) LoadShards(ctx context.Context) ([]ShardState, error) {
 	rows, err := s.pool.Query(ctx, `SELECT shard_id, shard_count, session_id, resume_url, seq, intents, epoch, updated_at

@@ -84,6 +84,24 @@ func testApps(t *testing.T, root store.Store) {
 	if err != nil || len(apps) != 2 || apps[0] != 1 || apps[1] != 2 {
 		t.Fatalf("apps %v %v", apps, err)
 	}
+	if err := root.DeleteApp(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	if sh, _ := a.LoadShards(ctx); len(sh) != 0 {
+		t.Fatalf("a's shards after DeleteApp: %+v", sh)
+	}
+	if sv, _ := a.LoadServices(ctx); len(sv) != 0 {
+		t.Fatalf("a's services after DeleteApp: %+v", sv)
+	}
+	if c, _ := a.LoadCache(ctx); len(c) != 0 {
+		t.Fatalf("a's cache after DeleteApp: %+v", c)
+	}
+	if sh, _ := b.LoadShards(ctx); len(sh) != 1 {
+		t.Fatalf("DeleteApp(1) touched b: %+v", sh)
+	}
+	if apps, _ := root.Apps(ctx); len(apps) != 1 || apps[0] != 2 {
+		t.Fatalf("apps after DeleteApp: %v", apps)
+	}
 	if err := a.Close(); err != nil {
 		t.Fatal(err)
 	}
