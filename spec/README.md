@@ -45,6 +45,13 @@ The body is Discord's `d`, unchanged. The AMQP `type` is the event name,
 grows per shard across sessions. With `ordering: guild`, one guild's events
 reach one instance at a time, in order.
 
+When dgw doubles the shard count, shard `p` of `N` hands its guilds to
+shards `p` and `p+N` of `2N`, one shard at a time, so for a while shards of
+both counts publish (`x-dgw-shard` `3/4` next to `5/8`). A guild's
+positions keep growing across the move: new sessions start at a higher
+epoch. Partitions and routing keys depend on the guild ID only, so queues
+and bindings do not change.
+
 A session's initial `GUILD_CREATE` burst is not published: it is state, not
 news. Fetch it from `GET /dgw/v1/guilds` instead.
 

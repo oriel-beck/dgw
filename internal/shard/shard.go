@@ -154,6 +154,7 @@ type line struct {
 	resumeURL string
 	epoch     int64
 	track     *tracker
+	guilds    int // in READY, plus joins, minus leaves
 }
 
 type lineExit struct {
@@ -499,6 +500,15 @@ func (sh *Shard) Epoch() int64 {
 	return sh.cur.epoch
 }
 
+// Guilds returns how many servers the shard holds: those in its session's
+// READY, plus joins and minus leaves since. A resumed session from an
+// earlier run counts from 0 until its next login.
+func (sh *Shard) Guilds() int {
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	return sh.cur.guilds
+}
+
 // Connected reports whether the publishing session is logged in or resumed
 // and receiving events.
 func (sh *Shard) Connected() bool { return sh.current().connected.Load() }
@@ -632,10 +642,14 @@ func (sh *Shard) publish(l *line, ev session.Event, sp *Split) {
 			t.skip(ev.Seq)
 			return
 		}
+		if !unavailable(ev.Data) {
+			sh.cur.guilds++ // joined
+		}
 	case "GUILD_DELETE":
-		if sh.initial[ev.ID] && !unavailable(ev.Data) {
-			// Left before it came back: a later GUILD_CREATE is a join.
+		if !unavailable(ev.Data) {
+			// Left. If before it came back, a later GUILD_CREATE is a join.
 			delete(sh.initial, ev.ID)
+			sh.cur.guilds = max(sh.cur.guilds-1, 0)
 		}
 	}
 	now := time.Now()
@@ -903,6 +917,7 @@ func (sh *Shard) onReady(l *line, ev session.Event) {
 	t.skip(ev.Seq)
 	sh.mu.Lock()
 	l.sessionID, l.resumeURL, l.epoch, l.track = ready.SessionID, ready.ResumeGatewayURL, epoch, t
+	l.guilds = len(ready.Guilds)
 	ho := sh.ho
 	if ho != nil && ho.cand == l {
 		// The new session of a handover: wait for its burst.

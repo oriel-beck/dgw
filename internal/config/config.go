@@ -30,6 +30,9 @@ type Config struct {
 	// IntentPolicy is auto, approve or locked.
 	IntentPolicy string
 	Shards       int
+	// AutoReshard doubles the shard count when a shard passes 1,800
+	// servers (AUTO_RESHARD=true). Default false: dgw warns instead.
+	AutoReshard bool
 	// SQLitePath is the standalone store's file.
 	SQLitePath string
 	// QueueType is classic (default) or quorum, for service queues.
@@ -69,6 +72,7 @@ func (c Config) LogValue() slog.Value {
 		slog.Any("allowed_intents", spec.Names(c.AllowedIntents)),
 		slog.String("intent_policy", c.IntentPolicy),
 		slog.Int("shards", c.Shards),
+		slog.Bool("auto_reshard", c.AutoReshard),
 		slog.String("sqlite_path", c.SQLitePath),
 		slog.String("queue_type", c.QueueType),
 		slog.Duration("service_ttl", c.ServiceTTL),
@@ -183,6 +187,13 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 			errs = append(errs, fmt.Errorf("SHARDS %q: want a positive number", s))
 		}
 		c.Shards = n
+	}
+	switch v := get("AUTO_RESHARD", "false"); v {
+	case "true":
+		c.AutoReshard = true
+	case "false":
+	default:
+		errs = append(errs, fmt.Errorf("AUTO_RESHARD %q: want true or false", v))
 	}
 	if c.QueueType != "classic" && c.QueueType != "quorum" {
 		errs = append(errs, fmt.Errorf("QUEUE_TYPE %q: want classic or quorum", c.QueueType))

@@ -40,8 +40,18 @@ type Config struct {
 	AllowedIntents uint64
 	// IntentPolicy is auto (default), approve or locked.
 	IntentPolicy string
-	// Shards overrides the shard count Discord recommends.
+	// Shards overrides the shard count Discord recommends. It also turns
+	// doubling off: the count stays what the operator set.
 	Shards int
+	// AutoReshard doubles the shard count when a shard holds more than
+	// ReshardWarn servers (AUTO_RESHARD). Without it dgw warns, and doubles
+	// when an operator asks ("dgw shards double").
+	AutoReshard bool
+	// ReshardWarn is that server count. Default DefaultReshardWarn (1800).
+	ReshardWarn int
+	// ReshardCheck is how often the shards' server counts and doubling
+	// requests are checked. Default 1 minute.
+	ReshardCheck time.Duration
 	// IdentifyInterval is the time between logins in one bucket. Default 5s.
 	IdentifyInterval time.Duration
 	// ShutdownTimeout bounds the wait for confirms on shutdown. Default 10s.
@@ -99,6 +109,12 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	if cfg.IdentifyInterval <= 0 {
 		cfg.IdentifyInterval = 5 * time.Second
+	}
+	if cfg.ReshardWarn <= 0 {
+		cfg.ReshardWarn = DefaultReshardWarn
+	}
+	if cfg.ReshardCheck <= 0 {
+		cfg.ReshardCheck = time.Minute
 	}
 	if cfg.ShutdownTimeout <= 0 {
 		cfg.ShutdownTimeout = 10 * time.Second
@@ -166,14 +182,20 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("load saved sessions: %w", err)
 	}
-	count := shardCount(gb.Shards, cfg.Shards, saved, log)
-	savedByID := map[int]*store.ShardState{}
-	for i := range saved {
-		if saved[i].ShardCount == count {
-			savedByID[saved[i].ShardID] = &saved[i]
+	slots, stale := planLayout(gb.Shards, cfg.Shards, saved, log)
+	for _, s := range stale {
+		// Replaced by a split before the restart.
+		if err := st.DeleteShard(ctx, s.ShardID, s.ShardCount); err != nil {
+			return fmt.Errorf("delete a replaced session: %w", err)
 		}
 	}
-	log.Info("starting gateway", "shards", count, "saved_sessions", len(savedByID),
+	resumable := 0
+	for _, s := range slots {
+		if s.saved != nil {
+			resumable++
+		}
+	}
+	log.Info("starting gateway", "shards", len(slots), "saved_sessions", resumable,
 		"max_concurrency", gb.SessionStartLimit.MaxConcurrency,
 		"logins_remaining", gb.SessionStartLimit.Remaining, "logins_total", gb.SessionStartLimit.Total)
 
@@ -257,6 +279,9 @@ func Run(ctx context.Context, cfg Config) error {
 	// stops dgw; a split's successor that fails before taking over, or
 	// an old shard closed after its split, does not.
 	run := func(sh *shard.Shard) {
+		if runCtx.Err() != nil {
+			return // shutting down
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -269,12 +294,33 @@ func Run(ctx context.Context, cfg Config) error {
 			}
 		}()
 	}
-	for id := 0; id < count; id++ {
-		sh := shard.New(shardConfig(id, count, savedByID[id]))
+	for _, s := range slots {
+		sh := shard.New(shardConfig(s.id, s.count, s.saved))
 		fl.add(sh)
 		run(sh)
 	}
 	rs.status.fleet.Store(fl)
+	rsh := &resharder{fleet: fl, store: st, cache: state, log: log, auto: cfg.AutoReshard, warnAt: cfg.ReshardWarn,
+		limit: func(ctx context.Context) (discord.SessionStartLimit, error) {
+			gb, err := api.GatewayBot(ctx)
+			if err != nil {
+				return discord.SessionStartLimit{}, err
+			}
+			budget.set(gb.SessionStartLimit)
+			return gb.SessionStartLimit, nil
+		},
+		newSplit: func(old *shard.Shard) (*shard.Split, error) {
+			return shard.NewSplit(old, shardConfig(0, 0, nil), shardConfig(0, 0, nil))
+		},
+		run: run}
+	if cfg.Shards > 0 {
+		rsh.disabled = "SHARDS is set: raise it and restart (with a gap) to change the count"
+	}
+	reshardDone := make(chan struct{})
+	go func() {
+		defer close(reshardDone)
+		rsh.loop(runCtx, cfg.ReshardCheck)
+	}()
 	ctlDone := make(chan struct{})
 	go func() {
 		defer close(ctlDone)
@@ -290,6 +336,7 @@ func Run(ctx context.Context, cfg Config) error {
 	}()
 	wg.Wait()
 	cancel()
+	<-reshardDone
 	<-saverDone
 
 	// Shutdown: the sessions are closed (resumable) and their events
@@ -347,20 +394,6 @@ func rejected(err error) bool {
 // shardCount picks the shard count: an explicit setting, else the saved
 // count (changing it needs an explicit restart), else Discord's
 // recommendation.
-func shardCount(recommended, configured int, saved []store.ShardState, log *slog.Logger) int {
-	if configured > 0 {
-		return configured
-	}
-	if len(saved) > 0 {
-		n := saved[len(saved)-1].ShardCount // LoadShards orders by count
-		if n != recommended {
-			log.Warn("keeping the saved shard count; Discord recommends another", "saved", n, "recommended", recommended)
-		}
-		return n
-	}
-	return max(recommended, 1)
-}
-
 // saver writes changed shard states in one batch per interval.
 type saver struct {
 	store store.Store

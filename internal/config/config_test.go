@@ -23,8 +23,12 @@ func TestMinimal(t *testing.T) {
 		c.Intents != 0 || c.AllowedIntents != 0 || c.IntentPolicy != "auto" || c.Shards != 0 || c.LogLevel != slog.LevelInfo || c.SQLitePath != "dgw.db" ||
 		c.QueueType != "classic" || c.ServiceTTL != 24*time.Hour ||
 		c.RESTListen != "127.0.0.1:8833" || c.RESTURL != "" || c.RESTSecret != "" || c.RESTGlobalPerSecond != 50 ||
-		c.RESTMaxBody != 100<<20 || c.RESTMaxTotalBody != 256<<20 {
+		c.RESTMaxBody != 100<<20 || c.RESTMaxTotalBody != 256<<20 || c.AutoReshard {
 		t.Fatalf("%+v", c)
+	}
+	c, err = Load(env(map[string]string{"DISCORD_TOKEN": "abc", "AMQP_URL": "amqp://h/", "AUTO_RESHARD": "true"}))
+	if err != nil || !c.AutoReshard {
+		t.Fatalf("AUTO_RESHARD=true: %v %v", c.AutoReshard, err)
 	}
 }
 
@@ -56,8 +60,8 @@ func TestREST(t *testing.T) {
 func TestErrors(t *testing.T) {
 	_, err := Load(env(map[string]string{"INTENTS": "NOPE", "NAMESPACE": "a.b", "SHARDS": "0", "LOG_FORMAT": "xml",
 		"QUEUE_TYPE": "stream", "SERVICE_TTL": "soon",
-		"ALLOWED_INTENTS": "NOPE", "INTENT_POLICY": "yolo"}))
-	for _, want := range []string{"DISCORD_TOKEN", "AMQP_URL", "INTENTS", "NAMESPACE", "SHARDS", "LOG_FORMAT", "QUEUE_TYPE", "SERVICE_TTL", "ALLOWED_INTENTS", "INTENT_POLICY"} {
+		"ALLOWED_INTENTS": "NOPE", "INTENT_POLICY": "yolo", "AUTO_RESHARD": "yes"}))
+	for _, want := range []string{"DISCORD_TOKEN", "AMQP_URL", "INTENTS", "NAMESPACE", "SHARDS", "LOG_FORMAT", "QUEUE_TYPE", "SERVICE_TTL", "ALLOWED_INTENTS", "INTENT_POLICY", "AUTO_RESHARD"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("error %v does not mention %s", err, want)
 		}

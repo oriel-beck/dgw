@@ -71,7 +71,7 @@
       },
       "headers": {
         "x-dgw-v": { "type": "integer", "description": "Protocol version." },
-        "x-dgw-shard": { "type": "string", "format": "{shardId}/{shardCount}", "description": "The shard that received it." },
+        "x-dgw-shard": { "type": "string", "format": "{shardId}/{shardCount}", "description": "The shard that received it. While the shard count doubles, shards of both counts publish." },
         "x-dgw-pos": { "type": "string", "format": "{epoch}-{seq}", "description": "The event's position: compare epoch first, then seq. Positions grow within a shard, across new sessions too (each new session has a higher epoch). Guild state served over HTTP carries the same positions, so the newest version of an object wins." },
         "x-dgw-received-ms": { "type": "integer", "description": "When dgw received it, in Unix milliseconds." }
       },
