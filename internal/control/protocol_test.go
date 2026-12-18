@@ -10,7 +10,7 @@ func TestDecode(t *testing.T) {
 		body, code string
 	}{
 		{`nope`, CodeBadRequest},
-		{`{"type":"register","v":2,"service":"a","instanceId":"i"}`, CodeBadRequest},
+		{`{"type":"register","v":2,"service":"a","instanceId":"i"}`, CodeUnsupportedVersion},
 		{`{"type":"dance","v":1,"service":"a","instanceId":"i"}`, CodeBadRequest},
 		{`{"type":"heartbeat","v":1,"service":"Bad.Name","instanceId":"i"}`, CodeBadRequest},
 		{`{"type":"heartbeat","v":1,"service":"a","instanceId":"has space"}`, CodeBadRequest},

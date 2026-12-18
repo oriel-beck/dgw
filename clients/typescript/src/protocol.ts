@@ -61,7 +61,8 @@ export type RejectCode =
   | 'BAD_REQUEST'
   | 'UNKNOWN_INSTANCE'
   | 'RATE_LIMITED'
-  | 'SHARD_NOT_CONNECTED';
+  | 'SHARD_NOT_CONNECTED'
+  | 'UNSUPPORTED_VERSION';
 
 export interface Reply {
   status: Status;
@@ -86,6 +87,8 @@ export interface Reply {
   nonce?: string;
   /** With RATE_LIMITED: when to retry. */
   retryAfterMs?: number;
+  /** With UNSUPPORTED_VERSION: the protocol versions dgw accepts. */
+  supportedVersions?: number[];
 }
 
 /** Names under a namespace; mirrors broker.Names. */

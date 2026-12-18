@@ -277,7 +277,7 @@ func TestRejections(t *testing.T) {
 	if r := h.register("rej", "i1", map[string]any{"events": []string{"GUILD_CREATE"}}); r.Code != CodeEventNotCovered {
 		t.Errorf("uncovered: %+v", r)
 	}
-	if r := h.register("rej", "i1", map[string]any{"v": 9}); r.Code != CodeBadRequest {
+	if r := h.register("rej", "i1", map[string]any{"v": 9}); r.Code != CodeUnsupportedVersion || !slices.Equal(r.SupportedVersions, []int{1}) {
 		t.Errorf("version: %+v", r)
 	}
 	if r := h.register("rej", "i1", nil); r.Status != StatusActive {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -16,6 +17,10 @@ import (
 
 // Version is the protocol version, "v" in every request.
 const Version = 1
+
+// SupportedVersions are the versions dgw accepts: the current major
+// version and the previous one, once there is one.
+var SupportedVersions = []int{Version}
 
 // Request types.
 const (
@@ -52,6 +57,9 @@ const (
 	CodeRateLimited = "RATE_LIMITED"
 	// CodeNotConnected: the shard's session is not connected right now.
 	CodeNotConnected = "SHARD_NOT_CONNECTED"
+	// CodeUnsupportedVersion: "v" is not in SupportedVersions, listed in
+	// the reply's supportedVersions.
+	CodeUnsupportedVersion = "UNSUPPORTED_VERSION"
 )
 
 // Modes and orderings.
@@ -118,6 +126,8 @@ type Reply struct {
 	Nonce string `json:"nonce,omitempty"`
 	// RetryAfterMs comes with RATE_LIMITED.
 	RetryAfterMs int64 `json:"retryAfterMs,omitempty"`
+	// SupportedVersions comes with UNSUPPORTED_VERSION.
+	SupportedVersions []int `json:"supportedVersions,omitempty"`
 }
 
 // rejection is a request control refuses.
@@ -135,9 +145,13 @@ func reject(code, format string, args ...any) *rejection {
 }
 
 func (r *rejection) reply() Reply {
-	return Reply{Status: StatusRejected, Code: r.code, Message: r.msg, Queues: []string{},
+	rep := Reply{Status: StatusRejected, Code: r.code, Message: r.msg, Queues: []string{},
 		Partitions: []int{}, MissingIntents: orEmpty(r.missing), BlockedIntents: []string{},
 		RetryAfterMs: r.retryAfter.Milliseconds()}
+	if r.code == CodeUnsupportedVersion {
+		rep.SupportedVersions = SupportedVersions
+	}
+	return rep
 }
 
 func orEmpty[T any](s []T) []T {
@@ -172,8 +186,8 @@ func decode(body []byte) (Request, *rejection) {
 	if err := json.Unmarshal(body, &r); err != nil {
 		return r, reject(CodeBadRequest, "not a JSON request: %v", err)
 	}
-	if r.V != Version {
-		return r, reject(CodeBadRequest, "protocol version %d is not supported; use %d", r.V, Version)
+	if !slices.Contains(SupportedVersions, r.V) {
+		return r, reject(CodeUnsupportedVersion, "protocol version %d is not supported; use one of %v", r.V, SupportedVersions)
 	}
 	switch r.Type {
 	case TypeRegister, TypeHeartbeat, TypeUnregister, TypeCommand:
