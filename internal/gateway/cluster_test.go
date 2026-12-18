@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -215,4 +218,73 @@ func TestClusterControl(t *testing.T) {
 	if after := a.Stats(); after.Identifies != before.Identifies || after.Resumes != before.Resumes {
 		t.Fatalf("the failover touched the sessions: %+v -> %+v", before, after)
 	}
+}
+
+func (e *clusterEnv) rest(id string) (base string, stop func()) {
+	addr := freeTCPAddr(e.t)
+	cfg := RESTRoleConfig{ID: id, Store: e.db.Open(e.t), Box: e.cfg.Box, Redis: e.rdb, Listen: addr,
+		APIURL: e.cfg.Bot.APIURL, LeaseTTL: 3 * time.Second, LeaseRenew: time.Second, Logger: e.cfg.Logger}
+	return "http://" + addr, e.goRun("rest "+id, func(ctx context.Context) error { return RunREST(ctx, cfg) })
+}
+
+func freeTCPAddr(t *testing.T) string {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return ln.Addr().String()
+}
+
+// Only the active rest process calls Discord; the standby forwards to it,
+// and takes over when it stops.
+func TestClusterREST(t *testing.T) {
+	a := fakediscord.New(fakediscord.Config{Token: "token-6101", ApplicationID: 6101, BotUserID: 6102,
+		IdentifyInterval: 10 * time.Millisecond, HeartbeatInterval: time.Second,
+		Guilds: []fakediscord.Guild{{ID: 1 << 22}}})
+	defer a.Close()
+	e := newClusterEnv(t, a)
+	e.control("c1")
+	e.worker("w1")
+	r1, stopR1 := e.rest("r1")
+	waitFor(t, "r1 active", func() bool {
+		ls, _ := e.st.Leases(context.Background(), "rest")
+		return len(ls) == 1 && ls[0].Holder == "r1"
+	})
+	r2, _ := e.rest("r2")
+	reg := e.client(a.Token()).Register("svc", "i1", "GUILDS")
+	if reg.Status == control.StatusRejected || reg.RestSecret == "" {
+		t.Fatalf("register: %+v", reg)
+	}
+	waitFor(t, "the session", func() bool { return connected(a) == 1 })
+	call := func(base string) int {
+		req, _ := http.NewRequest("GET", base+"/api/v10/users/@me", nil)
+		req.Header.Set("Authorization", "Bot "+reg.RestSecret)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return 0
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	for _, base := range []string{r1, r2} {
+		waitFor(t, "REST through "+base, func() bool { return call(base) == 200 })
+	}
+	waitFor(t, "guild state through the standby", func() bool {
+		code, body := stateGet(t, r2+StatePrefix+"/guilds/"+fmt.Sprint(1<<22), "Bot "+reg.RestSecret)
+		return code == 200 && strings.Contains(body, `"asOf"`)
+	})
+	if code := call(r2 + "/x"); code == 200 {
+		t.Fatal("bad path accepted")
+	}
+	stopR1()
+	waitFor(t, "r2 takes over", func() bool { return call(r2) == 200 && e.holderOf("rest") == "r2" })
+}
+
+func (e *clusterEnv) holderOf(lease string) string {
+	ls, _ := e.st.Leases(context.Background(), lease)
+	if len(ls) == 1 && ls[0].Valid {
+		return ls[0].Holder
+	}
+	return ""
 }

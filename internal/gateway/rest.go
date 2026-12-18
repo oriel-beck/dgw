@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -36,7 +37,11 @@ const keyRESTSecret = "rest.secret"
 type front struct {
 	srv  *http.Server
 	url  string
-	done chan struct{}
+	addr string // the listen address
+	// forward, if set, may serve a REST or state request instead (a
+	// standby rest process forwarding it); it reports whether it did.
+	forward atomic.Pointer[func(w http.ResponseWriter, r *http.Request) bool]
+	done    chan struct{}
 	// base reports whether the parts outside the bots are ready (the bot
 	// manager's control connection).
 	base func() bool
@@ -80,7 +85,7 @@ func startFront(listen, url string, base func() bool, log *slog.Logger) (*front,
 	if url == "" {
 		url = defaultURL(ln.Addr().(*net.TCPAddr))
 	}
-	f := &front{url: url, done: make(chan struct{}), base: base, log: log}
+	f := &front{url: url, addr: ln.Addr().String(), done: make(chan struct{}), base: base, log: log}
 	mux := http.NewServeMux()
 	mux.Handle(rest.Prefix+"/", http.HandlerFunc(f.serveBot))
 	mux.Handle(StatePrefix+"/", http.HandlerFunc(f.serveBot))
@@ -161,6 +166,9 @@ func (f *front) pick(r *http.Request) *botHTTP {
 }
 
 func (f *front) serveBot(w http.ResponseWriter, r *http.Request) {
+	if fw := f.forward.Load(); fw != nil && (*fw)(w, r) {
+		return
+	}
 	if b := f.pick(r); b != nil {
 		b.handler.ServeHTTP(w, r)
 		return
