@@ -136,3 +136,56 @@ func TestRedisScriptReloaded(t *testing.T) {
 		t.Fatalf("channels %v", names(t, g.Channels))
 	}
 }
+
+// In a cluster each shard's guilds are written with the epoch of the
+// lease on that shard, not the process's: a shard moving to a process
+// that started earlier (a lower process writer epoch) still wins over its
+// old owner, whose lease epoch is lower.
+func TestRedisShardWriters(t *testing.T) {
+	ctx := context.Background()
+	rdb, app := redisClient(t)
+	// Shard 0 of 2: 8388608; shard 1: 4194304.
+	a := NewRedis(rdb, app, 50, nil) // the newer process
+	a.SetShardCount(2)
+	a.SetShardWriter(0, 2, 100)
+	a.SetShardWriter(1, 2, 101)
+	a.Apply("GUILD_CREATE", json.RawMessage(`{"id":"8388608","channels":[{"id":"1","name":"a"}]}`), Pos{1, 1})
+	a.Apply("GUILD_CREATE", json.RawMessage(guildCreate), Pos{1, 2})
+	flush(t, a)
+
+	b := NewRedis(rdb, app, 10, nil) // started earlier
+	b.SetShardCount(2)
+	if err := b.Fence(ctx, 0, 2, 200); err != nil {
+		t.Fatal(err)
+	}
+	b.SetShardWriter(0, 2, 200)
+	if err := b.LoadShard(ctx, 0, 2); err != nil {
+		t.Fatal(err)
+	}
+	b.mu.RLock()
+	_, has0 := b.guilds[8388608]
+	_, has1 := b.guilds[4194304]
+	b.mu.RUnlock()
+	if !has0 || has1 {
+		t.Fatalf("LoadShard loaded shard 0: %v, shard 1: %v", has0, has1)
+	}
+	b.Apply("CHANNEL_UPDATE", json.RawMessage(`{"id":"1","guild_id":"8388608","name":"b"}`), Pos{1, 3})
+	flush(t, b)
+	// a still writes both; only its shard 1 write lands.
+	a.Apply("CHANNEL_UPDATE", json.RawMessage(`{"id":"1","guild_id":"8388608","name":"stale"}`), Pos{1, 3})
+	a.Apply("CHANNEL_UPDATE", json.RawMessage(`{"id":"10","guild_id":"4194304","name":"mine"}`), Pos{1, 4})
+	flush(t, a)
+	g0, _ := guildOf(t, b, 8388608)
+	g1, _ := guildOf(t, b, 4194304)
+	if !eq(names(t, g0.Channels), []string{"1:b"}) || !eq(names(t, g1.Channels), []string{"10:mine", "11:voice"}) {
+		t.Fatalf("shard 0 %v, shard 1 %v", names(t, g0.Channels), names(t, g1.Channels))
+	}
+	// a hands shard 0 over for good: it forgets those guilds.
+	a.ForgetShard(0, 2)
+	a.mu.RLock()
+	_, still := a.guilds[8388608]
+	a.mu.RUnlock()
+	if still {
+		t.Fatal("ForgetShard kept the guild")
+	}
+}

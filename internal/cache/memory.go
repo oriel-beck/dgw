@@ -69,6 +69,11 @@ type Memory struct {
 	writer int64
 	// off keeps only the bot user and application (CACHE=off).
 	off bool
+	// shardWriters, in a cluster, are the lease epochs of the shards this
+	// process runs (shard count writerCount): each guild's rows carry its
+	// shard's. Others use writer.
+	writerCount  int
+	shardWriters map[int]int64
 
 	mu     sync.RWMutex
 	guilds map[uint64]*guild
@@ -715,6 +720,9 @@ func (c *Memory) Flush(ctx context.Context) error {
 		}
 		rows = append(rows, r)
 	}
+	for i := range rows {
+		rows[i].Writer = c.writerFor(rows[i].GuildID)
+	}
 	c.mu.Unlock()
 
 	err := c.st.SaveCache(ctx, rows)
@@ -740,6 +748,95 @@ func (c *Memory) Flush(ctx context.Context) error {
 func (g *guild) status(gid uint64, writer int64) store.CacheRow {
 	return store.CacheRow{Kind: store.CacheStatus, GuildID: gid, ID: gid, Writer: writer,
 		Epoch: g.last.Epoch, Seq: g.last.Seq, Data: []byte(`{"unavailable":true}`)}
+}
+
+// SetShardWriter makes the rows of shard shard's guilds (of count) carry
+// writer: the epoch of this process's lease on the shard.
+func (c *Memory) SetShardWriter(shard, count int, writer int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.writerCount != count {
+		c.writerCount, c.shardWriters = count, map[int]int64{}
+	}
+	c.shardWriters[shard] = writer
+}
+
+// writerFor is the writer epoch of guild gid's rows. Called with c.mu
+// held.
+func (c *Memory) writerFor(gid uint64) int64 {
+	if c.writerCount > 0 {
+		if w, ok := c.shardWriters[int((gid>>22)%uint64(c.writerCount))]; ok {
+			return w
+		}
+	}
+	return c.writer
+}
+
+// guildLoader is a Sink that loads some guilds only (RedisSink).
+type guildLoader interface {
+	LoadGuilds(ctx context.Context, keep func(uint64) bool) ([]store.CacheRow, error)
+}
+
+// LoadShard replaces what the cache holds for shard shard (of count) with
+// the saved state: a process that takes a shard over loads its guilds.
+func (c *Memory) LoadShard(ctx context.Context, shard, count int) error {
+	if c.st == nil || c.off {
+		return nil
+	}
+	keep := func(id uint64) bool { return int((id>>22)%uint64(count)) == shard }
+	var rows []store.CacheRow
+	var err error
+	if gl, ok := c.st.(guildLoader); ok {
+		rows, err = gl.LoadGuilds(ctx, keep)
+	} else {
+		rows, err = c.st.LoadCache(ctx)
+	}
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.forgetLocked(keep)
+	for _, r := range rows {
+		if !keep(r.GuildID) {
+			continue
+		}
+		g := c.guilds[r.GuildID]
+		if g == nil {
+			g = newGuild()
+			c.guilds[r.GuildID] = g
+		}
+		g.add(r)
+	}
+	for id, g := range c.guilds {
+		if keep(id) && g.base.data == nil {
+			delete(c.guilds, id)
+		}
+	}
+	return nil
+}
+
+// ForgetShard drops shard shard's guilds (of count) from memory, saved or
+// not: the shard moved to another process. Flush first to keep changes.
+func (c *Memory) ForgetShard(shard, count int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.forgetLocked(func(id uint64) bool { return int((id>>22)%uint64(count)) == shard })
+	delete(c.shardWriters, shard)
+}
+
+func (c *Memory) forgetLocked(match func(uint64) bool) {
+	for id := range c.guilds {
+		if match(id) {
+			delete(c.guilds, id)
+			delete(c.dirtyGuilds, id)
+		}
+	}
+	for k := range c.dirty {
+		if match(k.guild) {
+			delete(c.dirty, k)
+		}
+	}
 }
 
 func row(kind string, gid, id uint64, o object) store.CacheRow {
