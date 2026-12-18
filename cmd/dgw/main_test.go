@@ -220,7 +220,13 @@ func (h *harness) join() {
 // launch runs the binary with extra environment variables.
 func (h *harness) launch(env ...string) *exec.Cmd {
 	h.t.Helper()
-	cmd := exec.Command(h.bin, "all")
+	return h.launchCmd("all", env...)
+}
+
+// launchCmd runs dgw <command> with extra environment variables.
+func (h *harness) launchCmd(command string, env ...string) *exec.Cmd {
+	h.t.Helper()
+	cmd := exec.Command(h.bin, command)
 	cmd.Env = append(append([]string(nil), h.env...), env...)
 	cmd.Stdout, cmd.Stderr = &h.out, &h.out
 	if err := cmd.Start(); err != nil {
