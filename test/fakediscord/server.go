@@ -237,6 +237,15 @@ func (s *Server) ResumeURL() string { return s.GatewayURL() + "/resume" }
 // Token returns the bot token clients must use.
 func (s *Server) Token() string { return s.cfg.Token }
 
+// SetTokenValid makes the bot token rejected (false: 401 on REST, 4004 on
+// identify and resume, as after a reset in the Developer Portal) or
+// accepted again (true).
+func (s *Server) SetTokenValid(ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tokenReset = !ok
+}
+
 // Stats returns a copy of the counters.
 func (s *Server) Stats() Stats {
 	s.mu.Lock()

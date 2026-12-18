@@ -344,6 +344,38 @@ func TestBadBotToken(t *testing.T) {
 	}
 }
 
+// A token check that succeeds makes bot-token requests flow again.
+func TestBotTokenAcceptedAgain(t *testing.T) {
+	e := newEnv(t, fakediscord.Config{}, nil)
+	e.srv.SetTokenValid(false)
+	if resp, _ := e.call(t, "GET", "/users/@me", bot, nil); resp.StatusCode != 401 || e.proxy.Healthy() {
+		t.Fatalf("%d healthy=%v", resp.StatusCode, e.proxy.Healthy())
+	}
+	check := func(ctx context.Context) int {
+		req, _ := http.NewRequestWithContext(ctx, "GET", e.srv.URL()+"/api/v10/gateway/bot", nil)
+		resp, err := (&http.Client{Transport: e.proxy.Transport()}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	// Without the mark, dgw's own requests are refused locally too.
+	if code := check(context.Background()); code != 503 {
+		t.Fatalf("unmarked: %d", code)
+	}
+	if code := check(WithTokenCheck(context.Background())); code != 401 || e.proxy.Healthy() {
+		t.Fatalf("check while rejected: %d", code)
+	}
+	e.srv.SetTokenValid(true)
+	if code := check(WithTokenCheck(context.Background())); code != 200 || !e.proxy.Healthy() {
+		t.Fatalf("check: %d healthy=%v", code, e.proxy.Healthy())
+	}
+	if resp, b := e.call(t, "GET", "/users/@me", bot, nil); resp.StatusCode != 200 {
+		t.Fatalf("%d %s", resp.StatusCode, b)
+	}
+}
+
 // Above InvalidLimit 401/403/429 responses, requests are answered locally.
 func TestInvalidRequestBudget(t *testing.T) {
 	e := newEnv(t, fakediscord.Config{}, func(c *Config) { c.InvalidLimit = 3 })

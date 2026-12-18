@@ -133,8 +133,18 @@ func New(cfg Config) (*Proxy, error) {
 }
 
 // Healthy is false once Discord rejected the bot token: bot-token requests
-// are then answered locally until a restart with a working token.
+// are then answered locally until a request made with WithTokenCheck
+// succeeds.
 func (p *Proxy) Healthy() bool { return !p.badToken.Load() }
+
+type tokenCheckKey struct{}
+
+// WithTokenCheck marks dgw's own requests that check a rejected token
+// again: they are sent to Discord, and a success makes the proxy forward
+// bot-token requests again.
+func WithTokenCheck(ctx context.Context) context.Context {
+	return context.WithValue(ctx, tokenCheckKey{}, true)
+}
 
 // Stats returns the counts per service.
 func (p *Proxy) Stats() map[string]ServiceStats {
@@ -200,7 +210,7 @@ func (p *Proxy) do(ctx context.Context, c *call) (*http.Response, error) {
 		return local(503, map[string]any{"message": "dgw: too many invalid requests (401, 403, 429) in the last 10 minutes; " +
 			"answering locally until the count drops", "code": "INVALID_REQUEST_BUDGET"}, 0), nil
 	}
-	if !r.ownToken && p.badToken.Load() {
+	if !r.ownToken && p.badToken.Load() && ctx.Value(tokenCheckKey{}) == nil {
 		p.count(c.service, func(s *ServiceStats) { s.Rejected++ })
 		return local(503, map[string]any{"message": "dgw: Discord rejected the bot token", "code": "BOT_TOKEN_INVALID"}, 0), nil
 	}
@@ -294,10 +304,13 @@ func (p *Proxy) do(ctx context.Context, c *call) (*http.Response, error) {
 		case http.StatusUnauthorized:
 			p.invalid.add(now)
 			if !r.ownToken && !p.badToken.Swap(true) {
-				p.log.Error("Discord rejected the bot token: bot-token requests are refused until dgw restarts with a valid one")
+				p.log.Error("Discord rejected the bot token: bot-token requests are refused until it is accepted again")
 			}
 		case http.StatusForbidden:
 			p.invalid.add(now)
+		}
+		if resp.StatusCode/100 == 2 && !r.ownToken && p.badToken.Swap(false) {
+			p.log.Info("Discord accepted the bot token again")
 		}
 		if resp.StatusCode >= 500 {
 			p.count(c.service, func(s *ServiceStats) { s.Errors++ })
