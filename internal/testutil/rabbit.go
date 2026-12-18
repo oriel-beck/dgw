@@ -93,6 +93,7 @@ func RunWithRabbit(m *testing.M, rabbit **Rabbit) {
 	*rabbit = r
 	code := m.Run()
 	r.Stop()
+	StopServices()
 	os.Exit(code)
 }
 
