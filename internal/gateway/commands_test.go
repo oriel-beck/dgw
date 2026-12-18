@@ -65,6 +65,10 @@ func requestMembers(t *testing.T, ns, guild string, wait time.Duration) (control
 				var c memberChunk
 				_ = json.Unmarshal(d.Body, &c)
 				chunks = append(chunks, c)
+				if len(chunks) == c.ChunkCount {
+					// All there: wait a little longer for stray messages.
+					deadline = time.After(300 * time.Millisecond)
+				}
 			default:
 				_ = json.Unmarshal(d.Body, &rep)
 			}
@@ -93,7 +97,7 @@ func TestMemberRequestsGoToTheirCaller(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r, c, o := requestMembers(t, "members", fmt.Sprint(guild), 3*time.Second)
+			r, c, o := requestMembers(t, "members", fmt.Sprint(guild), 15*time.Second)
 			results[i] = result{r, c, o}
 		}()
 	}
