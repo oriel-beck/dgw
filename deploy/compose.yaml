@@ -1,16 +1,22 @@
 # Standalone dgw: RabbitMQ and dgw, plus the echo bot with --profile echo.
 #
-#   cp deploy/.env.example deploy/.env      # then put your bot token in it
+#   docker compose -f deploy/compose.yaml build dgw
+#   docker run --rm dgw:local keygen        # prints the join key, JOIN_KEY_HASH and TOKEN_KEY
+#   cp deploy/.env.example deploy/.env      # then fill it in (see the comments there)
 #   docker compose -f deploy/compose.yaml up -d
 #   docker compose -f deploy/compose.yaml --profile echo up -d   # with the echo bot
 #
-# Bots on this compose network connect to amqp://dgw:${RABBITMQ_PASSWORD}@rabbitmq:5672/;
-# dgw sends them the REST proxy's URL and secret when they register.
+# Bots join by registering: they connect to the bootstrap vhost
+#   amqp://dgw-bootstrap:<password>@rabbitmq:5672/dgw-bootstrap
+# (docker compose -f deploy/compose.yaml exec dgw dgw join-info prints it)
+# and send their bot token and the join key. dgw then runs the bot and
+# replies with the bot's own RabbitMQ login and REST proxy secret.
 name: dgw
 
 services:
   rabbitmq:
-    image: rabbitmq:4.4.2-alpine
+    # The management plugin: dgw creates a vhost and user per bot through it.
+    image: rabbitmq:4.4.2-management-alpine
     restart: unless-stopped
     environment:
       RABBITMQ_DEFAULT_USER: dgw
@@ -33,8 +39,11 @@ services:
       rabbitmq:
         condition: service_healthy
     environment:
-      DISCORD_TOKEN: ${DISCORD_TOKEN:?put DISCORD_TOKEN in deploy/.env}
+      JOIN_KEY_HASH: ${JOIN_KEY_HASH:?put JOIN_KEY_HASH in deploy/.env (docker run --rm dgw:local keygen)}
+      TOKEN_KEY: ${TOKEN_KEY:?put TOKEN_KEY in deploy/.env (docker run --rm dgw:local keygen)}
       AMQP_URL: amqp://dgw:${RABBITMQ_PASSWORD:-dgw}@rabbitmq:5672/
+      # Empty: dgw generates one (dgw join-info prints it).
+      BOOTSTRAP_PASSWORD: ${BOOTSTRAP_PASSWORD:-}
       REST_URL: http://dgw:8833/api/v10
     volumes:
       - dgw:/data
@@ -54,7 +63,9 @@ services:
       dgw:
         condition: service_started
     environment:
-      AMQP_URL: amqp://dgw:${RABBITMQ_PASSWORD:-dgw}@rabbitmq:5672/
+      AMQP_URL: amqp://dgw-bootstrap:${BOOTSTRAP_PASSWORD:-}@rabbitmq:5672/dgw-bootstrap
+      JOIN_KEY: ${JOIN_KEY:-}
+      DISCORD_TOKEN: ${DISCORD_TOKEN:-}
 
 volumes:
   rabbitmq:
