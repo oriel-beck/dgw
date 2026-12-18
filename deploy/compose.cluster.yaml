@@ -1,0 +1,113 @@
+# dgw in cluster mode, on one Docker host: RabbitMQ, PostgreSQL, Valkey,
+# two control processes (one active), two rest processes (one active) and
+# two gateway workers. It reads the same deploy/.env as compose.yaml (the
+# JOIN_KEY_HASH and TOKEN_KEY from dgw keygen), plus POSTGRES_PASSWORD.
+#
+#   docker compose -f deploy/compose.yaml build dgw
+#   docker compose -f deploy/compose.cluster.yaml up -d
+#   docker compose -f deploy/compose.cluster.yaml up -d --scale gateway=4   # more workers
+#
+# A rolling update replaces the workers one at a time: each hands its
+# shards over (SIGTERM, then up to stop_grace_period) and another worker
+# resumes them without a login. Restart control and rest the same way;
+# the standby takes over within about 30 seconds if the active one dies.
+#
+# Bots join as with compose.yaml: through the bootstrap vhost
+# (docker compose -f deploy/compose.cluster.yaml exec control dgw join-info).
+# Instances reach the REST proxy at http://rest:8833/api/v10; the name
+# resolves to both rest processes and a standby forwards to the active one.
+name: dgw-cluster
+
+x-dgw: &dgw
+  image: dgw:local
+  restart: unless-stopped
+  stop_grace_period: 30s
+  depends_on:
+    rabbitmq:
+      condition: service_healthy
+    postgres:
+      condition: service_healthy
+    valkey:
+      condition: service_healthy
+  environment: &dgw-env
+    TOKEN_KEY: ${TOKEN_KEY:?put TOKEN_KEY in deploy/.env (docker run --rm dgw:local keygen)}
+    AMQP_URL: amqp://dgw:${RABBITMQ_PASSWORD:-dgw}@rabbitmq:5672/
+    DATABASE_URL: postgres://dgw:${POSTGRES_PASSWORD:-dgw}@postgres:5432/dgw?sslmode=disable
+    REDIS_URL: redis://valkey:6379/0
+
+services:
+  rabbitmq:
+    image: rabbitmq:4.4.2-management-alpine
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: dgw
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-dgw}
+    volumes:
+      - rabbitmq:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 6
+      start_period: 30s
+
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: dgw
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dgw}
+      POSTGRES_DB: dgw
+    volumes:
+      - postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "dgw", "-d", "dgw"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  valkey:
+    image: valkey/valkey:9.2.2-alpine
+    restart: unless-stopped
+    # The cache is rebuilt from Discord if lost, but keeping it lets moved
+    # and restarted shards resume without a login burst.
+    command: ["valkey-server", "--appendonly", "yes"]
+    volumes:
+      - valkey:/data
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  control:
+    <<: *dgw
+    command: ["control"]
+    deploy:
+      replicas: 2
+    environment:
+      <<: *dgw-env
+      JOIN_KEY_HASH: ${JOIN_KEY_HASH:?put JOIN_KEY_HASH in deploy/.env (docker run --rm dgw:local keygen)}
+      BOOTSTRAP_PASSWORD: ${BOOTSTRAP_PASSWORD:-}
+      REST_URL: http://rest:8833/api/v10
+
+  rest:
+    <<: *dgw
+    command: ["rest"]
+    deploy:
+      replicas: 2
+
+  gateway:
+    <<: *dgw
+    command: ["gateway"]
+    deploy:
+      replicas: 2
+    environment:
+      <<: *dgw-env
+      # Shards per worker; control spreads the shards evenly.
+      WORKER_CAPACITY: ${WORKER_CAPACITY:-32}
+
+volumes:
+  rabbitmq:
+  postgres:
+  valkey:

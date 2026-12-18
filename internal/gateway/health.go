@@ -51,6 +51,8 @@ type Readiness struct {
 	ShardsReady string `json:"shardsReady"`
 	Broker      bool   `json:"broker"`
 	Token       bool   `json:"token"`
+	// Standby is set by a standby control process, which runs no bots.
+	Standby bool `json:"standby,omitempty"`
 	// Bots holds each bot's own readiness, by application ID, in the
 	// combined answer of GET /readyz.
 	Bots map[string]Readiness `json:"bots,omitempty"`

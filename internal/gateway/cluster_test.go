@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -21,6 +23,7 @@ import (
 	"github.com/oriel-beck/dgw/internal/store"
 	"github.com/oriel-beck/dgw/internal/testutil"
 	"github.com/oriel-beck/dgw/internal/testutil/instance"
+	"github.com/oriel-beck/dgw/spec/spectest"
 	"github.com/oriel-beck/dgw/test/fakediscord"
 )
 
@@ -301,4 +304,28 @@ func TestDefaultAdvertise(t *testing.T) {
 			t.Errorf("%s: %s, want %s", addr, got, want)
 		}
 	}
+}
+
+// A standby control process reports ready (standby) and frees the
+// address at once when it becomes active.
+func TestStandbyHealth(t *testing.T) {
+	addr := freeTCPAddr(t)
+	h := startStandbyHealth(addr, slog.Default())
+	resp, err := http.Get("http://" + addr + "/readyz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	code, body := resp.StatusCode, string(b)
+	if code != 200 || !strings.Contains(body, `"standby":true`) || !strings.Contains(body, `"ready":true`) {
+		t.Fatalf("readyz: %d %s", code, body)
+	}
+	spectest.Validate(t, "http.openapi.json#/components/schemas/Readiness", []byte(body))
+	h.stop()
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("the address is still taken: %v", err)
+	}
+	ln.Close()
 }

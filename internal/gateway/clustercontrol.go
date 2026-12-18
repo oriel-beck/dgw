@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"sort"
 	"strconv"
@@ -58,9 +59,54 @@ func RunControl(ctx context.Context, cfg ControlConfig) error {
 	}
 	log = log.With("control", cfg.ID)
 	cfg.Bots.Logger = log
+	// A standby serves the health endpoints itself; the active process
+	// serves them (with the REST proxy's) from the bot manager.
+	standby := startStandbyHealth(cfg.Bots.Bot.RESTListen, log)
+	defer func() { standby.stop() }()
 	return cluster.RunActive(ctx, cluster.ActiveConfig{Store: cl, Name: "control", Holder: cfg.ID,
 		TTL: cfg.LeaseTTL, Renew: cfg.LeaseRenew, Logger: log},
-		func(ctx context.Context) error { return runActiveControl(ctx, cfg, cl, log) })
+		func(ctx context.Context) error {
+			standby.stop()
+			defer func() { standby = startStandbyHealth(cfg.Bots.Bot.RESTListen, log) }()
+			return runActiveControl(ctx, cfg, cl, log)
+		})
+}
+
+// standbyHealth serves /healthz and /readyz for a standby control
+// process: ready (it is doing its job, waiting to take over), with
+// standby set.
+type standbyHealth struct{ srv *http.Server }
+
+func startStandbyHealth(listen string, log *slog.Logger) *standbyHealth {
+	if listen == "" {
+		return &standbyHealth{}
+	}
+	ln, err := net.Listen("tcp", listen)
+	if err != nil {
+		log.Warn("standby: cannot serve the health endpoints", "listen", listen, "err", err)
+		return &standbyHealth{}
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(Readiness{Ready: true, ShardsReady: "0/0", Broker: true, Token: true, Standby: true})
+	})
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	return &standbyHealth{srv: srv}
+}
+
+// stop closes the listener at once (the active side binds the address
+// next).
+func (h *standbyHealth) stop() {
+	if h.srv != nil {
+		_ = h.srv.Close()
+		h.srv = nil
+	}
 }
 
 // clusterControl is the active control process.
