@@ -155,9 +155,8 @@ type Reply struct {
 	ShardsReady      string   `json:"shardsReady,omitempty"`
 	HeartbeatSeconds int      `json:"heartbeatSeconds,omitempty"`
 	RestURL          string   `json:"restUrl,omitempty"`
-	// RestSecret is the REST proxy's secret, sent only when dgw generated
-	// it (REST_PROXY_SECRET unset). Instances send "Authorization: Bot
-	// <secret>".
+	// RestSecret is the bot's REST proxy secret (each bot has its own).
+	// Instances send "Authorization: Bot <secret>".
 	RestSecret string `json:"restSecret,omitempty"`
 	// Nonce is the nonce dgw gave a request guild members command. Its
 	// chunks follow on the reply queue with the same correlation ID and

@@ -1,10 +1,26 @@
 {
-  "$comment": "dgw's RabbitMQ contract, protocol version 1: exchanges, routing keys, queue names and message properties. {ns} is the namespace (NAMESPACE, default \"dgw\"). Headers starting with x-dgw- are dgw's; clients must ignore headers and fields they do not know. The control exchange and its replies are on AMQP_URL; the bot's exchanges and queues are on the bot's endpoint, which today is the same URL and namespace (per-bot vhosts and users come later).",
+  "$comment": "dgw's RabbitMQ contract, protocol version 1: vhosts, users, exchanges, routing keys, queue names and message properties. {ns} is the namespace (NAMESPACE, default \"dgw\"), {app} a bot's application ID. Headers starting with x-dgw- are dgw's; clients must ignore headers and fields they do not know. With ISOLATION=vhost (the default) the control exchange is in the bootstrap vhost and each bot's exchanges and queues are in its own vhost. With ISOLATION=prefix everything is in AMQP_URL's vhost and a bot's names use the namespace {ns}-{app} instead of {ns} (the control exchange keeps {ns}).",
   "version": 1,
   "slot": {
     "description": "A snowflake's routing slot: (id >> 22) % 64. A guild's events always use the guild ID's slot, so one guild always lands in one partition: slot % partitions.",
     "slots": 64,
     "formula": "(id >> 22) % 64"
+  },
+  "vhosts": {
+    "description": "ISOLATION=vhost only. dgw creates them through the management API (RABBITMQ_ADMIN_URL), and deletes a bot's vhost and users when it leaves.",
+    "bootstrap": {
+      "name": "{ns}-bootstrap", "user": "{ns}-bootstrap",
+      "description": "Holds only the control exchange. The user's password is BOOTSTRAP_PASSWORD (or generated and stored; `dgw join-info` prints it). Permissions: configure ^$, write ^{ns}\\.control$, read ^$. Direct reply-to needs nothing more."
+    },
+    "bot": {
+      "name": "{ns}-{app}", "user": "{ns}-{app}; {ns}-{app}-r{n} after the n-th rotate_credentials",
+      "description": "One per bot, holding its exchanges and queues. The user (the register reply's broker) may only consume: configure ^$, write ^$, read ^{ns}\\.q\\..*. After a rotation the previous user is deleted 10 minutes later.",
+      "limits": {
+        "vhost": { "max-connections": "BOT_MAX_CONNECTIONS (100)", "max-queues": "BOT_MAX_QUEUES (200)" },
+        "user": { "max-connections": "BOT_MAX_CONNECTIONS (100)", "max-channels": "BOT_MAX_CHANNELS (500)" },
+        "policy": { "name": "dgw-limits", "pattern": ".*", "applyTo": "queues", "definition": { "message-ttl": 600000, "max-length-bytes": 1073741824 }, "description": "Caps every queue; a service's own smaller limits still apply." }
+      }
+    }
   },
   "exchanges": {
     "events": {

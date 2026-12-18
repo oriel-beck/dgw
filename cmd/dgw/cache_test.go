@@ -38,9 +38,9 @@ type cachedGuild struct {
 }
 
 // cacheMismatch compares dgw's cached guild with the fake server's.
-func cacheMismatch(srv *fakediscord.Server, base string, g uint64) string {
+func cacheMismatch(srv *fakediscord.Server, base, secret string, g uint64) string {
 	req, _ := http.NewRequest("GET", fmt.Sprintf("%s/dgw/v1/guilds/%d", base, g), nil)
-	req.Header.Set("Authorization", "Bot sec")
+	req.Header.Set("Authorization", "Bot "+secret)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return err.Error()
@@ -85,7 +85,7 @@ func TestCacheSurvivesKill9(t *testing.T) {
 	}
 	h := newHarnessWith(t, "cachekill", fakediscord.Config{Guilds: fg})
 	addr := freeAddr(t)
-	h.env = append(h.env, "REST_LISTEN="+addr, "REST_PROXY_SECRET=sec")
+	h.env = append(h.env, "REST_LISTEN="+addr)
 	base := "http://" + addr
 	cmd := h.start()
 
@@ -127,7 +127,7 @@ func TestCacheSurvivesKill9(t *testing.T) {
 	var msg string
 	h.waitFor("the cache to match the server", func() bool {
 		for _, g := range guilds {
-			if msg = cacheMismatch(h.srv, base, g); msg != "" {
+			if msg = cacheMismatch(h.srv, base, h.reg.RestSecret, g); msg != "" {
 				return false
 			}
 		}

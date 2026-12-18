@@ -3,7 +3,7 @@
   "info": {
     "title": "dgw HTTP API",
     "version": "1",
-    "description": "Served on REST_LISTEN (the reply's restUrl without /api/v10). The REST proxy and the /dgw/v1 state endpoints need Authorization: Bot <REST secret> (the reply's restSecret, or the operator's REST_PROXY_SECRET); the health endpoints need nothing. The guild state objects are Discord's own objects, unchanged, each with the position of its last change; see the cachedFields note on Guild for what is kept."
+    "description": "Served on REST_LISTEN (the reply's restUrl without /api/v10). The REST proxy and the /dgw/v1 state endpoints need Authorization: Bot <restSecret> (from the register reply; each bot has its own, and it reaches only that bot); the health endpoints need nothing. The guild state objects are Discord's own objects, unchanged, each with the position of its last change; see the cachedFields note on Guild for what is kept."
   },
   "components": {
     "securitySchemes": {

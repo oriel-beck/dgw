@@ -17,7 +17,10 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 
 	"github.com/oriel-beck/dgw/internal/broker"
+	"github.com/oriel-beck/dgw/internal/control"
+	"github.com/oriel-beck/dgw/internal/joinkey"
 	"github.com/oriel-beck/dgw/internal/testutil"
+	"github.com/oriel-beck/dgw/internal/testutil/instance"
 	"github.com/oriel-beck/dgw/test/fakediscord"
 )
 
@@ -75,7 +78,29 @@ func build(t *testing.T) string {
 	return binPath
 }
 
-const token = "super-secret-token-value"
+const (
+	token       = "super-secret-token-value"
+	bootstrapPW = "bootstrap-password-value"
+	appID       = 1000 // the fake server's default
+)
+
+var (
+	keyOnce               sync.Once
+	joinKey, joinHash, tk string
+)
+
+// joinSettings are a join key, its hash and a TOKEN_KEY, made once.
+func joinSettings(t *testing.T) (key, hash, tokenKey string) {
+	keyOnce.Do(func() {
+		joinKey, _ = joinkey.Generate()
+		joinHash, _ = joinkey.HashMinimum(joinKey)
+		tk, _ = joinkey.NewTokenKey()
+	})
+	if joinHash == "" {
+		t.Fatal("making the join key failed")
+	}
+	return joinKey, joinHash, tk
+}
 
 // harness runs the binary against the fake server and RabbitMQ and collects
 // the published events by their "id".
@@ -85,6 +110,9 @@ type harness struct {
 	srv *fakediscord.Server
 	env []string
 	out syncBuffer
+	ns  string
+	// reg is the reply to the instance's register, once joined.
+	reg control.Reply
 
 	mu   sync.Mutex
 	seen map[string][]string // event id -> message_ids, in arrival order
@@ -99,12 +127,62 @@ func newHarness(t *testing.T, ns string) *harness {
 // are set here).
 func newHarnessWith(t *testing.T, ns string, fc fakediscord.Config) *harness {
 	testutil.NeedRabbit(t, rabbit)
-	h := &harness{t: t, bin: build(t), seen: map[string][]string{}, keys: map[string]string{}}
+	h := &harness{t: t, bin: build(t), ns: ns, seen: map[string][]string{}, keys: map[string]string{}}
 	fc.Token, fc.IdentifyInterval = token, time.Millisecond
 	h.srv = fakediscord.New(fc)
 	t.Cleanup(h.srv.Close)
 
-	conn, err := amqp.Dial(rabbit.URL)
+	_, hash, tokenKey := joinSettings(t)
+	h.env = append(os.Environ(),
+		"JOIN_KEY_HASH="+hash, "TOKEN_KEY="+tokenKey, "BOOTSTRAP_PASSWORD="+bootstrapPW,
+		"AMQP_URL="+rabbit.URL, "RABBITMQ_ADMIN_URL="+rabbit.AdminURL, "NAMESPACE="+ns,
+		"DISCORD_API_URL="+h.srv.URL()+"/api/v10", "INTENTS=GUILD_MESSAGES,MESSAGE_CONTENT",
+		"LOG_LEVEL=debug", "SQLITE_PATH="+filepath.Join(t.TempDir(), "dgw.db"), "REST_LISTEN=127.0.0.1:0")
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("dgw output:\n%s", h.out.String())
+		}
+	})
+	return h
+}
+
+// start runs the binary and waits until its session is connected. The
+// first start also joins the bot: an instance registers with the token
+// and the join key, and the harness starts collecting the bot's events.
+func (h *harness) start() *exec.Cmd {
+	h.t.Helper()
+	cmd := h.launch()
+	if h.reg.ApplicationID == "" {
+		h.join()
+	}
+	h.waitFor("a connected session", func() bool {
+		for _, s := range h.srv.Sessions() {
+			if s.Connected {
+				return true
+			}
+		}
+		return false
+	})
+	if n := h.srv.Stats().Identifies; n != 1 {
+		h.t.Fatalf("%d logins; a restart must resume the saved session", n)
+	}
+	return cmd
+}
+
+// join registers an instance, as a bot's first instance does, and
+// consumes every event of the bot's vhost.
+func (h *harness) join() {
+	t := h.t
+	t.Helper()
+	key, _, _ := joinSettings(t)
+	c := instance.Dial(t, instance.BootstrapURL(rabbit.URL, h.ns, bootstrapPW),
+		instance.VhostURL(rabbit.URL, h.ns+"-bootstrap"), h.ns, token, key)
+	h.reg = c.Register("test", "i1", "GUILD_MESSAGES")
+	if h.reg.Status == control.StatusRejected || h.reg.ApplicationID != strconv.Itoa(appID) || h.reg.Broker == nil {
+		t.Fatalf("register: %+v", h.reg)
+	}
+	// dgw's own login (guest) can bind a queue in the bot's vhost.
+	conn, err := amqp.Dial(instance.VhostURL(rabbit.URL, h.reg.Broker.Vhost))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,10 +191,7 @@ func newHarnessWith(t *testing.T, ns string, fc fakediscord.Config) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	names := broker.Names{Namespace: ns}
-	if err := broker.DeclareExchanges(ch, names); err != nil {
-		t.Fatal(err)
-	}
+	names := broker.Names{Namespace: h.ns}
 	q, err := ch.QueueDeclare("", false, true, true, false, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -140,34 +215,6 @@ func newHarnessWith(t *testing.T, ns string, fc fakediscord.Config) *harness {
 			h.mu.Unlock()
 		}
 	}()
-	h.env = append(os.Environ(),
-		"DISCORD_TOKEN="+token, "AMQP_URL="+rabbit.URL, "NAMESPACE="+ns,
-		"DISCORD_API_URL="+h.srv.URL()+"/api/v10", "INTENTS=GUILD_MESSAGES,MESSAGE_CONTENT",
-		"LOG_LEVEL=debug", "SQLITE_PATH="+filepath.Join(t.TempDir(), "dgw.db"), "REST_LISTEN=127.0.0.1:0")
-	t.Cleanup(func() {
-		if t.Failed() {
-			t.Logf("dgw output:\n%s", h.out.String())
-		}
-	})
-	return h
-}
-
-// start runs the binary and waits until its session is connected.
-func (h *harness) start() *exec.Cmd {
-	h.t.Helper()
-	cmd := h.launch()
-	h.waitFor("a connected session", func() bool {
-		for _, s := range h.srv.Sessions() {
-			if s.Connected {
-				return true
-			}
-		}
-		return false
-	})
-	if n := h.srv.Stats().Identifies; n != 1 {
-		h.t.Fatalf("%d logins; a restart must resume the saved session", n)
-	}
-	return cmd
 }
 
 // launch runs the binary with extra environment variables.
@@ -286,8 +333,11 @@ func TestCleanRestart(t *testing.T) {
 	if d := h.duplicates(); d != 0 {
 		t.Errorf("%d repeats after a clean restart; want none", d)
 	}
-	if strings.Contains(h.out.String(), token) {
-		t.Fatal("token printed")
+	k, _, _ := joinSettings(t)
+	for _, s := range []string{token, k, bootstrapPW, h.reg.Broker.Password} {
+		if strings.Contains(h.out.String(), s) {
+			t.Fatalf("%q printed", s)
+		}
 	}
 }
 

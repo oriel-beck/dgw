@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
-	"net"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -254,26 +253,4 @@ func randomPassword() string {
 		panic(err)
 	}
 	return base64.RawURLEncoding.EncodeToString(b)
-}
-
-// PrivateBroker reports whether tokens may travel to this broker over its
-// URL: amqps://, or a host that is loopback, a private (RFC 1918) or
-// unique local (ULA) address, or a single-label name (a container or LAN
-// host name).
-func PrivateBroker(amqpURL string) bool {
-	u, err := url.Parse(amqpURL)
-	if err != nil {
-		return false
-	}
-	if u.Scheme == "amqps" {
-		return true
-	}
-	host := u.Hostname()
-	if host == "localhost" {
-		return true
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		return ip.IsLoopback() || ip.IsPrivate()
-	}
-	return host != "" && !strings.Contains(host, ".")
 }

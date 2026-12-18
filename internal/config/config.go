@@ -1,23 +1,26 @@
 // Package config reads dgw's settings from the environment. Standalone mode
-// needs only DISCORD_TOKEN (or DISCORD_TOKEN_FILE) and AMQP_URL.
+// needs only JOIN_KEY_HASH, TOKEN_KEY and AMQP_URL; bots join by
+// registering with the join key and their token.
 package config
 
 import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/oriel-beck/dgw/internal/discord"
+	"github.com/oriel-beck/dgw/internal/joinkey"
 	"github.com/oriel-beck/dgw/spec"
 )
 
 // Config is every setting.
 type Config struct {
-	Token     string
 	AMQPURL   string
 	Namespace string
 	APIURL    string
@@ -51,15 +54,36 @@ type Config struct {
 	// RESTURL is the proxy's base URL for instances. Default
 	// http://<RESTListen>/api/v10.
 	RESTURL string
-	// RESTSecret is what instances authenticate with. If empty, dgw
-	// generates one, keeps it in the store and hands it to instances when
-	// they register.
-	RESTSecret string
 	// RESTGlobalPerSecond is Discord's global limit for the bot. Default 50.
 	RESTGlobalPerSecond int
 	// RESTMaxBody caps one request body, RESTMaxTotalBody all bodies held
 	// at once (bytes; defaults 100 MB and 256 MB).
 	RESTMaxBody, RESTMaxTotalBody int64
+
+	// JoinKeys check the join key instances register with (JOIN_KEY_HASH,
+	// from dgw keygen; several hashes separated by commas while a key is
+	// replaced). Box seals saved tokens and passwords (TOKEN_KEY).
+	JoinKeys *joinkey.Verifier
+	Box      *joinkey.Box
+	// Isolation is vhost (default: a vhost and user per bot, created over
+	// RabbitMQ's management API at AdminURL) or prefix (one vhost, a
+	// namespace per bot).
+	Isolation string
+	// AdminURL defaults to http://<AMQP_URL's user:pass>@<its host>:15672
+	// (https and 15671 for amqps://).
+	AdminURL string
+	// BootstrapPassword is the bootstrap user's password; empty generates
+	// and saves one (dgw join-info prints it).
+	BootstrapPassword string
+	// AllowTokens: tokens and join keys may cross the broker connection,
+	// because it is amqps://, the host is private, or BROKER_PRIVATE /
+	// ALLOW_PLAINTEXT_TOKENS is true.
+	AllowTokens bool
+	// BotTTL: a bot with no live instance that long leaves. Default 24h.
+	BotTTL time.Duration
+	// Per-bot RabbitMQ limits (BOT_MAX_CONNECTIONS, BOT_MAX_CHANNELS,
+	// BOT_MAX_QUEUES; defaults 100, 500, 200).
+	BotMaxConnections, BotMaxChannels, BotMaxQueues int
 }
 
 // LogValue keeps the token out of logs.
@@ -78,7 +102,12 @@ func (c Config) LogValue() slog.Value {
 		slog.Duration("service_ttl", c.ServiceTTL),
 		slog.String("rest_listen", c.RESTListen),
 		slog.String("rest_url", c.RESTURL),
-		slog.Bool("rest_secret_set", c.RESTSecret != ""),
+		slog.Int("join_key_hashes", c.JoinKeys.Len()),
+		slog.String("isolation", c.Isolation),
+		slog.String("rabbitmq_admin_url", RedactURL(c.AdminURL)),
+		slog.Bool("bootstrap_password_set", c.BootstrapPassword != ""),
+		slog.Bool("allow_tokens", c.AllowTokens),
+		slog.Duration("bot_ttl", c.BotTTL),
 		slog.Int("rest_global_per_second", c.RESTGlobalPerSecond),
 		slog.Bool("cache", c.Cache),
 	)
@@ -119,14 +148,7 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		QueueType:  get("QUEUE_TYPE", "classic"),
 		RESTListen: get("REST_LISTEN", "127.0.0.1:8833"),
 		RESTURL:    get("REST_URL", ""),
-		RESTSecret: get("REST_PROXY_SECRET", ""),
-	}
-	if f := get("REST_PROXY_SECRET_FILE", ""); f != "" {
-		b, err := os.ReadFile(f)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("REST_PROXY_SECRET_FILE: %w", err))
-		}
-		c.RESTSecret = strings.TrimSpace(string(b))
+		Isolation:  get("ISOLATION", "vhost"),
 	}
 	positive := func(key string, def int64) int64 {
 		s := get(key, "")
@@ -147,21 +169,62 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		errs = append(errs, errors.New("REST_MAX_TOTAL_BODY_MB must be at least REST_MAX_BODY_MB"))
 	}
 
-	c.Token = get("DISCORD_TOKEN", "")
-	if f := get("DISCORD_TOKEN_FILE", ""); f != "" {
-		b, err := os.ReadFile(f)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("DISCORD_TOKEN_FILE: %w", err))
-		}
-		c.Token = strings.TrimSpace(string(b))
+	c.BotMaxConnections = int(positive("BOT_MAX_CONNECTIONS", 100))
+	c.BotMaxChannels = int(positive("BOT_MAX_CHANNELS", 500))
+	c.BotMaxQueues = int(positive("BOT_MAX_QUEUES", 200))
+
+	if get("DISCORD_TOKEN", "") != "" || get("DISCORD_TOKEN_FILE", "") != "" {
+		errs = append(errs, errors.New("DISCORD_TOKEN is no longer read: bots join by registering with their token and the join key (see dgw keygen); remove it from dgw's settings"))
 	}
-	c.Token = strings.TrimPrefix(c.Token, "Bot ")
-	if c.Token == "" {
-		errs = append(errs, errors.New("DISCORD_TOKEN (or DISCORD_TOKEN_FILE) is required"))
+	if h := get("JOIN_KEY_HASH", ""); h == "" {
+		errs = append(errs, errors.New("JOIN_KEY_HASH is required: run dgw keygen"))
+	} else if v, err := joinkey.Parse(h); err != nil {
+		errs = append(errs, err)
+	} else {
+		c.JoinKeys = v
+	}
+	if k := get("TOKEN_KEY", ""); k == "" {
+		errs = append(errs, errors.New("TOKEN_KEY is required: run dgw keygen"))
+	} else if b, err := joinkey.NewBox(k); err != nil {
+		errs = append(errs, err)
+	} else {
+		c.Box = b
 	}
 	if c.AMQPURL == "" {
 		errs = append(errs, errors.New("AMQP_URL is required, e.g. amqp://guest:guest@rabbitmq:5672/"))
 	}
+	switch c.Isolation {
+	case "vhost":
+		c.AdminURL = get("RABBITMQ_ADMIN_URL", "")
+		if c.AdminURL == "" && c.AMQPURL != "" {
+			u, err := adminURL(c.AMQPURL)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("AMQP_URL: %w", err))
+			}
+			c.AdminURL = u
+		}
+	case "prefix":
+	default:
+		errs = append(errs, fmt.Errorf("ISOLATION %q: want vhost or prefix", c.Isolation))
+	}
+	c.BootstrapPassword = get("BOOTSTRAP_PASSWORD", "")
+	flag := func(key string) bool {
+		switch v := get(key, "false"); v {
+		case "true":
+			return true
+		case "false":
+		default:
+			errs = append(errs, fmt.Errorf("%s %q: want true or false", key, v))
+		}
+		return false
+	}
+	brokerPrivate, plaintext := flag("BROKER_PRIVATE"), flag("ALLOW_PLAINTEXT_TOKENS")
+	c.AllowTokens = brokerPrivate || plaintext || PrivateBroker(c.AMQPURL)
+	botTTL, err := time.ParseDuration(get("BOT_TTL", "24h"))
+	if err != nil || botTTL <= 0 {
+		errs = append(errs, fmt.Errorf("BOT_TTL: want a duration like 24h"))
+	}
+	c.BotTTL = botTTL
 	if !validNamespace(c.Namespace) {
 		errs = append(errs, fmt.Errorf("NAMESPACE %q: use letters, digits, '-' and '_'", c.Namespace))
 	}
@@ -217,6 +280,46 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		errs = append(errs, fmt.Errorf("LOG_FORMAT %q: want text or json", c.LogFormat))
 	}
 	return c, errors.Join(errs...)
+}
+
+// adminURL derives the management API's address from the AMQP URL: the
+// same host and login, port 15672 (15671 and https for amqps).
+func adminURL(amqpURL string) (string, error) {
+	u, err := url.Parse(amqpURL)
+	if err != nil {
+		return "", err
+	}
+	scheme, port := "http", "15672"
+	if u.Scheme == "amqps" {
+		scheme, port = "https", "15671"
+	}
+	user := u.User
+	if user == nil {
+		user = url.UserPassword("guest", "guest")
+	}
+	return (&url.URL{Scheme: scheme, User: user, Host: net.JoinHostPort(u.Hostname(), port)}).String(), nil
+}
+
+// PrivateBroker reports whether tokens may travel to this broker over its
+// URL: amqps://, or a host that is loopback, a private (RFC 1918) or
+// unique local (ULA) address, or a single-label name (a container or LAN
+// host name).
+func PrivateBroker(amqpURL string) bool {
+	u, err := url.Parse(amqpURL)
+	if err != nil {
+		return false
+	}
+	if u.Scheme == "amqps" {
+		return true
+	}
+	host := u.Hostname()
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback() || ip.IsPrivate()
+	}
+	return host != "" && !strings.Contains(host, ".")
 }
 
 // ParseIntents accepts names and bitfields separated by commas, spaces or

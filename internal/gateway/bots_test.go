@@ -18,12 +18,12 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
-	"github.com/oriel-beck/dgw/internal/broker"
 	"github.com/oriel-beck/dgw/internal/control"
 	"github.com/oriel-beck/dgw/internal/joinkey"
 	"github.com/oriel-beck/dgw/internal/rabbitadmin"
 	"github.com/oriel-beck/dgw/internal/session"
 	"github.com/oriel-beck/dgw/internal/testutil"
+	"github.com/oriel-beck/dgw/internal/testutil/instance"
 	"github.com/oriel-beck/dgw/spec/spectest"
 	"github.com/oriel-beck/dgw/test/fakediscord"
 )
@@ -150,103 +150,16 @@ func amqpURL(user, password, vhost string) string {
 	return u.String()
 }
 
-// botClient is an instance's control connection.
-type botClient struct {
-	t       *testing.T
-	ch      *amqp.Channel
-	replies <-chan amqp.Delivery
-	names   broker.Names
-	token   string
-	key     string
-	n       atomic.Int64
-}
-
 // client connects like an instance: with the bootstrap login (or, with
 // prefix isolation, rabbit.URL's), waiting for control to listen.
-func (e *botsEnv) client(token string) *botClient {
-	t := e.t
-	t.Helper()
-	u := amqpURL(BootstrapVhost(e.ns), bootstrapPW, BootstrapVhost(e.ns))
+func (e *botsEnv) client(token string) *instance.Client {
+	e.t.Helper()
+	conn := instance.BootstrapURL(rabbit.URL, e.ns, bootstrapPW)
+	watch := instance.VhostURL(rabbit.URL, BootstrapVhost(e.ns))
 	if e.cfg.Isolation == IsolationPrefix {
-		u = rabbit.URL
+		conn, watch = rabbit.URL, rabbit.URL
 	}
-	var conn *amqp.Connection
-	waitFor(t, "the bootstrap vhost", func() bool {
-		var err error
-		conn, err = amqp.Dial(u)
-		return err == nil
-	})
-	t.Cleanup(func() { conn.Close() })
-	ch, err := conn.Channel()
-	if err != nil {
-		t.Fatal(err)
-	}
-	replies, err := ch.Consume("amq.rabbitmq.reply-to", "", true, false, false, false, nil)
-	if err != nil {
-		t.Fatalf("direct reply-to with the bootstrap user: %v", err)
-	}
-	c := &botClient{t: t, ch: ch, replies: replies, names: broker.Names{Namespace: e.ns}, token: token, key: e.key}
-	// control listens once its queue has a consumer; dgw's own login can
-	// see that.
-	admin := rabbit.URL
-	if e.cfg.Isolation != IsolationPrefix {
-		u, _ := url.Parse(rabbit.URL)
-		u.Path = "/" + BootstrapVhost(e.ns)
-		admin = u.String()
-	}
-	waitFor(t, "control", func() bool {
-		ac, err := amqp.Dial(admin)
-		if err != nil {
-			return false
-		}
-		defer ac.Close()
-		x, _ := ac.Channel()
-		q, err := x.QueueDeclarePassive(c.names.ControlQueue(), false, false, false, false, nil)
-		return err == nil && q.Consumers > 0
-	})
-	return c
-}
-
-func (c *botClient) do(req map[string]any) control.Reply {
-	c.t.Helper()
-	req["v"] = 1
-	if _, ok := req["bot"]; !ok {
-		req["bot"] = map[string]any{"token": c.token}
-	}
-	if t := req["type"]; (t == "register" || t == "rotate_credentials") && req["joinKey"] == nil {
-		req["joinKey"] = c.key
-	}
-	body, _ := json.Marshal(req)
-	spectest.Validate(c.t, "control/request.schema.json", body)
-	id := fmt.Sprint(c.n.Add(1))
-	if err := c.ch.PublishWithContext(context.Background(), c.names.Control(), broker.ControlKey, false, false,
-		amqp.Publishing{ReplyTo: "amq.rabbitmq.reply-to", CorrelationId: id, Body: body}); err != nil {
-		c.t.Fatal(err)
-	}
-	for {
-		select {
-		case d := <-c.replies:
-			if d.CorrelationId != id {
-				continue
-			}
-			spectest.Validate(c.t, "control/reply.schema.json", d.Body)
-			var rep control.Reply
-			_ = json.Unmarshal(d.Body, &rep)
-			return rep
-		case <-time.After(20 * time.Second):
-			c.t.Fatalf("no reply to %s", req["type"])
-		}
-	}
-}
-
-func (c *botClient) register(service, instance string, intents ...string) control.Reply {
-	c.t.Helper()
-	return c.do(map[string]any{"type": "register", "service": service, "instanceId": instance, "intents": intents})
-}
-
-func (c *botClient) heartbeat(service, instance string) control.Reply {
-	c.t.Helper()
-	return c.do(map[string]any{"type": "heartbeat", "service": service, "instanceId": instance})
+	return instance.Dial(e.t, conn, watch, e.ns, token, e.key)
 }
 
 // consume reads a queue with a bot's login.
@@ -316,7 +229,7 @@ func TestBotsJoin(t *testing.T) {
 	e.run()
 
 	ca := e.client(a.Token())
-	ra := ca.register("svc", "i1", "GUILDS")
+	ra := ca.Register("svc", "i1", "GUILDS")
 	if ra.Status == control.StatusRejected || ra.ApplicationID != "5001" || ra.Broker == nil || ra.RestSecret == "" {
 		t.Fatalf("register: %+v", ra)
 	}
@@ -332,7 +245,7 @@ func TestBotsJoin(t *testing.T) {
 	// A second bot: its shards start, the first bot's session stays.
 	before := a.Stats()
 	cb := e.client(b.Token())
-	rb := cb.register("svc", "i1", "GUILDS")
+	rb := cb.Register("svc", "i1", "GUILDS")
 	if rb.ApplicationID != "5002" || rb.Broker == nil || rb.RestSecret == ra.RestSecret {
 		t.Fatalf("second bot: %+v", rb)
 	}
@@ -385,11 +298,11 @@ func TestBotsJoin(t *testing.T) {
 	}
 
 	// Later requests carry the token; an unknown one must register.
-	if r := ca.heartbeat("svc", "i1"); r.Status == control.StatusRejected {
+	if r := ca.Heartbeat("svc", "i1"); r.Status == control.StatusRejected {
 		t.Fatalf("heartbeat: %+v", r)
 	}
 	other := e.client("token-unknown")
-	if r := other.heartbeat("svc", "i1"); r.Code != control.CodeUnknownInstance {
+	if r := other.Heartbeat("svc", "i1"); r.Code != control.CodeUnknownInstance {
 		t.Fatalf("heartbeat with an unknown token: %+v", r)
 	}
 
@@ -436,8 +349,8 @@ func TestJoinRefused(t *testing.T) {
 			t.Fatalf("%s: logged in", what)
 		}
 	}
-	reg := func(c *botClient, key string) control.Reply {
-		return c.do(map[string]any{"type": "register", "service": "svc", "instanceId": "i1", "intents": []string{"GUILDS"}, "joinKey": key})
+	reg := func(c *instance.Client, key string) control.Reply {
+		return c.Do(map[string]any{"type": "register", "service": "svc", "instanceId": "i1", "intents": []string{"GUILDS"}, "joinKey": key})
 	}
 	if r := reg(c, strings.Repeat("x", 43)); r.Code != control.CodeJoinKeyInvalid {
 		t.Fatalf("wrong key: %+v", r)
@@ -446,7 +359,7 @@ func TestJoinRefused(t *testing.T) {
 		t.Fatalf("short key: %+v", r)
 	}
 	bad := e.client("token-wrong")
-	if r := bad.register("svc", "i1", "GUILDS"); r.Code != control.CodeBotTokenInvalid {
+	if r := bad.Register("svc", "i1", "GUILDS"); r.Code != control.CodeBotTokenInvalid {
 		t.Fatalf("rejected token: %+v", r)
 	}
 	nothing("refused registrations")
@@ -462,7 +375,7 @@ func TestJoinRefused(t *testing.T) {
 	}
 	nothing("rate limited")
 	// Another connection still joins.
-	if r := e.client(a.Token()).register("svc", "i1", "GUILDS"); r.ApplicationID != "5011" {
+	if r := e.client(a.Token()).Register("svc", "i1", "GUILDS"); r.ApplicationID != "5011" {
 		t.Fatalf("right key from another address: %+v", r)
 	}
 	stop()
@@ -472,7 +385,7 @@ func TestJoinRefused(t *testing.T) {
 	defer b.Close()
 	e2 := newBotsEnv(t, func(c *BotsConfig) { c.AllowTokens = false }, b)
 	e2.run()
-	if r := e2.client(b.Token()).register("svc", "i1", "GUILDS"); r.Code != control.CodeInsecureTransport {
+	if r := e2.client(b.Token()).Register("svc", "i1", "GUILDS"); r.Code != control.CodeInsecureTransport {
 		t.Fatalf("plain AMQP: %+v", r)
 	}
 	if e2.vhostExists(5012) || b.Stats().Identifies != 0 {
@@ -491,17 +404,17 @@ func TestBotsLeave(t *testing.T) {
 	e.instanceTimeout = 400 * time.Millisecond
 	e.run()
 	ca, cb := e.client(a.Token()), e.client(b.Token())
-	if r := ca.register("svc", "i1", "GUILDS"); r.ApplicationID != "5021" {
+	if r := ca.Register("svc", "i1", "GUILDS"); r.ApplicationID != "5021" {
 		t.Fatalf("%+v", r)
 	}
-	rb := cb.register("svc", "i1", "GUILDS")
+	rb := cb.Register("svc", "i1", "GUILDS")
 	waitFor(t, "both sessions", func() bool { return connected(a) == 1 && connected(b) == 1 })
 	// B keeps sending heartbeats; A goes silent.
 	hb, stopHB := context.WithCancel(context.Background())
 	defer stopHB()
 	go func() {
 		for hb.Err() == nil {
-			cb.heartbeat("svc", "i1")
+			cb.Heartbeat("svc", "i1")
 			time.Sleep(100 * time.Millisecond)
 		}
 	}()
@@ -529,14 +442,14 @@ func TestBotsLeave(t *testing.T) {
 	if users, _ := e.admin.Users(context.Background(), e.ns+"-5021"); len(users) != 0 {
 		t.Fatalf("users left behind: %v", users)
 	}
-	if r := ca.heartbeat("svc", "i1"); r.Code != control.CodeUnknownInstance {
+	if r := ca.Heartbeat("svc", "i1"); r.Code != control.CodeUnknownInstance {
 		t.Fatalf("heartbeat after leaving: %+v", r)
 	}
 	if connected(b) != 1 || !e.vhostExists(5022) {
 		t.Fatal("bot B was affected")
 	}
 	stopHB()
-	if r := cb.do(map[string]any{"type": "unregister", "service": "svc", "instanceId": "i1", "removeBot": true}); r.Status != control.StatusRemoved {
+	if r := cb.Do(map[string]any{"type": "unregister", "service": "svc", "instanceId": "i1", "removeBot": true}); r.Status != control.StatusRemoved {
 		t.Fatalf("removeBot: %+v", r)
 	}
 	waitFor(t, "bot B to leave at once", func() bool { return gone(b, 5022) })
@@ -544,7 +457,7 @@ func TestBotsLeave(t *testing.T) {
 		t.Fatal("bot B's login still works")
 	}
 	// The bot joins again from scratch.
-	if r := e.client(a.Token()).register("svc", "i2", "GUILDS"); r.ApplicationID != "5021" || r.Broker == nil {
+	if r := e.client(a.Token()).Register("svc", "i2", "GUILDS"); r.ApplicationID != "5021" || r.Broker == nil {
 		t.Fatalf("joining again: %+v", r)
 	}
 }
@@ -556,7 +469,7 @@ func TestBotsRedeploy(t *testing.T) {
 	e := newBotsEnv(t, nil, a)
 	stop := e.run()
 	ca := e.client(a.Token())
-	ra := ca.register("svc", "i1", "GUILDS")
+	ra := ca.Register("svc", "i1", "GUILDS")
 	waitFor(t, "the session", func() bool { return connected(a) == 1 })
 	time.Sleep(300 * time.Millisecond) // a save
 	stop()
@@ -568,7 +481,7 @@ func TestBotsRedeploy(t *testing.T) {
 	}
 	// The instance carries on: same login, same queue.
 	ca = e.client(a.Token())
-	if r := ca.heartbeat("svc", "i1"); r.Status == control.StatusRejected {
+	if r := ca.Heartbeat("svc", "i1"); r.Status == control.StatusRejected {
 		t.Fatalf("heartbeat after the restart: %+v", r)
 	}
 	msgs := consume(t, amqpURL(ra.Broker.Username, ra.Broker.Password, ra.Broker.Vhost), ra.Queues[0])
@@ -584,9 +497,9 @@ func TestRotateCredentials(t *testing.T) {
 	e := newBotsEnv(t, func(c *BotsConfig) { c.RotateGrace = 1500 * time.Millisecond }, a)
 	e.run()
 	ca := e.client(a.Token())
-	ra := ca.register("svc", "i1", "GUILDS")
+	ra := ca.Register("svc", "i1", "GUILDS")
 	old := amqpURL(ra.Broker.Username, ra.Broker.Password, ra.Broker.Vhost)
-	r := ca.do(map[string]any{"type": "rotate_credentials", "service": "svc", "instanceId": "i1"})
+	r := ca.Do(map[string]any{"type": "rotate_credentials", "service": "svc", "instanceId": "i1"})
 	if r.Status != control.StatusOK || r.Broker == nil || r.Broker.Username == ra.Broker.Username || r.Broker.Password == ra.Broker.Password {
 		t.Fatalf("rotate: %+v", r)
 	}
@@ -604,7 +517,7 @@ func TestRotateCredentials(t *testing.T) {
 		return err != nil
 	})
 	// Later registrations get the new login.
-	if r2 := ca.register("svc", "i2", "GUILDS"); r2.Broker == nil || r2.Broker.Password != r.Broker.Password {
+	if r2 := ca.Register("svc", "i2", "GUILDS"); r2.Broker == nil || r2.Broker.Password != r.Broker.Password {
 		t.Fatalf("register after rotating: %+v", r2)
 	}
 }
@@ -618,8 +531,8 @@ func TestRevokedTokenStopsOneBot(t *testing.T) {
 	e := newBotsEnv(t, nil, a, b)
 	e.run()
 	ca, cb := e.client(a.Token()), e.client(b.Token())
-	ca.register("svc", "i1", "GUILDS")
-	rb := cb.register("svc", "i1", "GUILDS")
+	ca.Register("svc", "i1", "GUILDS")
+	rb := cb.Register("svc", "i1", "GUILDS")
 	waitFor(t, "both sessions", func() bool { return connected(a) == 1 && connected(b) == 1 })
 	before := b.Stats()
 	// A reset token: Discord drops the session and refuses to resume it.
@@ -627,13 +540,13 @@ func TestRevokedTokenStopsOneBot(t *testing.T) {
 	for _, s := range a.Sessions() {
 		_ = a.Disconnect(s.ID, 4000)
 	}
-	waitFor(t, "BOT_TOKEN_INVALID", func() bool { return ca.heartbeat("svc", "i1").Code == control.CodeBotTokenInvalid })
-	if r := cb.heartbeat("svc", "i1"); r.Status == control.StatusRejected || connected(b) != 1 || b.Stats().Identifies != before.Identifies {
+	waitFor(t, "BOT_TOKEN_INVALID", func() bool { return ca.Heartbeat("svc", "i1").Code == control.CodeBotTokenInvalid })
+	if r := cb.Heartbeat("svc", "i1"); r.Status == control.StatusRejected || connected(b) != 1 || b.Stats().Identifies != before.Identifies {
 		t.Fatalf("bot B was affected: %+v", r)
 	}
 	_ = rb
 	a.SetTokenValid(true)
-	if r := ca.register("svc", "i1", "GUILDS"); r.Status == control.StatusRejected {
+	if r := ca.Register("svc", "i1", "GUILDS"); r.Status == control.StatusRejected {
 		t.Fatalf("register with the working token: %+v", r)
 	}
 	waitFor(t, "bot A back", func() bool { return connected(a) == 1 })
@@ -647,7 +560,7 @@ func TestPrefixIsolation(t *testing.T) {
 	e := newBotsEnv(t, func(c *BotsConfig) { c.Isolation, c.Admin = IsolationPrefix, nil }, a)
 	e.run()
 	ca := e.client(a.Token())
-	r := ca.register("svc", "i1", "GUILDS")
+	r := ca.Register("svc", "i1", "GUILDS")
 	if r.ApplicationID != "5061" || r.Broker != nil || r.Queues[0] != e.ns+"-5061.q.svc.0" {
 		t.Fatalf("%+v", r)
 	}
@@ -655,7 +568,7 @@ func TestPrefixIsolation(t *testing.T) {
 	waitFor(t, "the session", func() bool { return connected(a) == 1 })
 	a.SetChannel(1<<22, map[string]any{"id": "80", "name": "p"})
 	nextEvent(t, msgs, "CHANNEL_CREATE")
-	if r := ca.do(map[string]any{"type": "unregister", "service": "svc", "instanceId": "i1", "removeBot": true}); r.Status != control.StatusRemoved {
+	if r := ca.Do(map[string]any{"type": "unregister", "service": "svc", "instanceId": "i1", "removeBot": true}); r.Status != control.StatusRemoved {
 		t.Fatalf("%+v", r)
 	}
 	conn, _ := amqp.Dial(rabbit.URL)

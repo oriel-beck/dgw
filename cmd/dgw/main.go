@@ -3,6 +3,7 @@
 //
 //	dgw all                       run every role in one process (standalone)
 //	dgw keygen [--own]            make a join key, its hash and a TOKEN_KEY
+//	dgw join-info                 print the bootstrap address and password for instances
 //	dgw intents status|approve    show or approve a pending intent change
 //	dgw shards status|double      show the shards, or double their count
 //	dgw health                    exit 0 if the running dgw is ready (container health checks)
@@ -22,6 +23,7 @@ import (
 	"github.com/oriel-beck/dgw/internal/config"
 	"github.com/oriel-beck/dgw/internal/control"
 	"github.com/oriel-beck/dgw/internal/gateway"
+	"github.com/oriel-beck/dgw/internal/rabbitadmin"
 	"github.com/oriel-beck/dgw/internal/store"
 )
 
@@ -36,6 +38,7 @@ const usage = `usage: dgw <command>
 commands:
   all                     run the gateway in one process (standalone)
   keygen [--own]          make a join key (or hash your own, read from stdin) and a TOKEN_KEY
+  join-info               print the bootstrap vhost, user and password bot instances connect with
   intents status [--app ID]          show the intents and any change waiting for approval
   intents approve [--yes] [--app ID] approve the waiting change (shows its cost first);
                                      --app picks the bot when the state file has several
@@ -44,9 +47,10 @@ commands:
   health                  exit 0 if the dgw on REST_LISTEN is ready
   version                 print the version
 
-Settings come from the environment. Required: DISCORD_TOKEN (or
-DISCORD_TOKEN_FILE) and AMQP_URL. Sessions are saved in SQLITE_PATH
-(default dgw.db).
+Settings come from the environment. Required: JOIN_KEY_HASH and TOKEN_KEY
+(both from dgw keygen) and AMQP_URL. Bots join when an instance registers
+with the join key and the bot's token; dgw keeps the token sealed with
+TOKEN_KEY. Sessions are saved in SQLITE_PATH (default dgw.db).
 `
 
 func main() {
@@ -63,6 +67,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if len(args) > 0 && args[0] == "keygen" {
 		return runKeygen(args[1:], stdin, stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "join-info" {
+		return runJoinInfo(args[1:], stdout, stderr)
 	}
 	if len(args) > 0 && args[0] == "shards" {
 		return runShards(args[1:], stdin, stdout, stderr)
@@ -107,18 +114,32 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer st.Close()
-	gcfg := gateway.Config{
-		Token: cfg.Token, APIURL: cfg.APIURL, AMQPURL: cfg.AMQPURL, Namespace: cfg.Namespace,
-		Intents: cfg.Intents, AllowedIntents: cfg.AllowedIntents, IntentPolicy: cfg.IntentPolicy,
-		Shards: cfg.Shards, AutoReshard: cfg.AutoReshard, Store: st, Logger: log, NoCache: !cfg.Cache,
-		Control:    func(c *control.Config) { c.QueueType, c.ServiceTTL = cfg.QueueType, cfg.ServiceTTL },
-		RESTListen: cfg.RESTListen, RESTURL: cfg.RESTURL, RESTSecret: cfg.RESTSecret,
-		RESTGlobalPerSecond: cfg.RESTGlobalPerSecond, RESTMaxBody: cfg.RESTMaxBody, RESTMaxTotalBody: cfg.RESTMaxTotalBody,
+	bcfg := gateway.BotsConfig{
+		Bot: gateway.Config{
+			APIURL: cfg.APIURL, AMQPURL: cfg.AMQPURL, Namespace: cfg.Namespace,
+			Intents: cfg.Intents, AllowedIntents: cfg.AllowedIntents, IntentPolicy: cfg.IntentPolicy,
+			Shards: cfg.Shards, AutoReshard: cfg.AutoReshard, NoCache: !cfg.Cache,
+			Control:    func(c *control.Config) { c.QueueType, c.ServiceTTL = cfg.QueueType, cfg.ServiceTTL },
+			RESTListen: cfg.RESTListen, RESTURL: cfg.RESTURL,
+			RESTGlobalPerSecond: cfg.RESTGlobalPerSecond, RESTMaxBody: cfg.RESTMaxBody, RESTMaxTotalBody: cfg.RESTMaxTotalBody,
+		},
+		Store: st, JoinKeys: cfg.JoinKeys, Box: cfg.Box, Isolation: cfg.Isolation,
+		BootstrapPassword: cfg.BootstrapPassword, AllowTokens: cfg.AllowTokens, BotTTL: cfg.BotTTL,
+		Limits: gateway.BotLimits{MaxConnections: cfg.BotMaxConnections, MaxChannels: cfg.BotMaxChannels, MaxQueues: cfg.BotMaxQueues},
+		Logger: log,
+	}
+	if cfg.Isolation == gateway.IsolationVhost {
+		admin, err := rabbitadmin.New(cfg.AdminURL)
+		if err != nil {
+			log.Error("RABBITMQ_ADMIN_URL", "err", err)
+			return 2
+		}
+		bcfg.Admin = admin
 	}
 	for _, hook := range testHooks {
-		hook(&gcfg)
+		hook(&bcfg.Bot)
 	}
-	err = gateway.Run(ctx, gcfg)
+	err = gateway.RunBots(ctx, bcfg)
 	if err != nil && !errors.Is(err, context.Canceled) {
 		log.Error("dgw stopped", "err", err)
 		return 1
