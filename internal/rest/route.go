@@ -74,3 +74,20 @@ func isID(s string) bool {
 	_, err := strconv.ParseUint(s, 10, 64)
 	return err == nil
 }
+
+// OwnToken reports whether a path below Prefix carries its own token
+// (interaction callbacks, webhooks with a token), so it needs no REST
+// secret. webhookID is the webhook's ID for webhook paths: for
+// interaction follow-ups it is the application ID.
+func OwnToken(method, path string) (ok bool, webhookID uint64) {
+	path = strings.TrimPrefix(path, Prefix)
+	r := parseRoute(method, path)
+	if !r.ownToken {
+		return false, 0
+	}
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) > 1 && parts[0] == "webhooks" {
+		webhookID, _ = strconv.ParseUint(parts[1], 10, 64)
+	}
+	return true, webhookID
+}

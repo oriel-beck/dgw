@@ -484,6 +484,17 @@ func (sh *Shard) Run(ctx context.Context) (err error) {
 	}
 }
 
+// End closes the shard's sessions with code 1000, which ends them on
+// Discord's side (the bot leaves); Run then returns.
+func (sh *Shard) End() {
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if sh.ho != nil {
+		sh.ho.cand.sess.Close(1000)
+	}
+	sh.cur.sess.Close(1000)
+}
+
 // Confirmed returns the publishing session's confirmed sequence.
 func (sh *Shard) Confirmed() int64 { return sh.tracker(sh.current()).Confirmed() }
 

@@ -54,8 +54,9 @@ func TestHealthAndMetrics(t *testing.T) {
 	e.srv.SetChannel(1<<22, map[string]any{"id": "9", "name": "c"})
 	e.next()
 	code, body := get(t, base+"/metrics")
-	for _, want := range []string{`dgw_shard_connected{shard="1"} 1`, "dgw_broker_connected 1", "dgw_token_valid 1",
-		"dgw_cache_guilds 1", `dgw_events_published_total{type="CHANNEL_CREATE"}`, "go_goroutines"} {
+	for _, want := range []string{`dgw_shard_connected{app="1000",shard="1"} 1`, `dgw_broker_connected{app="1000"} 1`,
+		`dgw_token_valid{app="1000"} 1`, `dgw_cache_guilds{app="1000"} 1`,
+		`dgw_events_published_total{app="1000",type="CHANNEL_CREATE"}`, "go_goroutines"} {
 		if code != 200 || !strings.Contains(body, want) {
 			t.Fatalf("metrics %d: no %q in\n%s", code, want, body)
 		}
@@ -127,7 +128,7 @@ func TestRejectedTokenWaits(t *testing.T) {
 	if n := srv.RESTStats().Unauthorized; n < 2 || n > 5 {
 		t.Fatalf("%d rejected checks in about a second, want one per 300ms", n)
 	}
-	if _, body := get(t, base+"/metrics"); !strings.Contains(body, "dgw_token_valid 0") {
+	if _, body := get(t, base+"/metrics"); !strings.Contains(body, `dgw_token_valid{app="unknown"} 0`) {
 		t.Fatalf("metrics:\n%s", body)
 	}
 

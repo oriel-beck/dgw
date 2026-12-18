@@ -98,7 +98,23 @@ type Config struct {
 	NoCache bool
 
 	Logger *slog.Logger
+
+	// Set by the bot manager (bots.go); zero when Run serves one bot on
+	// its own.
+	//
+	// front is the shared HTTP server. stopOnRejectedToken makes Run
+	// return errTokenRejected once Discord rejects the token (401 or
+	// 4004) instead of waiting for it to work again. leave, once closed,
+	// ends the sessions with code 1000 and makes Run return nil.
+	front               *front
+	stopOnRejectedToken bool
+	leave               <-chan struct{}
+	// onApp is called with the application ID once it is known.
+	onApp func(appID uint64)
 }
+
+// errTokenRejected: Discord rejected the bot token (stopOnRejectedToken).
+var errTokenRejected = errors.New("discord rejected the bot token")
 
 // Run starts every shard and returns when ctx is done (nil) or a shard is
 // refused by Discord (its error).
@@ -141,16 +157,32 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 
 	// The REST proxy first: dgw's own calls go through its limits too.
-	rs, err := startREST(ctx, cfg, log)
+	front := cfg.front
+	if front == nil {
+		var err error
+		if front, err = startFront(cfg.RESTListen, cfg.RESTURL, func() bool { return true }, log); err != nil {
+			return err
+		}
+		defer front.stop(cfg.ShutdownTimeout)
+	}
+	bh, err := newBotHTTP(ctx, cfg, log)
 	if err != nil {
 		return err
 	}
-	defer rs.stop(cfg.ShutdownTimeout)
-	api := &discord.Client{BaseURL: cfg.APIURL, Token: cfg.Token, HTTP: &http.Client{Transport: rs.proxy.Transport()}}
-	gb, err := gatewayBot(ctx, api, cfg.TokenRecheck, log)
+	defer front.add(bh)()
+	proxy := bh.status.proxy
+	api := &discord.Client{BaseURL: cfg.APIURL, Token: cfg.Token, HTTP: &http.Client{Transport: proxy.Transport()}}
+	recheck := cfg.TokenRecheck
+	if cfg.stopOnRejectedToken {
+		recheck = 0
+	}
+	gb, err := gatewayBot(ctx, api, recheck, log)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil
+		}
+		if rejected(err) {
+			return errTokenRejected
 		}
 		return fmt.Errorf("GET /gateway/bot: %w", err)
 	}
@@ -165,6 +197,9 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	st := cfg.Store.App(appID)
 	log = log.With("app", app.ID)
+	if cfg.onApp != nil {
+		cfg.onApp(appID)
+	}
 	var state cache.Cache = cache.NewMemory(st, writer, log)
 	if cfg.NoCache {
 		state = cache.NewSelfOnly(st, writer, log)
@@ -175,7 +210,9 @@ func Run(ctx context.Context, cfg Config) error {
 	if err := state.Load(ctx); err != nil {
 		return fmt.Errorf("load the guild cache: %w", err)
 	}
-	if err := rs.setBot(ctx, cfg, st, state, log); err != nil {
+	bh.status.setApp(app.ID)
+	shared, err := bh.setBot(ctx, cfg, appID, st, state, log)
+	if err != nil {
 		return err
 	}
 	budget := &loginBudget{store: st, log: log}
@@ -218,7 +255,7 @@ func Run(ctx context.Context, cfg Config) error {
 			}
 			return app.PrivilegedIntents(), nil
 		},
-		IdentifyInterval: cfg.IdentifyInterval, RestURL: rs.url, RestSecret: rs.shared,
+		IdentifyInterval: cfg.IdentifyInterval, RestURL: front.url, RestSecret: shared,
 		Budget: func(ctx context.Context) (control.Budget, error) {
 			gb, err := api.GatewayBot(ctx)
 			if err != nil {
@@ -238,7 +275,7 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	pub := broker.NewPublisher(broker.PublisherConfig{URL: bot.URL, Names: bot.Names, MaxPendingBytes: cfg.MaxPendingBytes, Logger: log})
-	rs.status.pub.Store(pub)
+	bh.status.pub.Store(pub)
 	limiter := NewIdentifyLimiter(gb.SessionStartLimit.MaxConcurrency, cfg.IdentifyInterval)
 	// The previous run may have logged in just before it stopped; which
 	// bucket is not saved, so every bucket waits.
@@ -263,7 +300,7 @@ func Run(ctx context.Context, cfg Config) error {
 	shardConfig := func(id, count int, saved *store.ShardState) shard.Config {
 		scfg := shard.Config{
 			ID: id, Count: count, Token: cfg.Token, GatewayURL: gb.URL, Intents: firstIntents,
-			Names: bot.Names, Publisher: countingPublisher{pub}, WaitIdentify: waitIdentify,
+			Names: bot.Names, Publisher: countingPublisher{pub, app.ID}, WaitIdentify: waitIdentify,
 			Saved: saved, NextEpoch: st.NextEpoch, QueueBytes: cfg.QueueBytes,
 			SaveNew: func(ctx context.Context, s store.ShardState) error {
 				return st.SaveShards(ctx, []store.ShardState{s})
@@ -301,7 +338,10 @@ func Run(ctx context.Context, cfg Config) error {
 		fl.add(sh)
 		run(sh)
 	}
-	rs.status.fleet.Store(fl)
+	bh.status.fleet.Store(fl)
+	if cfg.stopOnRejectedToken || cfg.leave != nil {
+		go watchBot(runCtx, cfg.leave, cfg.stopOnRejectedToken, proxy, fl, errs, cancel, log)
+	}
 	rsh := &resharder{fleet: fl, store: st, cache: state, log: log, auto: cfg.AutoReshard, warnAt: cfg.ReshardWarn,
 		limit: func(ctx context.Context) (discord.SessionStartLimit, error) {
 			gb, err := api.GatewayBot(ctx)
@@ -368,6 +408,9 @@ func Run(ctx context.Context, cfg Config) error {
 	case err := <-errs:
 		var ce *session.CloseError
 		if errors.As(err, &ce) {
+			if ce.Code == 4004 && cfg.stopOnRejectedToken {
+				return errTokenRejected
+			}
 			return fmt.Errorf("discord refused a session: %w", err)
 		}
 		return err
@@ -382,7 +425,7 @@ func Run(ctx context.Context, cfg Config) error {
 func gatewayBot(ctx context.Context, api *discord.Client, recheck time.Duration, log *slog.Logger) (discord.GatewayBot, error) {
 	gb, err := api.GatewayBot(ctx)
 	waited := false
-	for rejected(err) {
+	for rejected(err) && recheck > 0 {
 		waited = true
 		log.Error("Discord rejected the bot token: dgw stays up, not ready, and checks it again", "every", recheck)
 		select {
@@ -396,6 +439,36 @@ func gatewayBot(ctx context.Context, api *discord.Client, recheck time.Duration,
 		log.Info("Discord accepted the bot token")
 	}
 	return gb, err
+}
+
+// watchBot stops the bot's shards when Discord starts rejecting its
+// token (the REST proxy saw a 401), or ends them with code 1000 when leave
+// is closed.
+func watchBot(ctx context.Context, leave <-chan struct{}, stopOnReject bool, proxy *rest.Proxy, fl *fleet, errs chan error, cancel func(), log *slog.Logger) {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-leave:
+			log.Info("the bot leaves: ending its sessions")
+			for _, sh := range fl.list() {
+				sh.End()
+			}
+			return
+		case <-t.C:
+			if stopOnReject && !proxy.Healthy() {
+				log.Warn("Discord rejected the bot token: stopping the bot")
+				select {
+				case errs <- errTokenRejected:
+				default:
+				}
+				cancel()
+				return
+			}
+		}
+	}
 }
 
 func rejected(err error) bool {

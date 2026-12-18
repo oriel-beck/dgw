@@ -3,40 +3,230 @@ package gateway
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/oriel-beck/dgw/internal/cache"
 	"github.com/oriel-beck/dgw/internal/rest"
 	"github.com/oriel-beck/dgw/internal/store"
 )
 
-// keyRESTSecret holds the secret dgw generated when REST_PROXY_SECRET is
-// unset, so instances keep working across restarts.
+// keyRESTSecret holds the secret dgw generated for a bot, so its instances
+// keep working across restarts.
 const keyRESTSecret = "rest.secret"
 
-// restServer is the running REST proxy.
-type restServer struct {
-	proxy *rest.Proxy
-	srv   *http.Server
-	url   string
-	// shared is the secret to hand to instances: set only when dgw
-	// generated it.
-	shared string
-	done   chan struct{}
-	status *status
+// front is dgw's HTTP server: every bot's REST proxy and state endpoints,
+// picked by the REST secret a request carries, plus health and metrics
+// over every bot.
+type front struct {
+	srv  *http.Server
+	url  string
+	done chan struct{}
+	// base reports whether the parts outside the bots are ready (the bot
+	// manager's control connection).
+	base func() bool
+	log  *slog.Logger
+
+	mu   sync.RWMutex
+	bots []*botHTTP
 }
 
-// startREST starts the proxy on cfg.RESTListen and returns it. It refuses
-// instances until setBot gives it the bot's secret and cache. Stop it with
-// stop.
-func startREST(ctx context.Context, cfg Config, log *slog.Logger) (*restServer, error) {
+// botHTTP is one bot's part of the front.
+type botHTTP struct {
+	status  *status
+	handler http.Handler
+	mu      sync.Mutex
+	app     uint64 // 0 until known
+	secret  string // "" until known
+}
+
+func (b *botHTTP) set(app uint64, secret string) {
+	b.mu.Lock()
+	b.app, b.secret = app, secret
+	b.mu.Unlock()
+}
+
+func (b *botHTTP) get() (uint64, string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.app, b.secret
+}
+
+// startFront listens on listen ("" picks a free port on 127.0.0.1, for
+// tests). url is the REST base URL for instances ("" derives it).
+func startFront(listen, url string, base func() bool, log *slog.Logger) (*front, error) {
+	if listen == "" {
+		listen = "127.0.0.1:0"
+	}
+	ln, err := net.Listen("tcp", listen)
+	if err != nil {
+		return nil, fmt.Errorf("REST proxy: %w", err)
+	}
+	if url == "" {
+		url = defaultURL(ln.Addr().(*net.TCPAddr))
+	}
+	f := &front{url: url, done: make(chan struct{}), base: base, log: log}
+	mux := http.NewServeMux()
+	mux.Handle(rest.Prefix+"/", http.HandlerFunc(f.serveBot))
+	mux.Handle(StatePrefix+"/", http.HandlerFunc(f.serveBot))
+	f.health(mux)
+	f.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	go func() {
+		defer close(f.done)
+		if err := f.srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("REST proxy stopped", "err", err)
+		}
+	}()
+	log.Info("REST proxy listening", "addr", ln.Addr().String(), "url", url)
+	return f, nil
+}
+
+// stop lets requests in flight finish for up to timeout.
+func (f *front) stop(timeout time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	_ = f.srv.Shutdown(ctx)
+	<-f.done
+}
+
+// add serves a bot until remove is called.
+func (f *front) add(b *botHTTP) (remove func()) {
+	f.mu.Lock()
+	f.bots = append(f.bots, b)
+	f.mu.Unlock()
+	return func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for i, x := range f.bots {
+			if x == b {
+				f.bots = append(f.bots[:i], f.bots[i+1:]...)
+				return
+			}
+		}
+	}
+}
+
+func (f *front) list() []*botHTTP {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return append([]*botHTTP(nil), f.bots...)
+}
+
+// pick finds the bot a request is for: by its secret, or for a path that
+// carries its own token, by the webhook's application ID, else any bot
+// (such routes have no per-bot limits).
+func (f *front) pick(r *http.Request) *botHTTP {
+	auth, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bot ")
+	bots := f.list()
+	if auth != "" {
+		for _, b := range bots {
+			if _, secret := b.get(); secret != "" && subtle.ConstantTimeCompare([]byte(secret), []byte(auth)) == 1 {
+				return b
+			}
+		}
+	}
+	own, webhook := rest.OwnToken(r.Method, r.URL.EscapedPath())
+	if !own {
+		return nil
+	}
+	var any *botHTTP
+	for _, b := range bots {
+		app, secret := b.get()
+		if secret == "" {
+			continue
+		}
+		if webhook != 0 && app == webhook {
+			return b
+		}
+		if any == nil {
+			any = b
+		}
+	}
+	return any
+}
+
+func (f *front) serveBot(w http.ResponseWriter, r *http.Request) {
+	if b := f.pick(r); b != nil {
+		b.handler.ServeHTTP(w, r)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, StatePrefix+"/") {
+		stateError(w, http.StatusUnauthorized, "UNAUTHORIZED", "missing or wrong Authorization: Bot <REST secret>")
+		return
+	}
+	f.log.Warn("rejected a request with a wrong or missing secret", "path", r.URL.Path, "remote", r.RemoteAddr)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Dgw-Local", "true")
+	w.WriteHeader(http.StatusUnauthorized)
+	_, _ = w.Write([]byte(`{"message":"401: Unauthorized","code":0}`))
+}
+
+// readiness combines every bot's.
+func (f *front) readiness() Readiness {
+	r := Readiness{Ready: f.base(), Broker: true, Token: true, Bots: map[string]Readiness{}}
+	ready, total := 0, 0
+	for _, b := range f.list() {
+		br := b.status.readiness()
+		app, _ := b.get()
+		key := "unknown"
+		if app != 0 {
+			key = strconv.FormatUint(app, 10)
+		}
+		r.Bots[key] = br
+		r.Ready = r.Ready && br.Ready
+		r.Broker = r.Broker && br.Broker
+		r.Token = r.Token && br.Token
+		var n, m int
+		_, _ = fmt.Sscanf(br.ShardsReady, "%d/%d", &n, &m)
+		ready, total = ready+n, total+m
+	}
+	r.ShardsReady = fmt.Sprintf("%d/%d", ready, total)
+	return r
+}
+
+// health serves, without the REST secret:
+//
+//	GET /healthz   200 while the process runs
+//	GET /readyz    200 when every bot is ready (every shard and RabbitMQ
+//	               connected, Discord accepts the token); 503 otherwise
+//	GET /metrics   Prometheus metrics
+func (f *front) health(mux *http.ServeMux) {
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		rd := f.readiness()
+		w.Header().Set("Content-Type", "application/json")
+		if !rd.Ready {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		_ = json.NewEncoder(w).Encode(rd)
+	})
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+		&collector{bots: f.list}, eventsPublished)
+	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
+}
+
+// newBotHTTP makes a bot's REST proxy and state endpoints. The front
+// refuses its requests until set gives it the application and secret.
+func newBotHTTP(ctx context.Context, cfg Config, log *slog.Logger) (*botHTTP, error) {
 	rcfg := rest.Config{Token: cfg.Token, APIURL: cfg.APIURL,
 		GlobalPerSecond: cfg.RESTGlobalPerSecond, MaxBody: cfg.RESTMaxBody, MaxTotalBody: cfg.RESTMaxTotalBody, Logger: log}
 	if cfg.REST != nil {
@@ -46,63 +236,32 @@ func startREST(ctx context.Context, cfg Config, log *slog.Logger) (*restServer, 
 	if err != nil {
 		return nil, err
 	}
-	listen := cfg.RESTListen
-	if listen == "" {
-		listen = "127.0.0.1:0"
-	}
-	ln, err := net.Listen("tcp", listen)
-	if err != nil {
-		return nil, fmt.Errorf("REST proxy: %w", err)
-	}
-	url := cfg.RESTURL
-	if url == "" {
-		url = defaultURL(ln.Addr().(*net.TCPAddr))
-	}
+	st := &status{proxy: proxy}
 	mux := http.NewServeMux()
 	mux.Handle(rest.Prefix+"/", proxy)
-	st := &status{proxy: proxy}
 	mux.Handle(StatePrefix+"/", stateHandler(st.cache, proxy.Authorized))
-	health := healthHandler(st)
-	for _, p := range []string{"/healthz", "/readyz", "/metrics"} {
-		mux.Handle(p, health)
-	}
-	rs := &restServer{proxy: proxy, url: url, done: make(chan struct{}), status: st,
-		srv: &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}}
-	go func() {
-		defer close(rs.done)
-		if err := rs.srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Error("REST proxy stopped", "err", err)
-		}
-	}()
 	go proxy.Run(ctx)
-	log.Info("REST proxy listening", "addr", ln.Addr().String(), "url", url)
-	return rs, nil
+	return &botHTTP{status: st, handler: mux}, nil
 }
 
-// setBot gives the proxy the bot's secret (REST_PROXY_SECRET, or one
-// generated and saved in the bot's store) and the cache to serve.
-func (rs *restServer) setBot(ctx context.Context, cfg Config, st store.Store, state cache.Cache, log *slog.Logger) error {
-	secret := cfg.RESTSecret
+// setBot gives the bot's proxy its secret (REST_PROXY_SECRET, or one
+// generated and saved in the bot's store) and the cache to serve, and
+// returns the secret to hand to instances ("" for REST_PROXY_SECRET).
+func (b *botHTTP) setBot(ctx context.Context, cfg Config, appID uint64, st store.Store, state cache.Cache, log *slog.Logger) (string, error) {
+	secret, shared := cfg.RESTSecret, ""
 	if secret == "" {
 		var err error
 		if secret, err = generatedSecret(ctx, st); err != nil {
-			return fmt.Errorf("REST proxy secret: %w", err)
+			return "", fmt.Errorf("REST proxy secret: %w", err)
 		}
-		rs.shared = secret
+		shared = secret
 	}
-	rs.proxy.SetSecret(secret)
-	rs.status.state.Store(&state)
+	b.status.proxy.SetSecret(secret)
+	b.status.state.Store(&state)
+	b.set(appID, secret)
 	log.Info("REST proxy ready for instances", "secret", map[bool]string{
-		true: "generated (sent to instances when they register)", false: "REST_PROXY_SECRET"}[rs.shared != ""])
-	return nil
-}
-
-// stop lets requests in flight finish for up to timeout.
-func (rs *restServer) stop(timeout time.Duration) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	_ = rs.srv.Shutdown(ctx)
-	<-rs.done
+		true: "generated (sent to instances when they register)", false: "REST_PROXY_SECRET"}[shared != ""])
+	return shared, nil
 }
 
 func generatedSecret(ctx context.Context, st store.Store) (string, error) {
