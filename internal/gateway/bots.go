@@ -95,6 +95,9 @@ type bot struct {
 	app      uint64
 	token    string
 	requests chan control.Inbound
+	// pending are the requests forwarded to the runtime and not answered
+	// yet; those still open when it exits are answered by the manager.
+	pending  pendingRequests
 	saved    botSaved
 	live     int
 	oldUntil int64 // the next replaced user to delete (Unix ms), 0 none
@@ -465,11 +468,57 @@ func (m *manager) forward(b *bot, in inbound, extend func(*control.Reply), after
 			after(r)
 		}
 	}}
+	id := b.pending.add(in)
+	done := inb.Done
+	inb.Done = func(r control.Reply) {
+		if b.pending.take(id) {
+			done(r)
+		}
+	}
 	select {
 	case b.requests <- inb:
 	default:
+		b.pending.take(id)
 		m.reply(in, control.Reject(control.CodeUnavailable, time.Second, "the bot is starting or busy"))
 	}
+}
+
+// pendingRequests tracks forwarded requests by ID. take reports whether
+// the caller is the one to answer.
+type pendingRequests struct {
+	mu   sync.Mutex
+	next uint64
+	m    map[uint64]inbound
+}
+
+func (p *pendingRequests) add(in inbound) uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.m == nil {
+		p.m = map[uint64]inbound{}
+	}
+	p.next++
+	p.m[p.next] = in
+	return p.next
+}
+
+func (p *pendingRequests) take(id uint64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, ok := p.m[id]
+	delete(p.m, id)
+	return ok
+}
+
+func (p *pendingRequests) takeAll() []inbound {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]inbound, 0, len(p.m))
+	for id, in := range p.m {
+		out = append(out, in)
+		delete(p.m, id)
+	}
+	return out
 }
 
 func (m *manager) reply(in inbound, r control.Reply) {
@@ -557,6 +606,17 @@ func (m *manager) revive(b *bot) {
 func (m *manager) exited(e runtimeExit) {
 	b := e.b
 	b.running, b.cancel = false, nil
+	// Requests the runtime took (or that waited for it) and never answered.
+	for len(b.requests) > 0 {
+		<-b.requests
+	}
+	lost := control.Reject(control.CodeUnavailable, unavailableRetry, "the bot restarted while handling this request; send it again")
+	if errors.Is(e.err, errTokenRejected) {
+		lost = control.Reject(control.CodeBotTokenInvalid, 0, "Discord rejected the bot token")
+	}
+	for _, in := range b.pending.takeAll() {
+		go m.reply(in, lost)
+	}
 	switch {
 	case m.ctx.Err() != nil:
 	case b.leaving:
