@@ -1,15 +1,20 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/oriel-beck/dgw/internal/cache"
 	"github.com/oriel-beck/dgw/internal/rest"
+	"github.com/oriel-beck/dgw/internal/session"
 	"github.com/oriel-beck/dgw/internal/shard"
+	"github.com/oriel-beck/dgw/internal/testutil"
 	"github.com/oriel-beck/dgw/test/fakediscord"
 )
 
@@ -70,5 +75,91 @@ func TestNotReadyWhileStarting(t *testing.T) {
 	st.shards.Store(&empty)
 	if rd := st.readiness(); rd.Ready || rd.ShardsReady != "0/1" {
 		t.Fatalf("%+v", rd)
+	}
+}
+
+// A rejected token keeps dgw up and not ready, checking the token again,
+// instead of exiting into a restart loop; once accepted, it starts.
+func TestRejectedTokenWaits(t *testing.T) {
+	testutil.NeedRabbit(t, rabbit)
+	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 200 * time.Millisecond})
+	t.Cleanup(srv.Close)
+	srv.SetTokenValid(false)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, Config{Token: srv.Token(), APIURL: srv.URL() + "/api/v10", AMQPURL: rabbit.URL,
+			Namespace: "badtoken", IdentifyInterval: 10 * time.Millisecond, Logger: logger(), Store: openStore(t),
+			RESTListen: addr, TokenRecheck: 300 * time.Millisecond,
+			Session: func(c *session.Config) { c.MinBackoff = 20 * time.Millisecond }})
+	}()
+	base := "http://" + addr
+	var rd Readiness
+	waitFor(t, "not ready, token rejected", func() bool {
+		resp, err := http.Get(base + "/readyz")
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		_ = json.NewDecoder(resp.Body).Decode(&rd)
+		return resp.StatusCode == 503 && !rd.Token
+	})
+	if code, _ := get(t, base+"/healthz"); code != 200 {
+		t.Fatalf("healthz %d", code)
+	}
+	// It keeps checking, at the recheck interval, without exiting.
+	time.Sleep(time.Second)
+	select {
+	case err := <-done:
+		t.Fatalf("Run returned: %v", err)
+	default:
+	}
+	if n := srv.RESTStats().Unauthorized; n < 2 || n > 5 {
+		t.Fatalf("%d rejected checks in about a second, want one per 300ms", n)
+	}
+	if _, body := get(t, base+"/metrics"); !strings.Contains(body, "dgw_token_valid 0") {
+		t.Fatalf("metrics:\n%s", body)
+	}
+
+	srv.SetTokenValid(true)
+	waitFor(t, "ready", func() bool {
+		code, body := get(t, base+"/readyz")
+		_ = json.Unmarshal([]byte(body), &rd)
+		return code == 200 && rd.Ready && rd.Token
+	})
+
+	// Stopping while waiting is a clean shutdown.
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("gateway did not stop")
+	}
+}
+
+// Shutting down while the token is rejected returns nil.
+func TestRejectedTokenShutdown(t *testing.T) {
+	srv := fakediscord.New(fakediscord.Config{})
+	t.Cleanup(srv.Close)
+	srv.SetTokenValid(false)
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	err := Run(ctx, Config{Token: srv.Token(), APIURL: srv.URL() + "/api/v10", AMQPURL: "amqp://127.0.0.1:1",
+		Logger: logger(), Store: openStore(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if srv.RESTStats().Unauthorized != 1 {
+		t.Fatalf("%d checks", srv.RESTStats().Unauthorized)
 	}
 }

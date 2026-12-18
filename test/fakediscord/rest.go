@@ -52,7 +52,7 @@ type RESTRequest struct {
 // RESTStats counts REST outcomes.
 type RESTStats struct {
 	Requests      int // answered with a 2xx or an injected status
-	Unauthorized  int // 401 for a bad token
+	Unauthorized  int // 401 for a bad token (REST, GET /gateway/bot, GET /applications/@me)
 	Limited       int // 429 from the bucket or global limits
 	GlobalLimited int
 	Injected      int // injected statuses (FailNextREST)
@@ -149,9 +149,6 @@ func (s *Server) serveREST(w http.ResponseWriter, r *http.Request) {
 	}
 	key, ownToken, interaction := route(r.Method, r.URL.Path)
 	if !ownToken && !s.authorized(w, r) {
-		rs.mu.Lock()
-		rs.stats.Unauthorized++
-		rs.mu.Unlock()
 		return
 	}
 	now := time.Now()

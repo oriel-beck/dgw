@@ -70,6 +70,10 @@ type Config struct {
 	RESTMaxBody, RESTMaxTotalBody   int64
 	REST                            func(*rest.Config)
 
+	// TokenRecheck is how often a rejected bot token is checked again.
+	// Default 5 minutes.
+	TokenRecheck time.Duration
+
 	// NoCache turns the guild cache off (CACHE=off). With the cache on,
 	// GUILDS is always requested. The cache is saved with the sessions,
 	// every SaveInterval.
@@ -95,6 +99,9 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	if cfg.SaveInterval <= 0 {
 		cfg.SaveInterval = 250 * time.Millisecond
+	}
+	if cfg.TokenRecheck <= 0 {
+		cfg.TokenRecheck = 5 * time.Minute
 	}
 	if cfg.Store == nil {
 		return errors.New("gateway: no store")
@@ -126,8 +133,11 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	defer rs.stop(cfg.ShutdownTimeout)
 	api := &discord.Client{BaseURL: cfg.APIURL, Token: cfg.Token, HTTP: &http.Client{Transport: rs.proxy.Transport()}}
-	gb, err := api.GatewayBot(ctx)
+	gb, err := gatewayBot(ctx, api, cfg.TokenRecheck, log)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		return fmt.Errorf("GET /gateway/bot: %w", err)
 	}
 	budget := &loginBudget{store: cfg.Store, log: log}
@@ -267,6 +277,33 @@ func Run(ctx context.Context, cfg Config) error {
 	default:
 		return nil
 	}
+}
+
+// gatewayBot calls GET /gateway/bot. While Discord rejects the token it
+// stays up, live but not ready, and checks again every recheck: exiting
+// would make a container restart policy call Discord in a loop.
+func gatewayBot(ctx context.Context, api *discord.Client, recheck time.Duration, log *slog.Logger) (discord.GatewayBot, error) {
+	gb, err := api.GatewayBot(ctx)
+	waited := false
+	for rejected(err) {
+		waited = true
+		log.Error("Discord rejected the bot token: dgw stays up, not ready, and checks it again", "every", recheck)
+		select {
+		case <-ctx.Done():
+			return gb, ctx.Err()
+		case <-time.After(recheck):
+		}
+		gb, err = api.GatewayBot(rest.WithTokenCheck(ctx))
+	}
+	if waited && err == nil {
+		log.Info("Discord accepted the bot token")
+	}
+	return gb, err
+}
+
+func rejected(err error) bool {
+	var ae *discord.APIError
+	return errors.As(err, &ae) && ae.Status == http.StatusUnauthorized
 }
 
 // shardCount picks the shard count: an explicit setting, else the saved

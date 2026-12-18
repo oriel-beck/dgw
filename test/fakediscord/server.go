@@ -644,6 +644,9 @@ func (s *Server) authorized(w http.ResponseWriter, r *http.Request) bool {
 	reset := s.tokenReset
 	s.mu.Unlock()
 	if reset || r.Header.Get("Authorization") != "Bot "+s.cfg.Token {
+		s.rest.mu.Lock()
+		s.rest.stats.Unauthorized++
+		s.rest.mu.Unlock()
 		writeJSON(w, 401, map[string]any{"message": "401: Unauthorized", "code": 0})
 		return false
 	}
