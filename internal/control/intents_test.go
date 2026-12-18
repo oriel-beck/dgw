@@ -28,10 +28,14 @@ type relog struct {
 	intents uint64
 }
 
-func (f *fakeFleet) ShardIntents() []uint64 {
+func (f *fakeFleet) ShardIntents() map[int]uint64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return slices.Clone(f.intents)
+	m := map[int]uint64{}
+	for id, in := range f.intents {
+		m[id] = in
+	}
+	return m
 }
 
 func (f *fakeFleet) Handover(_ context.Context, id int, intents uint64) error {

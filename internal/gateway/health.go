@@ -15,16 +15,15 @@ import (
 	"github.com/oriel-beck/dgw/internal/broker"
 	"github.com/oriel-beck/dgw/internal/cache"
 	"github.com/oriel-beck/dgw/internal/rest"
-	"github.com/oriel-beck/dgw/internal/shard"
 )
 
 // status is what health checks and metrics read. The parts are set as Run
 // creates them; until then dgw is not ready.
 type status struct {
-	proxy  *rest.Proxy
-	state  atomic.Pointer[cache.Cache] // set once the bot is known
-	pub    atomic.Pointer[broker.Publisher]
-	shards atomic.Pointer[[]*shard.Shard]
+	proxy *rest.Proxy
+	state atomic.Pointer[cache.Cache] // set once the bot is known
+	pub   atomic.Pointer[broker.Publisher]
+	fleet atomic.Pointer[fleet]
 }
 
 // cache returns the bot's cache, or nil before it is known.
@@ -49,13 +48,8 @@ func (s *status) readiness() Readiness {
 		r.Broker = p.Connected()
 	}
 	ready, total := 0, 0
-	if sh := s.shards.Load(); sh != nil {
-		total = len(*sh)
-		for _, x := range *sh {
-			if x != nil && x.Connected() {
-				ready++
-			}
-		}
+	if f := s.fleet.Load(); f != nil {
+		ready, total = f.ready()
 	}
 	r.ShardsReady = fmt.Sprintf("%d/%d", ready, total)
 	r.Ready = r.Token && r.Broker && total > 0 && ready == total
@@ -130,12 +124,9 @@ func boolValue(b bool) float64 {
 
 func (c *collector) Collect(ch chan<- prometheus.Metric) {
 	s := c.s
-	if sh := s.shards.Load(); sh != nil {
-		for i, x := range *sh {
-			if x == nil {
-				continue
-			}
-			id := strconv.Itoa(i)
+	if f := s.fleet.Load(); f != nil {
+		for _, x := range f.list() {
+			id := strconv.Itoa(x.ID())
 			ch <- prometheus.MustNewConstMetric(descShardConnected, prometheus.GaugeValue, boolValue(x.Connected()), id)
 			ch <- prometheus.MustNewConstMetric(descShardConfirmed, prometheus.GaugeValue, float64(x.Confirmed()), id)
 		}

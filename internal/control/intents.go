@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -38,8 +39,10 @@ const (
 
 // Fleet is the shards, seen from control.
 type Fleet interface {
-	// ShardIntents returns the intents of each shard's session.
-	ShardIntents() []uint64
+	// ShardIntents returns the intents of each shard's session, by shard
+	// ID. While the shard count doubles, the IDs are those of shards of
+	// both counts.
+	ShardIntents() map[int]uint64
 	// Handover moves shard id to a session with intents, without a gap.
 	// If Discord refuses them the shard keeps its session and Handover
 	// returns the *session.CloseError.
@@ -77,7 +80,7 @@ type Approval struct {
 type plan struct {
 	intents uint64
 	shards  []int
-	current []uint64 // each shard's intents before the change
+	current map[int]uint64 // each shard's intents before the change
 	created time.Time
 }
 
@@ -248,6 +251,7 @@ func (s *Server) evaluate(ctx context.Context) {
 			shards = append(shards, id)
 		}
 	}
+	slices.Sort(shards)
 	if len(shards) == 0 {
 		if st.awaiting != nil || !st.pendingSince.IsZero() {
 			st.awaiting, st.pendingSince = nil, time.Time{}

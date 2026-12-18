@@ -184,9 +184,9 @@ func Run(ctx context.Context, cfg Config) error {
 			return fmt.Errorf("the bot's RabbitMQ endpoint: %w", err)
 		}
 	}
-	shards := make([]*shard.Shard, count)
+	fl := newFleet(gb.SessionStartLimit.MaxConcurrency)
 	ccfg := control.Config{AMQPURL: cfg.AMQPURL, Names: names, Bot: bot, Store: st, Intents: cfg.Intents,
-		Allowed: cfg.AllowedIntents, Policy: cfg.IntentPolicy, Fleet: fleet(shards), Commands: fleet(shards),
+		Allowed: cfg.AllowedIntents, Policy: cfg.IntentPolicy, Fleet: fl, Commands: fl,
 		AppIntents: func(ctx context.Context) (uint64, error) {
 			app, err := api.Application(ctx)
 			if err != nil {
@@ -205,15 +205,7 @@ func Run(ctx context.Context, cfg Config) error {
 			return control.Budget{Total: l.Total, Remaining: l.Remaining,
 				ResetAfter: time.Duration(l.ResetAfter) * time.Millisecond, MaxConcurrency: l.MaxConcurrency}, nil
 		},
-		ShardsReady: func() (int, int) {
-			n := 0
-			for _, sh := range shards {
-				if sh.Connected() {
-					n++
-				}
-			}
-			return n, len(shards)
-		}, Logger: log}
+		ShardsReady: fl.ready, Logger: log}
 	if cfg.Control != nil {
 		cfg.Control(&ccfg)
 	}
@@ -237,13 +229,12 @@ func Run(ctx context.Context, cfg Config) error {
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	errs := make(chan error, count)
-	var wg sync.WaitGroup
-	for id := 0; id < count; id++ {
+	// shardConfig is the config of shard id of count.
+	shardConfig := func(id, count int, saved *store.ShardState) shard.Config {
 		scfg := shard.Config{
 			ID: id, Count: count, Token: cfg.Token, GatewayURL: gb.URL, Intents: firstIntents,
 			Names: bot.Names, Publisher: countingPublisher{pub}, WaitIdentify: waitIdentify,
-			Saved: savedByID[id], NextEpoch: st.NextEpoch, QueueBytes: cfg.QueueBytes,
+			Saved: saved, NextEpoch: st.NextEpoch, QueueBytes: cfg.QueueBytes,
 			SaveNew: func(ctx context.Context, s store.ShardState) error {
 				return st.SaveShards(ctx, []store.ShardState{s})
 			},
@@ -252,18 +243,32 @@ func Run(ctx context.Context, cfg Config) error {
 		if cfg.Shard != nil {
 			cfg.Shard(&scfg)
 		}
-		sh := shard.New(scfg)
-		shards[id] = sh
+		return scfg
+	}
+	errs := make(chan error, 1)
+	var wg sync.WaitGroup
+	// run runs a shard until runCtx ends. A running shard that fails
+	// stops dgw; a split's successor that fails before taking over, or
+	// an old shard closed after its split, does not.
+	run := func(sh *shard.Shard) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := sh.Run(runCtx); err != nil {
-				errs <- err
+			if err := sh.Run(runCtx); err != nil && fl.active(sh) {
+				select {
+				case errs <- err:
+				default:
+				}
 				cancel()
 			}
 		}()
 	}
-	rs.status.shards.Store(&shards)
+	for id := 0; id < count; id++ {
+		sh := shard.New(shardConfig(id, count, savedByID[id]))
+		fl.add(sh)
+		run(sh)
+	}
+	rs.status.fleet.Store(fl)
 	ctlDone := make(chan struct{})
 	go func() {
 		defer close(ctlDone)
@@ -271,7 +276,7 @@ func Run(ctx context.Context, cfg Config) error {
 	}()
 	defer func() { <-ctlDone }()
 
-	sv := &saver{store: st, shards: shards, cache: state, log: log, last: map[int]store.ShardState{}}
+	sv := &saver{store: st, fleet: fl, cache: state, log: log, last: map[int]store.ShardState{}}
 	saverDone := make(chan struct{})
 	go func() {
 		defer close(saverDone)
@@ -352,11 +357,11 @@ func shardCount(recommended, configured int, saved []store.ShardState, log *slog
 
 // saver writes changed shard states in one batch per interval.
 type saver struct {
-	store  store.Store
-	shards []*shard.Shard
-	cache  cache.Cache
-	log    *slog.Logger
-	last   map[int]store.ShardState
+	store store.Store
+	fleet *fleet
+	cache cache.Cache
+	log   *slog.Logger
+	last  map[int]store.ShardState
 }
 
 func (s *saver) loop(ctx context.Context, every time.Duration) {
@@ -382,7 +387,7 @@ func (s *saver) loop(ctx context.Context, every time.Duration) {
 // by Discord and applied again.)
 func (s *saver) save(ctx context.Context) error {
 	var batch []store.ShardState
-	for _, sh := range s.shards {
+	for _, sh := range s.fleet.list() {
 		st := sh.State()
 		if st.SessionID == "" || st == s.last[st.ShardID] {
 			continue
@@ -407,27 +412,6 @@ func (s *saver) save(ctx context.Context) error {
 
 // guildsIntent is GUILDS.
 const guildsIntent = 1 << 0
-
-// fleet lets control change the shards' intents.
-type fleet []*shard.Shard
-
-func (f fleet) ShardIntents() []uint64 {
-	out := make([]uint64, len(f))
-	for i, sh := range f {
-		out[i] = sh.Intents()
-	}
-	return out
-}
-
-func (f fleet) Handover(ctx context.Context, id int, intents uint64) error {
-	return f[id].Handover(ctx, intents)
-}
-
-func (f fleet) Shards() int { return len(f) }
-
-func (f fleet) Send(ctx context.Context, id, op int, d json.RawMessage) error {
-	return f[id].Send(ctx, op, d)
-}
 
 // loginBudget tracks Discord's login budget between reads of
 // GET /gateway/bot and saves it on every login.

@@ -73,8 +73,9 @@ func TestNotReadyWhileStarting(t *testing.T) {
 	if rd := st.readiness(); rd.Ready || rd.Broker || rd.ShardsReady != "0/0" || !rd.Token {
 		t.Fatalf("%+v", rd)
 	}
-	empty := []*shard.Shard{nil}
-	st.shards.Store(&empty)
+	fl := newFleet(1)
+	fl.add(shard.New(shard.Config{Count: 1})) // not running yet
+	st.fleet.Store(fl)
 	if rd := st.readiness(); rd.Ready || rd.ShardsReady != "0/1" {
 		t.Fatalf("%+v", rd)
 	}

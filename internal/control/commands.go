@@ -13,8 +13,11 @@ import (
 
 // Commander sends gateway commands on the shards' sessions.
 type Commander interface {
-	// Shards returns the shard count.
-	Shards() int
+	// ShardIDs returns the IDs of the running shards.
+	ShardIDs() []int
+	// GuildShard returns the ID of the shard that gets a guild's events.
+	// While the shard count doubles, shards of both counts run.
+	GuildShard(guild uint64) int
 	// Send sends opcode op with payload d on shard id's session.
 	Send(ctx context.Context, id, op int, d json.RawMessage) error
 }
@@ -162,7 +165,6 @@ func (s *Server) command(ctx context.Context, r Request, replyTo, correlationID 
 	if s.cfg.Commands == nil {
 		return Reply{}, reject(CodeBadRequest, "commands are not available")
 	}
-	n := s.cfg.Commands.Shards()
 	var shards []int
 	d := r.D
 	nonce := ""
@@ -172,9 +174,7 @@ func (s *Server) command(ctx context.Context, r Request, replyTo, correlationID 
 		if err := json.Unmarshal(d, &p); err != nil || p == nil {
 			return Reply{}, reject(CodeBadRequest, "d: want a presence object")
 		}
-		for i := 0; i < n; i++ {
-			shards = append(shards, i)
-		}
+		shards = s.cfg.Commands.ShardIDs()
 	case OpRequestGuildMembers:
 		var p map[string]json.RawMessage
 		if err := json.Unmarshal(d, &p); err != nil || p == nil {
@@ -194,7 +194,7 @@ func (s *Server) command(ctx context.Context, r Request, replyTo, correlationID 
 		if replyTo == "" {
 			return Reply{}, reject(CodeBadRequest, "opcode 8 needs reply_to for its chunks")
 		}
-		shards = []int{int((id >> 22) % uint64(n))}
+		shards = []int{s.cfg.Commands.GuildShard(id)}
 		nonce = newNonce()
 		p["nonce"], _ = json.Marshal(nonce)
 		d, _ = json.Marshal(p)

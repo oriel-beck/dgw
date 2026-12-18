@@ -24,7 +24,15 @@ type fakeCommander struct {
 	sent []sent
 }
 
-func (f *fakeCommander) Shards() int { return f.n }
+func (f *fakeCommander) ShardIDs() []int {
+	ids := make([]int, f.n)
+	for i := range ids {
+		ids[i] = i
+	}
+	return ids
+}
+
+func (f *fakeCommander) GuildShard(g uint64) int { return int((g >> 22) % uint64(f.n)) }
 
 func (f *fakeCommander) Send(_ context.Context, id, op int, d json.RawMessage) error {
 	f.mu.Lock()
