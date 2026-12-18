@@ -8,12 +8,25 @@ import (
 
 // IdentifyLimiter spaces logins: one per interval in each rate-limit bucket,
 // where the bucket is shard_id % max_concurrency.
+//
+// Discord counts the interval between identifies as they arrive, so a
+// permit holds its bucket until the identify is sent (or the attempt
+// fails), and the next login in that bucket waits a full interval from
+// then. Counting from when the permit was handed out instead let
+// connections that opened slowly bunch up behind faster ones. The wait is
+// 5% longer than the interval, so uneven network delays cannot bring two
+// identifies closer than the interval when they reach Discord.
 type IdentifyLimiter struct {
 	maxConcurrency int
 	interval       time.Duration
 
-	mu   sync.Mutex
-	next map[int]time.Time
+	mu      sync.Mutex
+	buckets map[int]*bucket
+}
+
+type bucket struct {
+	slot chan struct{} // holds one token: the bucket is free
+	next time.Time     // guarded by IdentifyLimiter.mu
 }
 
 // NewIdentifyLimiter creates a limiter. Discord's interval is 5 seconds.
@@ -21,31 +34,47 @@ func NewIdentifyLimiter(maxConcurrency int, interval time.Duration) *IdentifyLim
 	if maxConcurrency < 1 {
 		maxConcurrency = 1
 	}
-	return &IdentifyLimiter{maxConcurrency: maxConcurrency, interval: interval, next: map[int]time.Time{}}
+	return &IdentifyLimiter{maxConcurrency: maxConcurrency, interval: interval, buckets: map[int]*bucket{}}
 }
 
-// Wait blocks until the shard may log in.
-func (l *IdentifyLimiter) Wait(ctx context.Context, shardID int) error {
-	bucket := shardID % l.maxConcurrency
-	l.mu.Lock()
-	now := time.Now()
-	at := l.next[bucket]
-	if at.Before(now) {
-		at = now
-	}
-	l.next[bucket] = at.Add(l.interval)
-	l.mu.Unlock()
-
-	wait := time.Until(at)
-	if wait <= 0 {
-		return ctx.Err()
-	}
-	t := time.NewTimer(wait)
-	defer t.Stop()
+// Wait blocks until the shard may log in. The caller must call done once
+// the identify is sent or the attempt failed.
+func (l *IdentifyLimiter) Wait(ctx context.Context, shardID int) (done func(), err error) {
+	b := l.bucket(shardID % l.maxConcurrency)
 	select {
-	case <-t.C:
-		return nil
+	case <-b.slot:
 	case <-ctx.Done():
-		return ctx.Err()
+		return nil, ctx.Err()
 	}
+	l.mu.Lock()
+	wait := time.Until(b.next)
+	l.mu.Unlock()
+	if wait > 0 {
+		t := time.NewTimer(wait)
+		defer t.Stop()
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			b.slot <- struct{}{}
+			return nil, ctx.Err()
+		}
+	}
+	return sync.OnceFunc(func() {
+		l.mu.Lock()
+		b.next = time.Now().Add(l.interval + l.interval/20)
+		l.mu.Unlock()
+		b.slot <- struct{}{}
+	}), nil
+}
+
+func (l *IdentifyLimiter) bucket(id int) *bucket {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b := l.buckets[id]
+	if b == nil {
+		b = &bucket{slot: make(chan struct{}, 1)}
+		b.slot <- struct{}{}
+		l.buckets[id] = b
+	}
+	return b
 }

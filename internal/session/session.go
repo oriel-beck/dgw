@@ -50,8 +50,11 @@ type Config struct {
 	ResumeSeq func() int64
 	// WaitIdentify is called before every login and must block until a
 	// login is allowed (max_concurrency, daily budget). If it returns an
-	// error the session stops with it.
-	WaitIdentify func(ctx context.Context, shardID int) error
+	// error the session stops with it. Otherwise the session calls done
+	// once, right after the identify is sent or when the attempt fails
+	// before that: Discord counts the interval between logins from when
+	// they arrive, not from when the connection was opened.
+	WaitIdentify func(ctx context.Context, shardID int) (done func(), err error)
 
 	// Handler receives every dispatch in order, on one goroutine.
 	Handler func(Event)

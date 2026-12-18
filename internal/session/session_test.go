@@ -354,20 +354,29 @@ func TestIdentifyRateLimitRetried(t *testing.T) {
 }
 
 func TestWaitIdentify(t *testing.T) {
-	var calls int
+	var calls, released int
 	var mu sync.Mutex
 	h := start(t, fakediscord.Config{}, func(c *Config) {
-		c.WaitIdentify = func(ctx context.Context, shard int) error {
+		c.WaitIdentify = func(ctx context.Context, shard int) (func(), error) {
 			mu.Lock()
 			defer mu.Unlock()
 			calls++
 			if calls > 1 {
-				return errors.New("budget exhausted")
+				return nil, errors.New("budget exhausted")
 			}
-			return nil
+			return func() {
+				mu.Lock()
+				defer mu.Unlock()
+				released++
+			}, nil
 		}
 	})
 	h.waitState(StateReady)
+	mu.Lock()
+	if released != 1 {
+		t.Fatalf("permit released %d times after the identify, want 1", released)
+	}
+	mu.Unlock()
 	// A resume needs no permit; a new login does.
 	if err := h.srv.SendReconnect(h.sessionID()); err != nil {
 		t.Fatal(err)

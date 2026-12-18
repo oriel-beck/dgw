@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"net/url"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -34,14 +35,20 @@ func (s *Session) connect() (healthy bool, err error) {
 	s.mu.Unlock()
 	resuming := rs.SessionID != ""
 
+	identified := func() {}
 	if !resuming && s.cfg.WaitIdentify != nil {
-		if err := s.cfg.WaitIdentify(ctx, s.cfg.ShardID); err != nil {
+		done, err := s.cfg.WaitIdentify(ctx, s.cfg.ShardID)
+		if err != nil {
 			if s.stopping() {
 				return false, errStopped
 			}
 			return false, stopError{fmt.Errorf("login not permitted: %w", err)}
 		}
+		if done != nil {
+			identified = sync.OnceFunc(done)
+		}
 	}
+	defer identified() // the attempt failed before the identify
 
 	base := s.cfg.GatewayURL
 	if resuming && rs.ResumeURL != "" {
@@ -59,7 +66,7 @@ func (s *Session) connect() (healthy bool, err error) {
 	}
 	ws.SetReadLimit(s.cfg.ReadLimit)
 
-	c := &wsConn{s: s, ws: ws}
+	c := &wsConn{s: s, ws: ws, identified: identified}
 	defer c.finish()
 	defer s.live.CompareAndSwap(c, nil)
 
@@ -89,6 +96,8 @@ type wsConn struct {
 	closed atomic.Bool
 
 	sessionID string
+	// identified releases the login permit once the identify is sent.
+	identified func()
 }
 
 func (c *wsConn) setReason(err error) { c.reason.CompareAndSwap(nil, &err) }
@@ -147,6 +156,7 @@ func (c *wsConn) run(ctx context.Context, rs ResumeState, resuming bool) (health
 	} else {
 		s.lastSeq.Store(0)
 		err = c.send(ctx, 2, c.identifyData())
+		c.identified()
 	}
 	if err != nil {
 		return false, c.readErr(err)

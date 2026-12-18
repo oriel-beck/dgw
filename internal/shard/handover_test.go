@@ -346,12 +346,12 @@ func TestHandoverFailureKeepsOld(t *testing.T) {
 				Names: broker.Names{Namespace: "dgw"}, Publisher: pub,
 				Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 				Session: func(c *session.Config) { c.MinBackoff = 10 * time.Millisecond },
-				WaitIdentify: func(ctx context.Context, _ int) error {
+				WaitIdentify: func(ctx context.Context, _ int) (func(), error) {
 					if logins.Add(1) > 1 && c.name == "never ready" {
 						<-ctx.Done()
-						return ctx.Err()
+						return nil, ctx.Err()
 					}
-					return nil
+					return nil, nil
 				},
 			})
 			ctx, cancel := context.WithCancel(context.Background())

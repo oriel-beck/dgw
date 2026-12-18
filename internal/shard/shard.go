@@ -44,7 +44,7 @@ type Config struct {
 	Names     broker.Names
 	Publisher Publisher
 	// WaitIdentify grants logins (see session.Config).
-	WaitIdentify func(ctx context.Context, shardID int) error
+	WaitIdentify func(ctx context.Context, shardID int) (done func(), err error)
 	// Saved is the session saved by an earlier run, if any. It is resumed
 	// whatever its intents; control changes them afterwards if needed.
 	Saved *store.ShardState

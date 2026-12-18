@@ -224,12 +224,13 @@ func Run(ctx context.Context, cfg Config) error {
 	pub := broker.NewPublisher(broker.PublisherConfig{URL: bot.URL, Names: bot.Names, MaxPendingBytes: cfg.MaxPendingBytes, Logger: log})
 	rs.status.pub.Store(pub)
 	limiter := NewIdentifyLimiter(gb.SessionStartLimit.MaxConcurrency, cfg.IdentifyInterval)
-	waitIdentify := func(ctx context.Context, shardID int) error {
-		if err := limiter.Wait(ctx, shardID); err != nil {
-			return err
+	waitIdentify := func(ctx context.Context, shardID int) (func(), error) {
+		done, err := limiter.Wait(ctx, shardID)
+		if err != nil {
+			return nil, err
 		}
 		budget.spend(ctx)
-		return nil
+		return done, nil
 	}
 	firstIntents := ctl.Desired()
 	log.Info("intents", "first_login", spec.Names(firstIntents), "allowed", spec.Names(ctl.Allowed()))

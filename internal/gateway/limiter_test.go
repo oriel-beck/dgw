@@ -20,12 +20,15 @@ func TestIdentifyLimiter(t *testing.T) {
 			defer wg.Done()
 			// Stagger so the order within a bucket is shard order.
 			time.Sleep(time.Duration(shard) * 5 * time.Millisecond)
-			if err := l.Wait(context.Background(), shard); err != nil {
+			done, err := l.Wait(context.Background(), shard)
+			if err != nil {
 				t.Error(err)
+				return
 			}
 			mu.Lock()
 			got[shard] = time.Since(start)
 			mu.Unlock()
+			done()
 		}(shard)
 	}
 	wg.Wait()
@@ -39,7 +42,51 @@ func TestIdentifyLimiter(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := l.Wait(ctx, 0); err == nil {
+	if _, err := l.Wait(ctx, 0); err == nil {
 		t.Error("Wait must fail on a cancelled context")
+	}
+}
+
+// The interval counts from when the identify was sent: a slow connection
+// holds its bucket, and the next login waits a full interval after it.
+func TestIdentifyLimiterCountsFromSend(t *testing.T) {
+	const interval = 100 * time.Millisecond
+	l := NewIdentifyLimiter(1, interval)
+	done, err := l.Wait(context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := make(chan time.Time, 1)
+	go func() {
+		d, err := l.Wait(context.Background(), 1)
+		if err != nil {
+			t.Error(err)
+		}
+		next <- time.Now()
+		d()
+	}()
+	time.Sleep(3 * interval) // the first connection is slow to open
+	sent := time.Now()
+	done()
+	done() // a second call is harmless
+	if gap := (<-next).Sub(sent); gap < interval {
+		t.Fatalf("next login %v after the identify, want at least %v", gap, interval)
+	}
+
+	// Another bucket is not held up.
+	l2 := NewIdentifyLimiter(2, interval)
+	if _, err := l2.Wait(context.Background(), 0); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := l2.Wait(ctx, 1); err != nil {
+		t.Fatalf("bucket 1 blocked by bucket 0: %v", err)
+	}
+	// A cancelled waiter gives the bucket back.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel2()
+	if _, err := l2.Wait(ctx2, 2); err == nil {
+		t.Fatal("bucket 0 is held; Wait must time out")
 	}
 }
