@@ -8,7 +8,6 @@ import (
 
 	"github.com/oriel-beck/dgw/internal/config"
 	"github.com/oriel-beck/dgw/internal/gateway"
-	"github.com/oriel-beck/dgw/internal/store"
 )
 
 // runJoinInfo prints what bot instances connect to: the bootstrap vhost,
@@ -31,9 +30,9 @@ func runJoinInfo(args []string, stdout, stderr io.Writer) int {
 	}
 	password := cfg.BootstrapPassword
 	if password == "" {
-		st, err := store.OpenSQLite(cfg.SQLitePath)
+		st, where, err := openState(context.Background(), cfg.DatabaseURL, cfg.SQLitePath, false)
 		if err != nil {
-			fmt.Fprintf(stderr, "dgw join-info: opening %s: %v\n", cfg.SQLitePath, err)
+			fmt.Fprintf(stderr, "dgw join-info: opening %s: %v\n", where, err)
 			return 1
 		}
 		defer st.Close()

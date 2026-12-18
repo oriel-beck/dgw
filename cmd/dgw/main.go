@@ -2,6 +2,7 @@
 // RabbitMQ.
 //
 //	dgw all                       run every role in one process (standalone)
+//	dgw control|gateway|rest      run one role of a cluster
 //	dgw keygen [--own]            make a join key, its hash and a TOKEN_KEY
 //	dgw join-info                 print the bootstrap address and password for instances
 //	dgw bot-key [--app ID]        print a joined bot's key, for its instances
@@ -27,6 +28,7 @@ import (
 	"github.com/oriel-beck/dgw/internal/gateway"
 	"github.com/oriel-beck/dgw/internal/rabbitadmin"
 	"github.com/oriel-beck/dgw/internal/store"
+	"github.com/valkey-io/valkey-go"
 )
 
 // stdin is read for confirmations; tests replace it.
@@ -39,6 +41,9 @@ const usage = `usage: dgw <command>
 
 commands:
   all                     run the gateway in one process (standalone)
+  control                 cluster: manage the bots and assign shards to gateway workers (one active)
+  gateway                 cluster: run the shards control assigns to this worker
+  rest                    cluster: proxy REST calls and serve the cached state (one active)
   keygen [--own]          make a join key (or hash your own, read from stdin) and a TOKEN_KEY
   join-info               print the bootstrap vhost, user and password bot instances connect with
   bot-key [--app ID]      print a joined bot's key: instances register with it instead of the token
@@ -54,7 +59,16 @@ Settings come from the environment. Required: JOIN_KEY_HASH and TOKEN_KEY
 (both from dgw keygen) and AMQP_URL. A bot joins when an instance registers
 with the join key and the bot's token; dgw keeps the token sealed with
 TOKEN_KEY and gives the bot a key, which its other instances register with
-instead of the token. Sessions are saved in SQLITE_PATH (default dgw.db).
+instead of the token. Sessions are saved in SQLITE_PATH (default dgw.db),
+or in PostgreSQL when DATABASE_URL is set.
+
+A cluster runs dgw control, dgw gateway and dgw rest processes (two of
+control and rest for failover, as many gateway workers as needed). They
+share PostgreSQL (DATABASE_URL, required) and Redis or Valkey (REDIS_URL;
+CACHE=off runs without a guild cache). dgw control also needs JOIN_KEY_HASH
+and REST_URL (the rest processes' address, for instances). Optional:
+DGW_ID (this process's name), WORKER_CAPACITY (shards per worker, default
+32) and REST_ADVERTISE_URL (how the other rest process reaches this one).
 `
 
 func main() {
@@ -91,7 +105,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "health":
 		return runHealth(stdout, stderr)
-	case "all":
+	case config.RoleAll, config.RoleControl, config.RoleGateway, config.RoleRest:
 	case "-h", "--help", "help":
 		fmt.Fprint(stdout, usage)
 		return 0
@@ -100,7 +114,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	cfg, err := config.FromEnv()
+	role := args[0]
+	cfg, err := config.LoadRole(role, os.LookupEnv)
 	if err != nil {
 		fmt.Fprintf(stderr, "dgw: bad settings:\n%v\n", err)
 		return 2
@@ -115,12 +130,60 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	st, err := store.OpenSQLite(cfg.SQLitePath)
+	st, where, err := openState(ctx, cfg.DatabaseURL, cfg.SQLitePath, false)
 	if err != nil {
-		log.Error("opening the store failed", "path", cfg.SQLitePath, "err", err)
+		log.Error("opening the store failed", "store", where, "err", err)
 		return 1
 	}
 	defer st.Close()
+	var rdb valkey.Client
+	if cfg.Cache == "redis" {
+		rdb, err = cache.OpenRedis(cfg.RedisURL)
+		if err != nil {
+			log.Error("the guild cache's Redis server is unreachable", "url", config.RedactURL(cfg.RedisURL), "err", err)
+			return 1
+		}
+		defer rdb.Close()
+	}
+	switch role {
+	case config.RoleGateway:
+		err = gateway.RunWorker(ctx, gateway.WorkerConfig{
+			ID: cfg.ID, Capacity: cfg.WorkerCapacity, Store: st, Redis: rdb, NoCache: cfg.Cache == "off",
+			AMQPURL: cfg.AMQPURL, Namespace: cfg.Namespace, Isolation: cfg.Isolation, Box: cfg.Box,
+			Logger: log,
+		})
+	case config.RoleRest:
+		err = gateway.RunREST(ctx, gateway.RESTRoleConfig{
+			ID: cfg.ID, Store: st, Box: cfg.Box, Redis: rdb,
+			Listen: cfg.RESTListen, AdvertiseURL: cfg.RESTAdvertiseURL, APIURL: cfg.APIURL,
+			RESTGlobalPerSecond: cfg.RESTGlobalPerSecond, RESTMaxBody: cfg.RESTMaxBody, RESTMaxTotalBody: cfg.RESTMaxTotalBody,
+			Logger: log,
+		})
+	default:
+		bcfg, code := botsConfig(cfg, st, log)
+		if code != 0 {
+			return code
+		}
+		bcfg.Bot.Redis = rdb
+		for _, hook := range testHooks {
+			hook(&bcfg.Bot)
+		}
+		if role == config.RoleControl {
+			err = gateway.RunControl(ctx, gateway.ControlConfig{Bots: bcfg, ID: cfg.ID})
+		} else {
+			err = gateway.RunBots(ctx, bcfg)
+		}
+	}
+	if err != nil && !errors.Is(err, context.Canceled) {
+		log.Error("dgw stopped", "err", err)
+		return 1
+	}
+	log.Info("dgw stopped")
+	return 0
+}
+
+// botsConfig is the bot manager's config, for dgw all and dgw control.
+func botsConfig(cfg config.Config, st store.Store, log *slog.Logger) (gateway.BotsConfig, int) {
 	bcfg := gateway.BotsConfig{
 		Bot: gateway.Config{
 			APIURL: cfg.APIURL, AMQPURL: cfg.AMQPURL, Namespace: cfg.Namespace,
@@ -139,27 +202,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		admin, err := rabbitadmin.New(cfg.AdminURL)
 		if err != nil {
 			log.Error("RABBITMQ_ADMIN_URL", "err", err)
-			return 2
+			return bcfg, 2
 		}
 		bcfg.Admin = admin
 	}
-	if cfg.Cache == "redis" {
-		rdb, err := cache.OpenRedis(cfg.RedisURL)
-		if err != nil {
-			log.Error("the guild cache's Redis server is unreachable", "url", config.RedactURL(cfg.RedisURL), "err", err)
-			return 1
-		}
-		defer rdb.Close()
-		bcfg.Bot.Redis = rdb
-	}
-	for _, hook := range testHooks {
-		hook(&bcfg.Bot)
-	}
-	err = gateway.RunBots(ctx, bcfg)
-	if err != nil && !errors.Is(err, context.Canceled) {
-		log.Error("dgw stopped", "err", err)
-		return 1
-	}
-	log.Info("dgw stopped")
-	return 0
+	return bcfg, 0
 }

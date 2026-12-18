@@ -197,3 +197,59 @@ func TestCache(t *testing.T) {
 		t.Fatalf("bad value: %v", err)
 	}
 }
+
+func TestRoles(t *testing.T) {
+	cluster := map[string]string{"TOKEN_KEY": strings.Repeat("ab", 32), "AMQP_URL": "amqp://u:p@h/",
+		"DATABASE_URL": "postgres://u:secret@db/dgw", "REDIS_URL": "redis://valkey:6379/0"}
+	// gateway and rest need no join key; the cache defaults to redis.
+	for _, role := range []string{RoleGateway, RoleRest} {
+		c, err := LoadRole(role, env(cluster))
+		if err != nil || c.Cache != "redis" || c.Role != role || c.WorkerCapacity != 32 || c.ID == "" {
+			t.Fatalf("%s: %+v %v", role, c, err)
+		}
+	}
+	// control needs the join key and REST_URL.
+	_, err := LoadRole(RoleControl, env(cluster))
+	if err == nil || !strings.Contains(err.Error(), "JOIN_KEY_HASH") || !strings.Contains(err.Error(), "REST_URL") {
+		t.Fatalf("control without join key and REST_URL: %v", err)
+	}
+	ctl := base(t, cluster)
+	ctl["REST_URL"] = "http://rest:8080"
+	if _, err := LoadRole(RoleControl, env(ctl)); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+	// DATABASE_URL is required in a cluster.
+	noDB := base(t, nil)
+	noDB["REDIS_URL"] = "redis://valkey"
+	if _, err := LoadRole(RoleGateway, env(noDB)); err == nil || !strings.Contains(err.Error(), "DATABASE_URL") {
+		t.Fatalf("gateway without DATABASE_URL: %v", err)
+	}
+	// memory caches can't be shared.
+	mem := base(t, cluster)
+	mem["CACHE"] = "memory"
+	if _, err := LoadRole(RoleGateway, env(mem)); err == nil || !strings.Contains(err.Error(), "CACHE=memory") {
+		t.Fatalf("gateway with CACHE=memory: %v", err)
+	}
+	mem["CACHE"] = "off"
+	mem["DGW_ID"] = "worker-1"
+	mem["WORKER_CAPACITY"] = "8"
+	c, err := LoadRole(RoleGateway, env(mem))
+	if err != nil || c.ID != "worker-1" || c.WorkerCapacity != 8 || c.Cache != "off" {
+		t.Fatalf("settings: %+v %v", c, err)
+	}
+	mem["DGW_ID"] = "a b"
+	if _, err := LoadRole(RoleGateway, env(mem)); err == nil || !strings.Contains(err.Error(), "DGW_ID") {
+		t.Fatalf("bad DGW_ID: %v", err)
+	}
+	// dgw all keeps its minimal settings and may use PostgreSQL.
+	all := base(t, map[string]string{"DATABASE_URL": "postgres://u:secret@db/dgw"})
+	c, err = Load(env(all))
+	if err != nil || c.DatabaseURL == "" || c.Cache != "memory" {
+		t.Fatalf("all: %+v %v", c, err)
+	}
+	var out strings.Builder
+	slog.New(slog.NewTextHandler(&out, nil)).Info("x", "config", c)
+	if strings.Contains(out.String(), "secret") {
+		t.Fatalf("DATABASE_URL password logged: %s", out.String())
+	}
+}

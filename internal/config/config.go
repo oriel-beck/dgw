@@ -4,6 +4,8 @@
 package config
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -51,6 +53,21 @@ type Config struct {
 	// (very large bots that don't need it).
 	Cache    string
 	RedisURL string
+
+	// Role is the command: all (standalone), control, gateway or rest.
+	Role string
+	// DatabaseURL is PostgreSQL (DATABASE_URL): required by the cluster
+	// roles, optional for dgw all (instead of SQLITE_PATH).
+	DatabaseURL string
+	// ID names this process in a cluster (DGW_ID; default the host name
+	// and a random suffix).
+	ID string
+	// WorkerCapacity is how many shards a gateway worker holds
+	// (WORKER_CAPACITY, default 32).
+	WorkerCapacity int
+	// RESTAdvertiseURL is how the other rest process reaches this one
+	// (REST_ADVERTISE_URL; default from REST_LISTEN).
+	RESTAdvertiseURL string
 
 	// RESTListen is the REST proxy's address. Default 127.0.0.1:8833.
 	RESTListen string
@@ -112,6 +129,10 @@ func (c Config) LogValue() slog.Value {
 		slog.Bool("allow_tokens", c.AllowTokens),
 		slog.Duration("bot_ttl", c.BotTTL),
 		slog.Int("rest_global_per_second", c.RESTGlobalPerSecond),
+		slog.String("role", c.Role),
+		slog.String("id", c.ID),
+		slog.String("database_url", RedactURL(c.DatabaseURL)),
+		slog.Int("worker_capacity", c.WorkerCapacity),
 		slog.String("cache", c.Cache),
 		slog.String("redis_url", RedactURL(c.RedisURL)),
 	)
@@ -131,11 +152,23 @@ func RedactURL(u string) string {
 	return u
 }
 
-// FromEnv reads the settings with os.LookupEnv.
+// Roles are the commands that run dgw.
+const (
+	RoleAll     = "all"
+	RoleControl = "control"
+	RoleGateway = "gateway"
+	RoleRest    = "rest"
+)
+
+// FromEnv reads the settings of dgw all with os.LookupEnv.
 func FromEnv() (Config, error) { return Load(os.LookupEnv) }
 
-// Load reads the settings through lookup.
-func Load(lookup func(string) (string, bool)) (Config, error) {
+// Load reads the settings of dgw all through lookup.
+func Load(lookup func(string) (string, bool)) (Config, error) { return LoadRole(RoleAll, lookup) }
+
+// LoadRole reads the settings of a role through lookup. Each role requires
+// only what it uses.
+func LoadRole(role string, lookup func(string) (string, bool)) (Config, error) {
 	get := func(k, def string) string {
 		if v, ok := lookup(k); ok && strings.TrimSpace(v) != "" {
 			return strings.TrimSpace(v)
@@ -180,8 +213,12 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	if get("DISCORD_TOKEN", "") != "" || get("DISCORD_TOKEN_FILE", "") != "" {
 		errs = append(errs, errors.New("DISCORD_TOKEN is no longer read: bots join by registering with their token and the join key (see dgw keygen); remove it from dgw's settings"))
 	}
-	if h := get("JOIN_KEY_HASH", ""); h == "" {
+	c.Role = role
+	cluster := role != RoleAll
+	needsJoin := role == RoleAll || role == RoleControl
+	if h := get("JOIN_KEY_HASH", ""); h == "" && needsJoin {
 		errs = append(errs, errors.New("JOIN_KEY_HASH is required: run dgw keygen"))
+	} else if h == "" {
 	} else if v, err := joinkey.Parse(h); err != nil {
 		errs = append(errs, err)
 	} else {
@@ -273,10 +310,33 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	if err := c.LogLevel.UnmarshalText([]byte(get("LOG_LEVEL", "info"))); err != nil {
 		errs = append(errs, fmt.Errorf("LOG_LEVEL: %w", err))
 	}
-	c.Cache, c.RedisURL = get("CACHE", "memory"), get("REDIS_URL", "")
+	c.DatabaseURL = get("DATABASE_URL", "")
+	if cluster && c.DatabaseURL == "" {
+		errs = append(errs, fmt.Errorf("DATABASE_URL is required by dgw %s: the cluster keeps its state in PostgreSQL", role))
+	}
+	host, _ := os.Hostname()
+	c.ID = get("DGW_ID", host+"-"+randomSuffix())
+	if !validNamespace(c.ID) {
+		errs = append(errs, fmt.Errorf("DGW_ID %q: use letters, digits, '-' and '_'", c.ID))
+	}
+	c.WorkerCapacity = int(positive("WORKER_CAPACITY", 32))
+	c.RESTAdvertiseURL = get("REST_ADVERTISE_URL", "")
+	if role == RoleControl && c.RESTURL == "" {
+		errs = append(errs, errors.New("REST_URL is required by dgw control: the address of the rest processes, handed to instances"))
+	}
+	defCache := "memory"
+	if cluster {
+		defCache = "redis"
+	}
+	c.Cache, c.RedisURL = get("CACHE", defCache), get("REDIS_URL", "")
 	switch c.Cache {
 	case "on":
 		c.Cache = "memory"
+	}
+	if cluster && c.Cache == "memory" {
+		errs = append(errs, errors.New("CACHE=memory does not work in a cluster: use redis (REDIS_URL) or off"))
+	}
+	switch c.Cache {
 	case "memory", "off":
 	case "redis":
 		if c.RedisURL == "" {
@@ -289,6 +349,12 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		errs = append(errs, fmt.Errorf("LOG_FORMAT %q: want text or json", c.LogFormat))
 	}
 	return c, errors.Join(errs...)
+}
+
+func randomSuffix() string {
+	b := make([]byte, 3)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 // adminURL derives the management API's address from the AMQP URL: the

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -92,7 +91,7 @@ func names(mask uint64) string {
 	return strings.Join(n, ", ")
 }
 
-// openBot parses [--yes] [--app ID], opens the state file (SQLITE_PATH)
+// openBot parses [--yes] [--app ID], opens the state (DATABASE_URL or SQLITE_PATH)
 // and picks the bot. If done is nil, the command exits with code.
 func openBot(args []string, stderr io.Writer) (st store.Store, appID uint64, yes bool, done func(), code int) {
 	appArg := ""
@@ -108,17 +107,9 @@ func openBot(args []string, stderr io.Writer) (st store.Store, appID uint64, yes
 			return nil, 0, false, nil, 2
 		}
 	}
-	path := strings.TrimSpace(os.Getenv("SQLITE_PATH"))
-	if path == "" {
-		path = "dgw.db"
-	}
-	if _, err := os.Stat(path); err != nil {
-		fmt.Fprintf(stderr, "dgw: no state file at %s (set SQLITE_PATH): %v\n", path, err)
-		return nil, 0, false, nil, 1
-	}
-	root, err := store.OpenSQLite(path)
+	root, where, err := stateFromEnv(context.Background())
 	if err != nil {
-		fmt.Fprintf(stderr, "dgw: %v\n", err)
+		fmt.Fprintf(stderr, "dgw: %s: %v\n", where, err)
 		return nil, 0, false, nil, 1
 	}
 	appID, err = pickApp(context.Background(), root, appArg)
