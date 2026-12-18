@@ -100,10 +100,6 @@ type Inbound struct {
 	ReplyTo, CorrelationID string
 	// Done gets the reply.
 	Done func(Reply)
-	// Leave, instead of a request, removes every service with its queues
-	// and the bot's exchanges (the bot leaves). Done gets a removed reply,
-	// or a rejected one if RabbitMQ failed.
-	Leave bool
 }
 
 // Server answers control requests. It keeps all state in one goroutine.
@@ -359,14 +355,9 @@ func (s *Server) serve(ctx context.Context) (healthy bool, err error) {
 				return true, err
 			}
 		case in := <-s.cfg.Requests:
-			var reply Reply
-			if in.Leave {
-				reply = s.leave(ctx)
-			} else {
-				reply = s.handle(ctx, in.Body, in.ReplyTo, in.CorrelationID)
-				if s.cfg.Observe != nil {
-					s.cfg.Observe(in.Body, reply)
-				}
+			reply := s.handle(ctx, in.Body, in.ReplyTo, in.CorrelationID)
+			if s.cfg.Observe != nil {
+				s.cfg.Observe(in.Body, reply)
 			}
 			s.noteLive()
 			if in.Done != nil {
@@ -404,28 +395,6 @@ func (s *Server) noteLive() {
 		s.lastLive = n
 		s.cfg.Live(n)
 	}
-}
-
-// leave removes every service and the bot's exchanges.
-func (s *Server) leave(ctx context.Context) Reply {
-	for _, sv := range s.services {
-		s.removeService(ctx, sv, "the bot leaves")
-		if s.services[sv.Name] != nil {
-			return Reject(CodeUnavailable, time.Second, "deleting service %s failed", sv.Name)
-		}
-	}
-	err := s.topo.do(func(ch *amqp.Channel) error {
-		for _, ex := range broker.BotExchanges(s.cfg.Bot.Names) {
-			if err := ch.ExchangeDelete(ex.Name, false, false); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return Reject(CodeUnavailable, time.Second, "deleting the bot's exchanges failed: %v", err)
-	}
-	return Reply{Status: StatusRemoved, Queues: []string{}, Partitions: []int{}, MissingIntents: []string{}, BlockedIntents: []string{}}
 }
 
 func (s *Server) reply(ctx context.Context, ch *amqp.Channel, d amqp.Delivery, r Reply) error {

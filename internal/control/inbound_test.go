@@ -16,8 +16,8 @@ import (
 )
 
 // With Requests, control takes requests from the bot manager instead of a
-// queue, reports live instances, and Leave deletes the bot's queues and
-// exchanges.
+// queue and reports live instances; Remove then deletes the bot's queues
+// and exchanges.
 func TestInboundRequests(t *testing.T) {
 	testutil.NeedRabbit(t, rabbit)
 	ns := fmt.Sprintf("inb%d", nsCounter.Add(1))
@@ -26,8 +26,10 @@ func TestInboundRequests(t *testing.T) {
 	var mu sync.Mutex
 	var live []int
 	intents, _ := spec.ParseNames([]string{"GUILD_MESSAGES"})
+	st := testutil.NewStoreDB(t).Open(t)
+	bot := broker.Endpoint{URL: rabbit.URL, Names: names}
 	srv, err := New(context.Background(), Config{AMQPURL: "amqp://unused.invalid", Names: names,
-		Bot: broker.Endpoint{URL: rabbit.URL, Names: names}, Store: testutil.NewStoreDB(t).Open(t),
+		Bot: bot, Store: st,
 		Intents: intents, ShardsReady: func() (int, int) { return 1, 1 }, ExpiryInterval: 20 * time.Millisecond,
 		InstanceTimeout: 500 * time.Millisecond, Logger: logger(), Requests: reqs,
 		Send: func(context.Context, string, string, string, []byte) error { return nil },
@@ -38,7 +40,8 @@ func TestInboundRequests(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); _ = srv.Run(ctx) }()
-	defer func() { cancel(); <-done }()
+	stop := sync.OnceFunc(func() { cancel(); <-done })
+	defer stop()
 
 	do := func(in Inbound) Reply {
 		t.Helper()
@@ -96,10 +99,15 @@ func TestInboundRequests(t *testing.T) {
 		t.Errorf("live reports %v, want 0 (start), 1 (registered), 0 (expired)", live)
 	}
 	mu.Unlock()
-	if r := do(Inbound{Leave: true}); r.Status != StatusRemoved {
-		t.Fatalf("leave: %+v", r)
+	stop()
+	if err := Remove(context.Background(), bot, st); err != nil {
+		t.Fatal(err)
 	}
 	if exists(queue) || exists(events) {
-		t.Fatal("leave kept the queue or the events exchange")
+		t.Fatal("Remove kept the queue or the events exchange")
+	}
+	// Repeatable.
+	if err := Remove(context.Background(), bot, st); err != nil {
+		t.Fatal(err)
 	}
 }
