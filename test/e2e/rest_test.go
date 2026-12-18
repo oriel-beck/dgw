@@ -31,7 +31,7 @@ func TestRESTFloodOneChannel(t *testing.T) {
 	var procs []proc
 	for i := range processes {
 		cmd := exec.Command("node", flood)
-		cmd.Env = append(os.Environ(), "AMQP_URL="+rabbit.URL, "NAMESPACE="+e.ns, "SERVICE=flood",
+		cmd.Env = append(append(os.Environ(), e.clientEnv()...), "SERVICE=flood",
 			fmt.Sprintf("LABEL=p%d", i), fmt.Sprint("COUNT=", each), "CHANNEL=1")
 		stdout, _ := cmd.StdoutPipe()
 		stderr := &lockedBuffer{}

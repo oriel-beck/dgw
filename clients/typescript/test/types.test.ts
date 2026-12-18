@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { Bot, DgwError } from '../src/index.ts';
 
 test('handler payloads are typed by event name', () => {
-  const bot = new Bot({ amqpUrl: 'amqp://unused', service: 'svc', intents: ['GUILD_MESSAGES'] });
+  const bot = new Bot({ amqpUrl: 'amqp://unused', token: 't', joinKey: 'k', service: 'svc', intents: ['GUILD_MESSAGES'] });
   bot.on('MESSAGE_CREATE', (m) => {
     const content: string = m.content;
     const guild: string | undefined = m.guild_id;
@@ -19,11 +19,14 @@ test('handler payloads are typed by event name', () => {
 
 test('DgwError says whether to retry', () => {
   assert.equal(new DgwError('UNAVAILABLE', 'x').retryable, true);
+  assert.equal(new DgwError('JOIN_RATE_LIMITED', 'x').retryable, true);
   assert.equal(new DgwError('INTENT_NOT_ALLOWED', 'x').retryable, false);
+  assert.equal(new DgwError('JOIN_KEY_INVALID', 'x').retryable, false);
+  assert.equal(new DgwError('BOT_TOKEN_INVALID', 'x').retryable, false);
 });
 
-test('rest uses the generated secret unless one is configured', () => {
-  const bot = new Bot({ amqpUrl: 'amqp://unused', service: 'svc', intents: [] });
+test('rest uses the secret from the reply', () => {
+  const bot = new Bot({ amqpUrl: 'amqp://unused', token: 't', joinKey: 'k', service: 'svc', intents: [] });
   assert.equal(bot.restTarget, undefined);
   assert.throws(() => bot.rest, /no REST proxy/);
   const reply = {
@@ -39,15 +42,12 @@ test('rest uses the generated secret unless one is configured', () => {
   assert.equal(rest.options.retries, 0);
   assert.deepEqual(rest.options.headers, { 'X-Dgw-Service': 'svc' });
   assert.equal(bot.rest, rest, 'one client while the target stays the same');
-  const own = new Bot({ amqpUrl: 'amqp://unused', service: 'svc', intents: [], restSecret: 'mine' });
-  own.lastReply = { ...reply, restSecret: undefined };
-  assert.equal(own.restTarget?.token, 'mine');
 });
 
 test('cache refuses shared delivery without guild ordering', () => {
   assert.throws(
-    () => new Bot({ amqpUrl: 'amqp://unused', service: 'svc', intents: [], cache: true, ordering: 'none' }),
+    () => new Bot({ amqpUrl: 'amqp://unused', token: 't', joinKey: 'k', service: 'svc', intents: [], cache: true, ordering: 'none' }),
     /cache needs ordering 'guild'/,
   );
-  new Bot({ amqpUrl: 'amqp://unused', service: 'svc', intents: [], cache: true, mode: 'broadcast', ordering: 'none' });
+  new Bot({ amqpUrl: 'amqp://unused', token: 't', joinKey: 'k', service: 'svc', intents: [], cache: true, mode: 'broadcast', ordering: 'none' });
 });

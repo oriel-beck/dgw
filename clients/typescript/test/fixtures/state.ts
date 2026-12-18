@@ -11,6 +11,8 @@ const env = process.env;
 const label = env.LABEL ?? 'state';
 const bot = await connect({
   amqpUrl: env.AMQP_URL ?? '',
+  token: env.BOT_TOKEN ?? '',
+  joinKey: env.JOIN_KEY ?? '',
   namespace: env.NAMESPACE ?? 'dgw',
   service: env.SERVICE ?? '',
   intents: (env.INTENTS ?? '').split(',').filter(Boolean),

@@ -8,6 +8,8 @@ const env = process.env;
 const label = env.LABEL ?? 'instance';
 const bot = await connect({
   amqpUrl: env.AMQP_URL ?? '',
+  token: env.BOT_TOKEN ?? '',
+  joinKey: env.JOIN_KEY ?? '',
   namespace: env.NAMESPACE ?? 'dgw',
   service: env.SERVICE ?? '',
   intents: (env.INTENTS ?? '').split(',').filter(Boolean),
@@ -28,4 +30,11 @@ console.log(`ready ${JSON.stringify(bot.queues)} ${bot.status}`);
 
 process.on('SIGTERM', () => {
   void bot.close().then(() => process.exit(0));
+});
+// SIGUSR2: rotate the bot's broker login and print "rotated <username>".
+process.on('SIGUSR2', () => {
+  bot.rotateCredentials().then(
+    () => console.log(`rotated ${bot.lastReply?.broker?.username ?? ''}`),
+    (err: Error) => console.log(`rotate failed ${err.message}`),
+  );
 });

@@ -131,6 +131,9 @@ func (c *Client) Do(req map[string]any) control.Reply {
 // Register registers instance of service with intents.
 func (c *Client) Register(service, instance string, intents ...string) control.Reply {
 	c.t.Helper()
+	if intents == nil {
+		intents = []string{}
+	}
 	return c.Do(map[string]any{"type": "register", "service": service, "instanceId": instance, "intents": intents})
 }
 

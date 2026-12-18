@@ -20,7 +20,7 @@ func TestEchoBot(t *testing.T) {
 	e := startDGWWith(t, fakediscord.Config{}, "GUILD_MESSAGES")
 	echo := filepath.Join(filepath.Dir(fixture), "../../../../examples/echo/echo.ts")
 	cmd := exec.Command("node", echo)
-	cmd.Env = append(os.Environ(), "AMQP_URL="+rabbit.URL, "NAMESPACE="+e.ns)
+	cmd.Env = append(os.Environ(), e.clientEnv()...)
 	stdout, _ := cmd.StdoutPipe()
 	stderr := &lockedBuffer{}
 	cmd.Stderr = stderr

@@ -25,9 +25,12 @@ import (
 
 	"github.com/oriel-beck/dgw/internal/control"
 	"github.com/oriel-beck/dgw/internal/gateway"
+	"github.com/oriel-beck/dgw/internal/joinkey"
+	"github.com/oriel-beck/dgw/internal/rabbitadmin"
 	"github.com/oriel-beck/dgw/internal/session"
 	"github.com/oriel-beck/dgw/internal/store"
 	"github.com/oriel-beck/dgw/internal/testutil"
+	inst "github.com/oriel-beck/dgw/internal/testutil/instance"
 	"github.com/oriel-beck/dgw/spec"
 	"github.com/oriel-beck/dgw/spec/spectest"
 	"github.com/oriel-beck/dgw/test/fakediscord"
@@ -112,12 +115,23 @@ func (s *sink) ids(service, instance string) map[string]int {
 type env struct {
 	t    *testing.T
 	ns   string
+	key  string // the join key
 	srv  *fakediscord.Server
 	sink *sink
 	next atomic.Int64 // event IDs
 }
 
 var nsCounter atomic.Int64
+
+const bootstrapPW = "e2e-bootstrap-password"
+
+// clientEnv is what a client process needs: the bootstrap URL, the
+// namespace, the bot token (as BOT_TOKEN and DISCORD_TOKEN) and the join
+// key.
+func (e *env) clientEnv() []string {
+	return []string{"AMQP_URL=" + inst.BootstrapURL(rabbit.URL, e.ns, bootstrapPW), "NAMESPACE=" + e.ns,
+		"BOT_TOKEN=" + e.srv.Token(), "DISCORD_TOKEN=" + e.srv.Token(), "JOIN_KEY=" + e.key}
+}
 
 func startDGW(t *testing.T, intents ...string) *env {
 	t.Helper()
@@ -128,8 +142,31 @@ func startDGW(t *testing.T, intents ...string) *env {
 // identify intervals are set here).
 func startDGWWith(t *testing.T, fc fakediscord.Config, intents ...string) *env {
 	t.Helper()
+	return startBots(t, fc, true, intents...)
+}
+
+// startBots runs dgw's bot manager. With join, the bot joins before it
+// returns and its shard is connected; without, the first client process
+// joins it.
+func startBots(t *testing.T, fc fakediscord.Config, join bool, intents ...string) *env {
+	t.Helper()
 	needNode(t)
-	e := &env{t: t, ns: fmt.Sprintf("e2e%d", nsCounter.Add(1)), sink: newSink(t)}
+	key, err := joinkey.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, err := joinkey.HashMinimum(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, _ := joinkey.Parse(hash)
+	tk, _ := joinkey.NewTokenKey()
+	box, _ := joinkey.NewBox(tk)
+	admin, err := rabbitadmin.New(rabbit.AdminURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &env{t: t, ns: fmt.Sprintf("e2e%d", nsCounter.Add(1)), key: key, sink: newSink(t)}
 	fc.HeartbeatInterval, fc.IdentifyInterval = 500*time.Millisecond, time.Millisecond
 	e.srv = fakediscord.New(fc)
 	t.Cleanup(e.srv.Close)
@@ -149,9 +186,9 @@ func startDGWWith(t *testing.T, fc fakediscord.Config, intents ...string) *env {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- gateway.Run(ctx, gateway.Config{
-			Token: e.srv.Token(), APIURL: e.srv.URL() + "/api/v10", AMQPURL: rabbit.URL, Namespace: e.ns,
-			Intents: mask, IdentifyInterval: 10 * time.Millisecond, Store: st, Logger: log,
+		done <- gateway.RunBots(ctx, gateway.BotsConfig{Bot: gateway.Config{
+			APIURL: e.srv.URL() + "/api/v10", AMQPURL: rabbit.URL, Namespace: e.ns,
+			Intents: mask, IdentifyInterval: 10 * time.Millisecond,
 			Session: func(c *session.Config) { c.MinBackoff = 20 * time.Millisecond },
 			Control: func(c *control.Config) {
 				c.HeartbeatInterval, c.InstanceTimeout = time.Second, 3*time.Second
@@ -166,7 +203,7 @@ func startDGWWith(t *testing.T, fc fakediscord.Config, intents ...string) *env {
 					}
 				}
 			},
-		})
+		}, Store: st, JoinKeys: keys, Box: box, Admin: admin, BootstrapPassword: bootstrapPW, AllowTokens: true, Logger: log})
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -176,6 +213,19 @@ func startDGWWith(t *testing.T, fc fakediscord.Config, intents ...string) *env {
 			t.Error("dgw did not stop")
 		}
 	})
+	if !join {
+		return e
+	}
+	// The bot joins with a first registration, as its first instance
+	// would; that service is removed again.
+	c := inst.Dial(t, inst.BootstrapURL(rabbit.URL, e.ns, bootstrapPW), inst.VhostURL(rabbit.URL, gateway.BootstrapVhost(e.ns)),
+		e.ns, e.srv.Token(), key)
+	if r := c.Register("e2e-join", "join"); r.Status == control.StatusRejected {
+		t.Fatalf("joining the bot: %+v", r)
+	}
+	if r := c.Do(map[string]any{"type": "unregister", "service": "e2e-join", "instanceId": "join", "removeService": true}); r.Status == control.StatusRejected {
+		t.Fatalf("unregister: %+v", r)
+	}
 	waitFor(t, "the shard", func() bool {
 		ss := e.srv.Sessions()
 		return len(ss) == 1 && ss[0].Connected
@@ -186,6 +236,8 @@ func startDGWWith(t *testing.T, fc fakediscord.Config, intents ...string) *env {
 // instance is one client process.
 type instance struct {
 	ready string // the "ready ..." line
+	// lines are its other stdout lines (the oldest are dropped if unread).
+	lines chan string
 	label string
 	cmd   *exec.Cmd
 	out   *lockedBuffer
@@ -212,14 +264,14 @@ func (l *lockedBuffer) String() string {
 func (e *env) start(label, service, intents string, extra ...string) *instance {
 	e.t.Helper()
 	cmd := exec.Command("node", fixture)
-	cmd.Env = append(os.Environ(), "AMQP_URL="+rabbit.URL, "NAMESPACE="+e.ns, "SERVICE="+service,
+	cmd.Env = append(append(os.Environ(), e.clientEnv()...), "SERVICE="+service,
 		"INTENTS="+intents, "SINK_URL="+e.sink.srv.URL, "LABEL="+label)
 	cmd.Env = append(cmd.Env, extra...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	in := &instance{label: label, cmd: cmd, out: &lockedBuffer{}}
+	in := &instance{label: label, cmd: cmd, out: &lockedBuffer{}, lines: make(chan string, 16)}
 	cmd.Stderr = in.out
 	if err := cmd.Start(); err != nil {
 		e.t.Fatal(err)
@@ -236,6 +288,11 @@ func (e *env) start(label, service, intents string, extra ...string) *instance {
 		for sc.Scan() {
 			if strings.HasPrefix(sc.Text(), "ready ") {
 				ready <- sc.Text()
+				continue
+			}
+			select {
+			case in.lines <- sc.Text():
+			default:
 			}
 		}
 	}()

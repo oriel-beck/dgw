@@ -12,9 +12,17 @@ export interface QueueOptions {
   maxBytes?: number;
 }
 
+/** The bot's token: every request carries it, so dgw knows the bot. */
+export interface BotAuth {
+  token: string;
+}
+
 export interface RegisterRequest {
   type: 'register';
   v: number;
+  bot: BotAuth;
+  /** The operator's join key (dgw keygen). */
+  joinKey: string;
   service: string;
   instanceId: string;
   intents: string[] | number;
@@ -28,6 +36,7 @@ export interface RegisterRequest {
 export interface HeartbeatRequest {
   type: 'heartbeat';
   v: number;
+  bot: BotAuth;
   service: string;
   instanceId: string;
 }
@@ -35,14 +44,28 @@ export interface HeartbeatRequest {
 export interface UnregisterRequest {
   type: 'unregister';
   v: number;
+  bot: BotAuth;
   service: string;
   instanceId: string;
   removeService?: boolean;
+  /** Also make dgw stop running the bot and delete its vhost and data. */
+  removeBot?: boolean;
+}
+
+/** A new broker login for the bot; the old one keeps working for 10 minutes. */
+export interface RotateCredentialsRequest {
+  type: 'rotate_credentials';
+  v: number;
+  bot: BotAuth;
+  joinKey: string;
+  service: string;
+  instanceId: string;
 }
 
 export interface CommandRequest {
   type: 'command';
   v: number;
+  bot: BotAuth;
   service: string;
   instanceId: string;
   /** 3 (presence update) or 8 (request guild members). */
@@ -50,7 +73,7 @@ export interface CommandRequest {
   d: unknown;
 }
 
-export type Request = RegisterRequest | HeartbeatRequest | UnregisterRequest | CommandRequest;
+export type Request = RegisterRequest | HeartbeatRequest | UnregisterRequest | CommandRequest | RotateCredentialsRequest;
 
 export type Status = 'active' | 'pending' | 'approval_needed' | 'rejected' | 'removed' | 'ok';
 
@@ -69,6 +92,13 @@ export type RejectCode =
   | 'SHARD_NOT_CONNECTED'
   | 'UNSUPPORTED_VERSION';
 
+/** The bot's own RabbitMQ login: consume the queues with it, in its vhost. */
+export interface BrokerLogin {
+  vhost: string;
+  username: string;
+  password: string;
+}
+
 export interface Reply {
   status: Status;
   code?: RejectCode;
@@ -86,14 +116,18 @@ export interface Reply {
   heartbeatSeconds?: number;
   /** The REST proxy's base URL (Discord's paths below it). */
   restUrl?: string;
-  /** The proxy's secret, only when dgw generated it (REST_PROXY_SECRET unset). */
+  /** The bot's REST proxy secret: send "Authorization: Bot <restSecret>". */
   restSecret?: string;
   /** The nonce dgw gave a request guild members command. */
   nonce?: string;
-  /** With RATE_LIMITED: when to retry. */
+  /** With RATE_LIMITED, JOIN_RATE_LIMITED and UNAVAILABLE: when to retry. */
   retryAfterMs?: number;
   /** With UNSUPPORTED_VERSION: the protocol versions dgw accepts. */
   supportedVersions?: number[];
+  /** register and rotate_credentials: the bot's application ID. */
+  applicationId?: string;
+  /** register and rotate_credentials: the bot's login (absent with ISOLATION=prefix). */
+  broker?: BrokerLogin;
 }
 
 /** Names under a namespace; mirrors broker.Names. */

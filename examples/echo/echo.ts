@@ -1,18 +1,31 @@
 // An echo bot on dgw: "!echo <text>" in any channel the bot can read gets
-// <text> back as a reply. It needs only RabbitMQ's address: dgw hands it
-// the REST proxy's URL and secret when it registers.
+// <text> back as a reply. It needs dgw's bootstrap address (dgw join-info
+// prints it), the join key and the bot token. dgw starts the bot when it
+// registers, and hands it the REST proxy's URL and secret.
 //
-//   AMQP_URL=amqp://guest:guest@localhost:5672/ node examples/echo/echo.ts
+//   AMQP_URL=amqp://dgw-bootstrap:<password>@localhost:5672/dgw-bootstrap \
+//   JOIN_KEY=<join key> DISCORD_TOKEN=<bot token> node examples/echo/echo.ts
 //
 // Reading message content needs the Message Content intent, enabled for
 // the application in the Developer Portal (Bot > Privileged Gateway
 // Intents).
 import { connect } from '../../clients/typescript/src/index.ts';
 
+function required(name: string): string {
+  const v = process.env[name];
+  if (!v) {
+    console.error(`${name} is required; see the top of echo.ts`);
+    process.exit(2);
+  }
+  return v;
+}
+
 const prefix = (process.env.ECHO_PREFIX ?? '!echo') + ' ';
 
 const bot = await connect({
-  amqpUrl: process.env.AMQP_URL ?? 'amqp://guest:guest@localhost:5672/',
+  amqpUrl: required('AMQP_URL'),
+  token: required('DISCORD_TOKEN'),
+  joinKey: required('JOIN_KEY'),
   namespace: process.env.NAMESPACE ?? 'dgw',
   service: process.env.SERVICE ?? 'echo',
   intents: ['GUILDS', 'GUILD_MESSAGES', 'DIRECT_MESSAGES', 'MESSAGE_CONTENT'],

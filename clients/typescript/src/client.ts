@@ -51,7 +51,20 @@ export interface Logger {
 }
 
 export interface ConnectOptions {
+  /**
+   * Where to reach dgw: the bootstrap URL that `dgw join-info` prints
+   * (with ISOLATION=prefix, the operator's AMQP URL). Control requests use
+   * it; events are consumed with the bot's own login from the register
+   * reply, on the same host.
+   */
   amqpUrl: string;
+  /**
+   * The bot token. dgw runs the bot once an instance registers with it and
+   * the join key, and every request carries it. It is never logged.
+   */
+  token: string;
+  /** The operator's join key (from `dgw keygen`). */
+  joinKey: string;
   service: string;
   /** Intent names, or a bitfield. */
   intents: readonly string[] | number;
@@ -76,8 +89,6 @@ export interface ConnectOptions {
   requestTimeoutMs?: number;
   /** How long connect() waits for dgw to come up. Default 60 s. */
   connectTimeoutMs?: number;
-  /** dgw's REST_PROXY_SECRET, if the operator set one. Otherwise dgw sends its generated secret. */
-  restSecret?: string;
   /**
    * Keep the state of the guilds this instance gets events for (bot.guilds):
    * fetched from dgw when partitions are assigned, then updated by events.
@@ -119,7 +130,7 @@ export interface RestTarget {
 
 /** dgw refused a request, or could not be reached. */
 export class DgwError extends Error {
-  readonly code: RejectCode | 'UNAVAILABLE' | 'TIMEOUT' | 'NOT_REGISTERED';
+  readonly code: RejectCode | 'TIMEOUT' | 'NOT_REGISTERED';
   readonly reply?: Reply;
 
   constructor(code: DgwError['code'], message: string, reply?: Reply) {
@@ -129,9 +140,9 @@ export class DgwError extends Error {
     if (reply) this.reply = reply;
   }
 
-  /** Worth trying again: dgw is not running or did not answer. */
+  /** Worth trying again: dgw is not running, did not answer, or asked to wait (retryAfterMs). */
   get retryable(): boolean {
-    return this.code === 'UNAVAILABLE' || this.code === 'TIMEOUT';
+    return this.code === 'UNAVAILABLE' || this.code === 'TIMEOUT' || this.code === 'JOIN_RATE_LIMITED';
   }
 }
 
@@ -257,7 +268,11 @@ export class Bot {
   /** The guilds' state, with the `cache` option. */
   readonly guilds = new GuildState();
   private consumers = new Map<string, Consumer>();
+  /** The control connection (bootstrap vhost). */
   private conn: ChannelModel | undefined;
+  /** The connection events are consumed on: the bot's login, or conn with ISOLATION=prefix. */
+  private data: ChannelModel | undefined;
+  private dataLogin = '';
   private rpc: Channel | undefined;
   private heartbeat: NodeJS.Timeout | undefined;
   private closed = false;
@@ -305,7 +320,7 @@ export class Bot {
   get rest(): REST {
     const t = this.restTarget;
     if (!t) {
-      throw new DgwError('NOT_REGISTERED', 'no REST proxy yet: dgw sent no restUrl, or no secret (set restSecret to REST_PROXY_SECRET)');
+      throw new DgwError('NOT_REGISTERED', 'no REST proxy yet: dgw sent no restUrl or restSecret');
     }
     const c = this.restClient;
     if (c && c.url === t.url && c.token === t.token) return c.rest;
@@ -323,7 +338,7 @@ export class Bot {
   /** Where the REST proxy is, for other HTTP clients. */
   get restTarget(): RestTarget | undefined {
     const url = this.lastReply?.restUrl;
-    const token = this.opts.restSecret ?? this.lastReply?.restSecret;
+    const token = this.lastReply?.restSecret;
     if (!url || !token) return undefined;
     return { url, token, headers: { 'X-Dgw-Service': this.service } };
   }
@@ -405,7 +420,7 @@ export class Bot {
   }
 
   private async command(op: 3 | 8, d: unknown, id?: string): Promise<Reply> {
-    const reply = await this.request({ type: 'command', v: PROTOCOL_VERSION, service: this.service, instanceId: this.instanceId, op, d }, id);
+    const reply = await this.request({ ...this.base('command'), op, d }, id);
     if (reply.status === 'rejected') {
       throw new DgwError(reply.code ?? 'BAD_REQUEST', `dgw rejected the command: ${reply.code}: ${reply.message ?? ''}`, reply);
     }
@@ -487,13 +502,18 @@ export class Bot {
         const retry = !(err instanceof DgwError) || err.retryable;
         if (!retry || this.closed || Date.now() > deadline) throw err;
         this.log.warn('dgw not reachable yet; retrying', { err: String(err) });
-        await sleep(backoff(attempt));
+        const after = err instanceof DgwError ? (err.reply?.retryAfterMs ?? 0) : 0;
+        await sleep(Math.max(after, backoff(attempt)));
       }
     }
   }
 
-  /** Stops consuming after the running handlers, unregisters and disconnects. */
-  async close(options: { removeService?: boolean } = {}): Promise<void> {
+  /**
+   * Stops consuming after the running handlers, unregisters and disconnects.
+   * removeService deletes the service's queues; removeBot also makes dgw
+   * stop running the bot and delete its vhost and saved data.
+   */
+  async close(options: { removeService?: boolean; removeBot?: boolean } = {}): Promise<void> {
     if (this.closed) return;
     this.closed = true;
     clearTimeout(this.heartbeat);
@@ -501,11 +521,9 @@ export class Bot {
     this.consumers.clear();
     try {
       await this.request({
-        type: 'unregister',
-        v: PROTOCOL_VERSION,
-        service: this.service,
-        instanceId: this.instanceId,
+        ...this.base('unregister'),
         ...(options.removeService ? { removeService: true } : {}),
+        ...(options.removeBot ? { removeBot: true } : {}),
       });
     } catch (err) {
       this.log.warn('unregister failed; dgw removes the instance after missed heartbeats', { err: String(err) });
@@ -541,6 +559,7 @@ export class Bot {
     this.rpc = rpc;
 
     const reply = await this.register();
+    await this.useLogin(reply);
     await this.apply(reply);
     this.scheduleHeartbeat();
     this.log.info('registered', { service: this.service, instance: this.instanceId, queues: this.queues });
@@ -553,9 +572,77 @@ export class Bot {
     }
     this.consumers.clear();
     const conn = this.conn;
+    const data = this.data;
     this.conn = undefined;
+    this.data = undefined;
+    this.dataLogin = '';
     this.rpc = undefined;
+    if (data && data !== conn) await data.close().catch(() => {});
     await conn?.close().catch(() => {});
+  }
+
+  /**
+   * Opens the connection events are consumed on, with the reply's broker
+   * login (in the bot's vhost), or uses the control connection when there
+   * is none (ISOLATION=prefix). A new login moves the consumers to it.
+   */
+  private async useLogin(reply: Reply) {
+    const login = reply.broker;
+    const key = login ? `${login.vhost}\n${login.username}\n${login.password}` : '';
+    if (this.data && key === this.dataLogin) return;
+    let next: ChannelModel;
+    if (!login) {
+      next = this.conn!;
+    } else {
+      const u = new URL(this.opts.amqpUrl);
+      u.username = encodeURIComponent(login.username);
+      u.password = encodeURIComponent(login.password);
+      u.pathname = '/' + encodeURIComponent(login.vhost);
+      next = await amqp.connect(u.toString(), {
+        clientProperties: { connection_name: `dgw client ${this.service} ${this.instanceId} events` },
+      });
+      next.on('error', () => {});
+      next.on('close', () => {
+        if (this.data === next && !this.closed) void this.reconnect();
+      });
+    }
+    const old = this.data;
+    if (old) {
+      // Unhandled events go back to their queues and come again on the new login.
+      await Promise.all([...this.consumers.values()].map((c) => c.stop()));
+      this.consumers.clear();
+    }
+    this.data = next;
+    this.dataLogin = key;
+    if (old && old !== this.conn) await old.close().catch(() => {});
+  }
+
+  /**
+   * Asks dgw for a new broker login for the bot (for example after a
+   * password leaked) and moves this instance's consumers to it. Other
+   * instances get it when they register again; the old login keeps
+   * working for 10 minutes.
+   */
+  async rotateCredentials(): Promise<void> {
+    const reply = await this.request({ ...this.base('rotate_credentials'), joinKey: this.opts.joinKey });
+    if (reply.status === 'rejected') {
+      throw new DgwError(reply.code ?? 'BAD_REQUEST', `dgw rejected rotate_credentials: ${reply.code}: ${reply.message ?? ''}`, reply);
+    }
+    if (!reply.broker || !this.lastReply) return;
+    await this.useLogin(reply);
+    this.lastReply = { ...this.lastReply, broker: reply.broker };
+    await this.apply(this.lastReply);
+  }
+
+  /** The fields every request has. */
+  private base<T extends Request['type']>(type: T) {
+    return {
+      type,
+      v: PROTOCOL_VERSION,
+      bot: { token: this.opts.token },
+      service: this.service,
+      instanceId: this.instanceId,
+    };
   }
 
   private async reconnect() {
@@ -580,10 +667,8 @@ export class Bot {
   private async register(): Promise<Reply> {
     const o = this.opts;
     const reply = await this.request({
-      type: 'register',
-      v: PROTOCOL_VERSION,
-      service: this.service,
-      instanceId: this.instanceId,
+      ...this.base('register'),
+      joinKey: o.joinKey,
       intents: !o.cache
         ? typeof o.intents === 'number' ? o.intents : [...o.intents]
         : typeof o.intents === 'number' ? o.intents | 1 : [...new Set([...o.intents, 'GUILDS'])],
@@ -609,17 +694,16 @@ export class Bot {
   private async beat() {
     if (this.closed || !this.rpc) return;
     try {
-      let reply = await this.request({
-        type: 'heartbeat',
-        v: PROTOCOL_VERSION,
-        service: this.service,
-        instanceId: this.instanceId,
-      });
+      let reply = await this.request(this.base('heartbeat'));
       if (reply.code === 'UNKNOWN_INSTANCE') {
         this.log.warn('dgw forgot this instance; registering again');
         reply = await this.register();
+        await this.useLogin(reply);
       }
-      if (reply.status !== 'rejected') await this.apply(reply);
+      if (reply.code === 'BOT_TOKEN_INVALID') {
+        this.error(new DgwError('BOT_TOKEN_INVALID', 'dgw no longer accepts this bot token (was it reset?); restart the instance with the new one', reply));
+      }
+      if (reply.status !== 'rejected') await this.apply({ ...reply, broker: reply.broker ?? this.lastReply?.broker });
     } catch (err) {
       if (!this.closed) this.error(err as Error);
     }
@@ -636,7 +720,7 @@ export class Bot {
     if (reply.status !== prev?.status) {
       this.log.info('status', { status: reply.status, missingIntents: reply.missingIntents });
     }
-    const conn = this.conn;
+    const conn = this.data;
     if (!conn || this.closed) return;
     const want = new Set(reply.queues);
     if (reply.interactionsQueue) want.add(reply.interactionsQueue);

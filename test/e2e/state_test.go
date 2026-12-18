@@ -32,7 +32,7 @@ type proc struct {
 func (e *env) startState(label, service string, extra ...string) *proc {
 	e.t.Helper()
 	cmd := exec.Command("node", filepath.Join(filepath.Dir(fixture), "state.ts"))
-	cmd.Env = append(os.Environ(), "AMQP_URL="+rabbit.URL, "NAMESPACE="+e.ns, "SERVICE="+service,
+	cmd.Env = append(append(os.Environ(), e.clientEnv()...), "SERVICE="+service,
 		"INTENTS=GUILD_MESSAGES", "LABEL="+label)
 	cmd.Env = append(cmd.Env, extra...)
 	stdout, _ := cmd.StdoutPipe()
