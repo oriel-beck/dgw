@@ -183,7 +183,6 @@ func (c *wsConn) run(ctx context.Context, rs ResumeState, resuming bool) (health
 					return healthy, err
 				}
 				healthy = true
-				s.live.Store(c)
 			case "RESUMED":
 				healthy = true
 				s.live.Store(c)
@@ -231,6 +230,9 @@ func (c *wsConn) onReady(env envelope) error {
 	s.mu.Lock()
 	s.resume = st
 	s.mu.Unlock()
+	// Live before the state is announced: whoever reacts to StateReady
+	// can send at once.
+	s.live.Store(c)
 	s.log.Info("session ready", "session", st.SessionID, "intents", st.Intents)
 	s.state(State{Kind: StateReady, SessionID: st.SessionID, ResumeURL: st.ResumeURL, Intents: st.Intents, Seq: env.Seq})
 	return nil
