@@ -1,0 +1,118 @@
+{
+  "$comment": "dgw's RabbitMQ contract, protocol version 1: exchanges, routing keys, queue names and message properties. {ns} is the namespace (NAMESPACE, default \"dgw\"). Headers starting with x-dgw- are dgw's; clients must ignore headers and fields they do not know.",
+  "version": 1,
+  "slot": {
+    "description": "A snowflake's routing slot: (id >> 22) % 64. A guild's events always use the guild ID's slot, so one guild always lands in one partition: slot % partitions.",
+    "slots": 64,
+    "formula": "(id >> 22) % 64"
+  },
+  "exchanges": {
+    "events": {
+      "name": "{ns}.events", "type": "topic", "durable": true,
+      "description": "Every published Discord event. dgw binds each service's exchange to it with the keys its instances' intents and events need."
+    },
+    "control": {
+      "name": "{ns}.control", "type": "topic", "durable": true,
+      "description": "Control requests (control/request.schema.json), routing key \"request\", reply_to \"amq.rabbitmq.reply-to\". Before registering, a client can check that this exchange exists (a passive declare) to see whether dgw has started."
+    },
+    "status": {
+      "name": "{ns}.status", "type": "topic", "durable": true,
+      "description": "Announcements (status.schema.json), routing key = the announcement type."
+    },
+    "service": {
+      "name": "{ns}.s.{service}", "type": "topic", "durable": true,
+      "description": "One per service, declared by dgw. Splits the service's events over its queues by slot."
+    }
+  },
+  "queues": {
+    "description": "Declared and bound by dgw; clients only consume the queues a reply lists. Queues have x-message-ttl (messageTtlSeconds), x-max-length-bytes (maxBytes) and x-overflow drop-head, and the operator's queue type (QUEUE_TYPE).",
+    "partition": {
+      "name": "{ns}.q.{service}.{partition}",
+      "description": "Shared mode, partition 0..partitions-1. Bound to the service exchange with *.*.{slot}.* for every slot where slot % partitions = partition (\"#\" with one partition). With ordering guild it has x-single-active-consumer, so a newly listed partition may deliver nothing until its previous consumer lets go."
+    },
+    "instance": {
+      "name": "{ns}.q.{service}.i.{instanceId}",
+      "description": "Broadcast mode: one per instance, bound with \"#\". A classic queue that expires after 5 minutes unused."
+    },
+    "interactions": {
+      "name": "{ns}.q.{service}.interactions",
+      "description": "INTERACTION_CREATE only, bound to the events exchange with INTERACTION_CREATE.#, consumed by every instance. Message TTL 2.5 s: Discord wants an answer within 3."
+    },
+    "control": {
+      "name": "{ns}.control.requests",
+      "description": "dgw's own request queue, bound to the control exchange with \"request\". Clients never consume it."
+    }
+  },
+  "routingKeys": {
+    "event": {
+      "format": "{EVENT}.{scope}.{slot}.{id}",
+      "description": "EVENT is Discord's event name (t). scope and id: guild with the guild ID when the payload has guild_id, or for GUILD_CREATE, GUILD_UPDATE and GUILD_DELETE (the guild's own id); dm with the channel ID when it has only channel_id; otherwise global with id 0. slot is the id's slot (0 for global).",
+      "scopes": ["guild", "dm", "global"],
+      "examples": ["MESSAGE_CREATE.guild.1.4194304", "MESSAGE_CREATE.dm.3.12582912", "USER_UPDATE.global.0.0"]
+    },
+    "binding": {
+      "format": "{EVENT}.{scope}.# or {EVENT}.#",
+      "description": "How dgw binds a service exchange to the events exchange, per event and scope (intents.json says which scopes an intent covers)."
+    },
+    "control": { "key": "request" },
+    "status": { "format": "{announcement type}", "examples": ["intents.active", "events.gap"] }
+  },
+  "messages": {
+    "event": {
+      "exchange": "events",
+      "description": "One Discord dispatch. Delivery is at least once: after a resume Discord replays events, and RabbitMQ redelivers unacknowledged ones, both with the same message_id; skip the ones already handled.",
+      "body": "Discord's \"d\" value, byte for byte (JSON). Never reshaped.",
+      "properties": {
+        "content_type": { "value": "application/json" },
+        "delivery_mode": { "value": 2, "description": "Persistent." },
+        "message_id": { "format": "{sessionId}:{seq}", "description": "Unique per event; the key for skipping duplicates." },
+        "type": { "description": "The event name (t)." },
+        "timestamp": { "description": "When dgw received the event, whole seconds (AMQP's limit). See x-dgw-received-ms." }
+      },
+      "headers": {
+        "x-dgw-v": { "type": "integer", "description": "Protocol version." },
+        "x-dgw-shard": { "type": "string", "format": "{shardId}/{shardCount}", "description": "The shard that received it." },
+        "x-dgw-pos": { "type": "string", "format": "{epoch}-{seq}", "description": "The event's position: compare epoch first, then seq. Positions grow within a shard, across new sessions too (each new session has a higher epoch). Guild state served over HTTP carries the same positions, so the newest version of an object wins." },
+        "x-dgw-received-ms": { "type": "integer", "description": "When dgw received it, in Unix milliseconds." }
+      },
+      "notPublished": "READY and RESUMED (dgw's own), the GUILD_CREATE events of a session's start (state, not news: fetch it over HTTP, http.openapi.json), and GUILD_MEMBERS_CHUNK answers to command requests (sent to the requester only, see memberChunk)."
+    },
+    "request": {
+      "exchange": "control",
+      "description": "control/request.schema.json.",
+      "properties": {
+        "content_type": { "value": "application/json" },
+        "reply_to": { "value": "amq.rabbitmq.reply-to" },
+        "correlation_id": { "description": "Chosen by the client; the reply carries it." }
+      }
+    },
+    "reply": {
+      "description": "control/reply.schema.json, on the requester's reply_to.",
+      "properties": {
+        "content_type": { "value": "application/json" },
+        "correlation_id": { "description": "The request's." }
+      }
+    },
+    "memberChunk": {
+      "description": "A GUILD_MEMBERS_CHUNK answering an opcode 8 command, sent only to that request's reply_to; never on the events exchange. Its nonce is the reply's nonce. Discord sends chunk_count chunks.",
+      "body": "Discord's GUILD_MEMBERS_CHUNK \"d\".",
+      "properties": {
+        "content_type": { "value": "application/json" },
+        "correlation_id": { "description": "The command request's." },
+        "type": { "value": "GUILD_MEMBERS_CHUNK" }
+      }
+    },
+    "status": {
+      "exchange": "status",
+      "description": "status.schema.json.",
+      "properties": {
+        "content_type": { "value": "application/json" },
+        "type": { "description": "The announcement type, as the routing key." }
+      },
+      "headers": {
+        "x-dgw-v": { "type": "integer", "description": "events.gap only." },
+        "x-dgw-shard": { "type": "string", "description": "events.gap only." }
+      }
+    }
+  }
+}

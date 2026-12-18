@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/oriel-beck/dgw/spec/status.schema.json",
+  "title": "Status announcement",
+  "description": "A message on the status exchange; the routing key and AMQP type are its type. For operators and monitoring.",
+  "oneOf": [
+    { "$ref": "#/$defs/intents" },
+    { "$ref": "#/$defs/gap" }
+  ],
+  "$defs": {
+    "intents": {
+      "description": "The intents dgw runs with changed, or could not change.",
+      "type": "object",
+      "required": ["v", "type", "at", "data"],
+      "properties": {
+        "v": { "const": 1 },
+        "type": { "enum": ["intents.active", "intents.approval_needed", "intents.blocked"] },
+        "at": { "description": "Unix milliseconds.", "type": "integer" },
+        "data": { "type": "object" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "type": { "const": "intents.active" } } },
+          "then": { "properties": { "data": { "required": ["intents"], "properties": { "intents": { "$ref": "#/$defs/names" } } } } }
+        },
+        {
+          "if": { "properties": { "type": { "const": "intents.blocked" } } },
+          "then": { "properties": { "data": { "required": ["intents", "reason"], "properties": { "intents": { "$ref": "#/$defs/names" }, "reason": { "type": "string" } } } } }
+        },
+        {
+          "if": { "properties": { "type": { "const": "intents.approval_needed" } } },
+          "then": {
+            "properties": {
+              "data": {
+                "description": "The change waiting for dgw intents approve.",
+                "required": ["intents", "names", "adds", "shards", "cost", "estimatedSeconds", "total", "remaining", "reason", "created"],
+                "properties": {
+                  "intents": { "description": "The bitfield it would run with.", "type": "integer" },
+                  "names": { "$ref": "#/$defs/names" },
+                  "adds": { "$ref": "#/$defs/names" },
+                  "shards": { "type": "array", "items": { "type": "integer" } },
+                  "cost": { "description": "Logins it takes.", "type": "integer" },
+                  "estimatedSeconds": { "type": "integer" },
+                  "total": { "description": "Daily login budget.", "type": "integer" },
+                  "remaining": { "type": "integer" },
+                  "reason": { "type": "string" },
+                  "created": { "type": "string", "format": "date-time" }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "gap": {
+      "description": "type events.gap: a shard's saved session could not be resumed, so events after seq of that session may be lost.",
+      "type": "object",
+      "required": ["v", "shard", "shardCount", "sessionId", "seq", "reason", "at"],
+      "properties": {
+        "v": { "const": 1 },
+        "shard": { "type": "integer" },
+        "shardCount": { "type": "integer" },
+        "sessionId": { "type": "string" },
+        "seq": { "type": "integer" },
+        "reason": { "type": "string" },
+        "at": { "description": "Unix milliseconds.", "type": "integer" }
+      }
+    },
+    "names": { "type": "array", "items": { "type": "string" } }
+  }
+}

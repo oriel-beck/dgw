@@ -1,0 +1,148 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "dgw HTTP API",
+    "version": "1",
+    "description": "Served on REST_LISTEN (the reply's restUrl without /api/v10). The REST proxy and the /dgw/v1 state endpoints need Authorization: Bot <REST secret> (the reply's restSecret, or the operator's REST_PROXY_SECRET); the health endpoints need nothing. The guild state objects are Discord's own objects, unchanged, each with the position of its last change; see the cachedFields note on Guild for what is kept."
+  },
+  "components": {
+    "securitySchemes": {
+      "restSecret": { "type": "apiKey", "in": "header", "name": "Authorization", "description": "Bot <REST secret>" }
+    },
+    "schemas": {
+      "Position": {
+        "description": "epoch-seq, comparable with the x-dgw-pos header of events: epoch first, then seq.",
+        "type": "string", "pattern": "^[0-9]+-[0-9]+$"
+      },
+      "Entry": {
+        "type": "object", "required": ["pos", "data"],
+        "properties": {
+          "pos": { "$ref": "#/components/schemas/Position" },
+          "data": { "description": "Discord's object, with every field Discord sent.", "type": "object" }
+        }
+      },
+      "Guild": {
+        "description": "One cached guild. guild.data is the GUILD_CREATE payload without channels, roles, threads, members, presences and voice_states, kept current by later events: emojis, stickers and soundboard sounds need GUILD_EXPRESSIONS events, guild_scheduled_events need GUILD_SCHEDULED_EVENTS, member_count needs GUILD_MEMBERS (otherwise they keep their GUILD_CREATE value), and channels' last_message_id is never updated (Discord sends no event for it). channels, roles and threads (active threads only) are Discord's objects. members, presences and voice_states are not cached. Putting guild.data, channels, roles and threads together gives a GUILD_CREATE payload; spec/testdata/guild-state.json is the conformance fixture.",
+        "type": "object",
+        "required": ["id", "asOf", "guild", "channels", "roles", "threads"],
+        "properties": {
+          "id": { "type": "string" },
+          "unavailable": { "description": "During an outage (GUILD_DELETE with unavailable).", "type": "boolean" },
+          "asOf": { "description": "Position of the last change applied to the guild. A local object missing here whose position is at most asOf has been deleted.", "$ref": "#/components/schemas/Position" },
+          "guild": { "$ref": "#/components/schemas/Entry" },
+          "channels": { "type": "array", "items": { "$ref": "#/components/schemas/Entry" } },
+          "roles": { "type": "array", "items": { "$ref": "#/components/schemas/Entry" } },
+          "threads": { "type": "array", "items": { "$ref": "#/components/schemas/Entry" } }
+        }
+      },
+      "Self": {
+        "description": "From the latest READY.",
+        "type": "object", "required": ["user", "application"],
+        "properties": {
+          "user": { "description": "Discord's user object for the bot.", "type": "object" },
+          "application": { "description": "READY's partial application (id, flags).", "type": "object" }
+        }
+      },
+      "Error": {
+        "description": "An error from dgw's own endpoints; code is in errors.json (where: http).",
+        "type": "object", "required": ["code", "message"],
+        "properties": { "code": { "type": "string" }, "message": { "type": "string" } }
+      },
+      "LocalError": {
+        "description": "A response the REST proxy answers itself, marked X-Dgw-Local: true. code is a string from errors.json (where: rest), or 0 where dgw mimics Discord's own error shape.",
+        "type": "object", "required": ["message", "code"],
+        "properties": { "message": { "type": "string" }, "code": { "type": ["string", "integer"] } }
+      },
+      "Local429": {
+        "description": "The request would have waited longer than the queue timeout for Discord's rate limit; Discord's 429 shape.",
+        "type": "object", "required": ["message", "retry_after", "global"],
+        "properties": { "message": { "type": "string" }, "retry_after": { "type": "number" }, "global": { "const": false } }
+      },
+      "Readiness": {
+        "type": "object", "required": ["ready", "shardsReady", "broker", "token"],
+        "properties": {
+          "ready": { "type": "boolean" },
+          "shardsReady": { "type": "string", "pattern": "^[0-9]+/[0-9]+$" },
+          "broker": { "description": "Connected to RabbitMQ.", "type": "boolean" },
+          "token": { "description": "Discord accepts the bot token.", "type": "boolean" }
+        }
+      }
+    },
+    "responses": {
+      "Error": { "description": "See errors.json.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+    }
+  },
+  "paths": {
+    "/api/v10/{path}": {
+      "description": "The REST proxy: Discord's REST API under the same paths, sent within Discord's rate limits with the bot token. Any method, headers, user agent and multipart body. Interaction callbacks and webhook routes with their own token need no secret.",
+      "parameters": [
+        { "name": "path", "in": "path", "required": true, "schema": { "type": "string" } },
+        { "name": "X-Dgw-Service", "in": "header", "description": "Optional: the caller's service name, for metrics.", "schema": { "type": "string" } }
+      ],
+      "get": {
+        "security": [{ "restSecret": [] }],
+        "responses": {
+          "default": {
+            "description": "Discord's response, or a local one (header X-Dgw-Local: true): 401 wrong secret, 413 body too large, 429 waited too long (Local429), 502 Discord failed, 504 Discord did not answer, 503 INVALID_REQUEST_BUDGET, BOT_TOKEN_INVALID or too many bodies held (with Retry-After).",
+            "headers": { "X-Dgw-Local": { "schema": { "const": "true" } } },
+            "content": { "application/json": { "schema": { "oneOf": [{ "$ref": "#/components/schemas/LocalError" }, { "$ref": "#/components/schemas/Local429" }, {}] } } }
+          }
+        }
+      }
+    },
+    "/dgw/v1/self": {
+      "get": {
+        "security": [{ "restSecret": [] }],
+        "responses": {
+          "200": { "description": "The bot user and application.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Self" } } } },
+          "401": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/dgw/v1/guilds/{id}": {
+      "get": {
+        "security": [{ "restSecret": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^[0-9]{1,20}$" } }],
+        "responses": {
+          "200": { "description": "One guild.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Guild" } } } },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/dgw/v1/guilds": {
+      "get": {
+        "description": "Every cached guild whose slot % partitions == partition, one Guild per line. Consume a partition's queue first, then fetch it: per object, the higher position wins.",
+        "security": [{ "restSecret": [] }],
+        "parameters": [
+          { "name": "partition", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 63, "default": 0 } },
+          { "name": "partitions", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 64, "default": 1 } }
+        ],
+        "responses": {
+          "200": { "description": "NDJSON, one Guild per line. A cut stream ends early.", "content": { "application/x-ndjson": { "schema": { "$ref": "#/components/schemas/Guild" } } } },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/healthz": {
+      "get": { "responses": { "200": { "description": "The process runs.", "content": { "text/plain": { "schema": { "const": "ok\n" } } } } } }
+    },
+    "/readyz": {
+      "get": {
+        "responses": {
+          "200": { "description": "Every shard and RabbitMQ connected, token accepted.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Readiness" } } } },
+          "503": { "description": "Not ready.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Readiness" } } } }
+        }
+      }
+    },
+    "/metrics": {
+      "get": { "responses": { "200": { "description": "Prometheus text format.", "content": { "text/plain": {} } } } }
+    }
+  }
+}

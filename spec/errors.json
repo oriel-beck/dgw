@@ -1,0 +1,20 @@
+{
+  "$comment": "Every error code dgw sends, protocol version 1. where: control = the code field of a rejected control reply; rest = the code field of a body the REST proxy answers itself (header X-Dgw-Local: true); http = the code field of an error from dgw's own HTTP endpoints (/dgw/v1/...). Match on the code, never on the message. Responses the proxy answers itself in Discord's own shape (code 0, e.g. its 401 for a wrong secret, 413, 502, 504, or a 429 with retry_after) are listed in http.openapi.json.",
+  "codes": {
+    "BAD_REQUEST": { "where": ["control", "http"], "status": 400, "meaning": "The request is malformed or a field is invalid; message says which. Fix the request." },
+    "UNSUPPORTED_VERSION": { "where": ["control"], "meaning": "The request's v is not supported; supportedVersions lists the accepted ones." },
+    "INTENT_NOT_ALLOWED": { "where": ["control"], "meaning": "The operator does not allow an intent asked for (ALLOWED_INTENTS), or it is privileged and not enabled for the application. missingIntents lists them." },
+    "EVENT_NOT_COVERED": { "where": ["control"], "meaning": "An event asked for is delivered by none of the intents asked for." },
+    "QUEUE_CONFIG_CONFLICT": { "where": ["control"], "meaning": "The service exists with another mode, ordering, partitions or queue limits. Every instance of a service must send the same, or the service must be removed first (unregister with removeService)." },
+    "UNKNOWN_INSTANCE": { "where": ["control"], "meaning": "A heartbeat or command from an instance dgw does not know (it expired or the service was removed). Register again." },
+    "RATE_LIMITED": { "where": ["control"], "meaning": "The shard has had 60 commands in the last minute. Retry after retryAfterMs." },
+    "SHARD_NOT_CONNECTED": { "where": ["control"], "meaning": "The command's shard has no connected session right now. Retry shortly." },
+    "INVALID_REQUEST_BUDGET": { "where": ["rest"], "status": 503, "meaning": "Too many 401, 403 and 429 responses from Discord in the last 10 minutes; dgw answers locally until the count drops, so Discord does not ban the IP." },
+    "BOT_TOKEN_INVALID": { "where": ["rest"], "status": 503, "meaning": "Discord rejected the bot token. Bot-token requests are refused until Discord accepts it again." },
+    "UNAUTHORIZED": { "where": ["http"], "status": 401, "meaning": "Missing or wrong Authorization: Bot <REST secret>." },
+    "NOT_READY": { "where": ["http"], "status": 503, "meaning": "No session has been ready yet, so there is nothing to serve." },
+    "CACHE_OFF": { "where": ["http"], "status": 404, "meaning": "The guild cache is off (CACHE=off)." },
+    "CACHE_UNAVAILABLE": { "where": ["http"], "status": 503, "meaning": "The cache backend failed to answer. Retry." },
+    "UNKNOWN_GUILD": { "where": ["http"], "status": 404, "meaning": "The bot is not in this guild, or its GUILD_CREATE has not come yet." }
+  }
+}

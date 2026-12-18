@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/oriel-beck/dgw/spec/control/request.schema.json",
+  "title": "Control request",
+  "description": "A message an instance publishes to the control exchange with routing key \"request\", reply_to \"amq.rabbitmq.reply-to\" and a correlation_id. dgw answers on the reply queue with a reply (reply.schema.json) carrying the same correlation_id. Unknown fields are ignored, so later minor versions can add some.",
+  "type": "object",
+  "required": ["type", "v", "service", "instanceId"],
+  "properties": {
+    "type": { "enum": ["register", "heartbeat", "unregister", "command"] },
+    "v": {
+      "description": "Protocol version. dgw accepts the current major version and the previous one; others get UNSUPPORTED_VERSION.",
+      "type": "integer",
+      "const": 1
+    },
+    "service": {
+      "description": "The service name, shared by every instance of one bot component. Names its queues.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$"
+    },
+    "instanceId": {
+      "description": "Unique per running instance, e.g. a random ID chosen at start.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/register" },
+    { "$ref": "#/$defs/heartbeat" },
+    { "$ref": "#/$defs/unregister" },
+    { "$ref": "#/$defs/command" }
+  ],
+  "$defs": {
+    "register": {
+      "description": "Join or update a service. The reply says which queues to consume. Send it again after any reconnect, and whenever a heartbeat gets UNKNOWN_INSTANCE.",
+      "type": "object",
+      "required": ["intents"],
+      "properties": {
+        "type": { "const": "register" },
+        "intents": {
+          "description": "The intents this instance needs: names from intents.json, or a bitfield.",
+          "oneOf": [
+            { "type": "array", "items": { "type": "string", "pattern": "^[A-Z_]+$" }, "uniqueItems": true },
+            { "type": "integer", "minimum": 0 }
+          ]
+        },
+        "events": {
+          "description": "Event names to receive. Omitted: every event the intents deliver. Each must be delivered by the intents (EVENT_NOT_COVERED otherwise); events in intents.json \"always\" need none.",
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[A-Z0-9_]{1,64}$" },
+          "uniqueItems": true
+        },
+        "mode": {
+          "description": "shared: the service's instances split its events over partition queues. broadcast: every instance gets every event, in its own queue. Default shared.",
+          "enum": ["shared", "broadcast"]
+        },
+        "ordering": {
+          "description": "guild: each partition queue has a single active consumer, so one guild's events are handled in order by one instance at a time. none: every instance consumes every partition queue. Default guild. Shared mode only.",
+          "enum": ["guild", "none"]
+        },
+        "partitions": {
+          "description": "Shared mode: the number of partition queues, 1 to 64. A guild always goes to partition slot % partitions (amqp.json slot). Default 1. Broadcast mode allows only 1. Every instance of a service must send the same value (QUEUE_CONFIG_CONFLICT otherwise).",
+          "type": "integer", "minimum": 1, "maximum": 64
+        },
+        "queue": {
+          "type": "object",
+          "properties": {
+            "messageTtlSeconds": { "description": "How long an event may wait in the queue. Default 600.", "type": "integer", "minimum": 1 },
+            "maxBytes": { "description": "Queue size limit; the oldest events are dropped beyond it. Default 1073741824 (1 GiB).", "type": "integer", "minimum": 1 }
+          },
+          "additionalProperties": false
+        }
+      }
+    },
+    "heartbeat": {
+      "description": "Keeps the instance registered. Send every heartbeatSeconds (from the register reply). An instance silent for 60 seconds is removed and its partitions go to the others.",
+      "type": "object",
+      "properties": { "type": { "const": "heartbeat" } }
+    },
+    "unregister": {
+      "description": "Leave the service at once, e.g. on shutdown. removeService also deletes the service, its queues and bindings, if no other instance is left.",
+      "type": "object",
+      "properties": {
+        "type": { "const": "unregister" },
+        "removeService": { "type": "boolean" }
+      }
+    },
+    "command": {
+      "description": "Send a Gateway command. Each shard accepts 60 commands a minute (RATE_LIMITED beyond that).",
+      "type": "object",
+      "required": ["op", "d"],
+      "properties": {
+        "type": { "const": "command" },
+        "op": {
+          "description": "3: presence update, sent on every shard and kept for later logins. 8: request guild members, sent on the guild's shard; the reply carries a nonce and the chunks follow on the reply queue (amqp.json memberChunk).",
+          "enum": [3, 8]
+        },
+        "d": {
+          "description": "Discord's payload for the opcode. For opcode 8: guild_id is one snowflake, and query or user_ids is set; dgw replaces nonce with its own.",
+          "type": "object"
+        }
+      },
+      "if": { "properties": { "op": { "const": 8 } } },
+      "then": {
+        "properties": {
+          "d": {
+            "type": "object",
+            "required": ["guild_id"],
+            "properties": { "guild_id": { "type": "string", "pattern": "^[0-9]{1,20}$" } },
+            "anyOf": [{ "required": ["query"] }, { "required": ["user_ids"] }]
+          }
+        }
+      }
+    }
+  }
+}
