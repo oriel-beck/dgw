@@ -237,6 +237,9 @@ func (s *Server) ResumeURL() string { return s.GatewayURL() + "/resume" }
 // Token returns the bot token clients must use.
 func (s *Server) Token() string { return s.cfg.Token }
 
+// ApplicationID returns the bot's application ID.
+func (s *Server) ApplicationID() uint64 { return s.cfg.ApplicationID }
+
 // SetTokenValid makes the bot token rejected (false: 401 on REST, 4004 on
 // identify and resume, as after a reset in the Developer Portal) or
 // accepted again (true).

@@ -22,9 +22,17 @@ import (
 // creates them; until then dgw is not ready.
 type status struct {
 	proxy  *rest.Proxy
-	state  cache.Cache
+	state  atomic.Pointer[cache.Cache] // set once the bot is known
 	pub    atomic.Pointer[broker.Publisher]
 	shards atomic.Pointer[[]*shard.Shard]
+}
+
+// cache returns the bot's cache, or nil before it is known.
+func (s *status) cache() cache.Cache {
+	if c := s.state.Load(); c != nil {
+		return *c
+	}
+	return nil
 }
 
 // Readiness is the body of GET /readyz.
@@ -137,8 +145,8 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(descPending, prometheus.GaugeValue, float64(p.PendingBytes()))
 	}
 	ch <- prometheus.MustNewConstMetric(descToken, prometheus.GaugeValue, boolValue(s.proxy.Healthy()))
-	if s.state.Enabled() {
-		if ids, err := s.state.GuildIDs(context.Background(), nil); err == nil {
+	if c := s.cache(); c != nil && c.Enabled() {
+		if ids, err := c.GuildIDs(context.Background(), nil); err == nil {
 			ch <- prometheus.MustNewConstMetric(descGuilds, prometheus.GaugeValue, float64(len(ids)))
 		}
 	}

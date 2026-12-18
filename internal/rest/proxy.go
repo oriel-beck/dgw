@@ -27,6 +27,7 @@ type Config struct {
 	// APIURL is Discord's API base, e.g. https://discord.com/api/v10.
 	APIURL string
 	// Secret is what instances send as "Authorization: Bot <secret>".
+	// Empty: instances are refused until SetSecret.
 	Secret string
 	// GlobalPerSecond is Discord's global limit for the bot. Default 50.
 	GlobalPerSecond int
@@ -63,6 +64,7 @@ type Proxy struct {
 
 	bodyBytes atomic.Int64
 	badToken  atomic.Bool
+	secret    atomic.Pointer[string]
 
 	smu   sync.Mutex
 	stats map[string]*ServiceStats
@@ -113,14 +115,11 @@ func New(cfg Config) (*Proxy, error) {
 	if cfg.Transport == nil {
 		cfg.Transport = http.DefaultTransport
 	}
-	if cfg.Secret == "" {
-		return nil, errors.New("rest: no secret")
-	}
 	u, err := url.Parse(strings.TrimRight(cfg.APIURL, "/"))
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return nil, errors.New("rest: bad API URL")
 	}
-	return &Proxy{
+	p := &Proxy{
 		cfg: cfg, log: cfg.Logger.With("component", "rest"), upURL: u,
 		client: &http.Client{Transport: cfg.Transport, Timeout: cfg.UpstreamTimeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
@@ -129,7 +128,9 @@ func New(cfg Config) (*Proxy, error) {
 		invalid: newInvalids(cfg.InvalidWindow),
 		queues:  map[string]*queue{},
 		stats:   map[string]*ServiceStats{},
-	}, nil
+	}
+	p.SetSecret(cfg.Secret)
+	return p, nil
 }
 
 // Healthy is false once Discord rejected the bot token: bot-token requests
@@ -497,9 +498,17 @@ func writeLocal(w http.ResponseWriter, resp *http.Response) {
 func (p *Proxy) Authorized(auth string) bool { return p.authorized(auth) }
 
 func (p *Proxy) authorized(auth string) bool {
-	want := "Bot " + p.cfg.Secret
+	secret := p.secret.Load()
+	if secret == nil || *secret == "" {
+		return false
+	}
+	want := "Bot " + *secret
 	return subtle.ConstantTimeCompare([]byte(auth), []byte(want)) == 1
 }
+
+// SetSecret sets the secret instances must send, e.g. once the bot's
+// stored secret is known.
+func (p *Proxy) SetSecret(secret string) { p.secret.Store(&secret) }
 
 var hopByHop = map[string]bool{
 	"Connection": true, "Keep-Alive": true, "Proxy-Authenticate": true, "Proxy-Authorization": true,

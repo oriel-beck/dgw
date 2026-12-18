@@ -226,11 +226,11 @@ func TestChangeWaitsForApproval(t *testing.T) {
 	if n := e.srv.Stats().Identifies - before; n != 0 {
 		t.Fatalf("%d logins before approval", n)
 	}
-	p, err := control.LoadPending(context.Background(), e.store)
+	p, err := control.LoadPending(context.Background(), e.bot())
 	if err != nil || p == nil || p.Cost != 3 {
 		t.Fatalf("pending %+v %v", p, err)
 	}
-	if err := control.Approve(context.Background(), e.store, p.Intents, time.Now()); err != nil {
+	if err := control.Approve(context.Background(), e.bot(), p.Intents, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "the approved change", func() bool {

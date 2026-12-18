@@ -16,20 +16,19 @@ import (
 func TestIntentsCommand(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "dgw.db")
 	t.Setenv("SQLITE_PATH", path)
-	st, err := store.OpenSQLite(path)
+	root, err := store.OpenSQLite(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	defer root.Close()
 	ctx := context.Background()
+	if code, out := cli0("", "intents", "status"); code != 1 || !strings.Contains(out, "no bot has run") {
+		t.Fatalf("empty file: %d %s", code, out)
+	}
+	st := root.App(1000)
 	_ = st.SaveShards(ctx, []store.ShardState{{ShardID: 0, ShardCount: 1, SessionID: "s", Intents: 1}})
 
-	cli := func(input string, args ...string) (int, string) {
-		stdin = strings.NewReader(input)
-		var out, errOut bytes.Buffer
-		code := run(args, &out, &errOut)
-		return code, out.String() + errOut.String()
-	}
+	cli := cli0
 	if code, out := cli("", "intents", "status"); code != 0 || !strings.Contains(out, "0/1  GUILDS") ||
 		!strings.Contains(out, "No intent change") {
 		t.Fatalf("%d %s", code, out)
@@ -60,4 +59,20 @@ func TestIntentsCommand(t *testing.T) {
 	if !ok || a.Intents != p.Intents || a.Approved.Before(p.Created) {
 		t.Fatalf("approval %s", raw)
 	}
+
+	// With two bots in the file, --app picks one.
+	_ = root.App(2000).SaveShards(ctx, []store.ShardState{{ShardID: 0, ShardCount: 1, SessionID: "t", Intents: 1 << 9}})
+	if code, out := cli("", "intents", "status"); code != 1 || !strings.Contains(out, "1000, 2000") {
+		t.Fatalf("two bots: %d %s", code, out)
+	}
+	if code, out := cli("", "intents", "status", "--app", "2000"); code != 0 || !strings.Contains(out, "0/1  GUILD_MESSAGES") {
+		t.Fatalf("--app: %d %s", code, out)
+	}
+}
+
+func cli0(input string, args ...string) (int, string) {
+	stdin = strings.NewReader(input)
+	var out, errOut bytes.Buffer
+	code := run(args, &out, &errOut)
+	return code, out.String() + errOut.String()
 }

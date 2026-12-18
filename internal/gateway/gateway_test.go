@@ -118,6 +118,9 @@ func startGatewayWith(t *testing.T, ns string, fcfg fakediscord.Config, tweak fu
 	return e
 }
 
+// bot is the store of the fake server's bot.
+func (e *env) bot() store.Store { return e.store.App(e.srv.ApplicationID()) }
+
 func (e *env) consume(q string) {
 	msgs, err := e.ch.Consume(q, "", false, false, false, false, nil)
 	if err != nil {
@@ -405,5 +408,31 @@ func TestRegistration(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("no event in the service queue")
+	}
+}
+
+// Everything the gateway saves is under the bot's application ID.
+func TestStateKeyedByApplication(t *testing.T) {
+	e := startGateway(t, "appkey", fakediscord.Config{ApplicationID: 4242, Guilds: []fakediscord.Guild{{ID: 1 << 22}}}, "GUILDS")
+	newRPC(t, "appkey").register("svc", "i1", "GUILDS")
+	ctx := context.Background()
+	waitFor(t, "saved state", func() bool {
+		sh, _ := e.store.App(4242).LoadShards(ctx)
+		c, _ := e.store.App(4242).LoadCache(ctx)
+		return len(sh) == 1 && sh[0].SessionID != "" && len(c) > 0
+	})
+	if apps, err := e.store.Apps(ctx); err != nil || len(apps) != 1 || apps[0] != 4242 {
+		t.Fatalf("apps %v %v", apps, err)
+	}
+	for _, key := range []string{"rest.secret", "cache.self"} {
+		if _, ok, _ := e.store.App(4242).LoadValue(ctx, key); !ok {
+			t.Errorf("%s not saved under the application", key)
+		}
+	}
+	if sv, _ := e.store.App(4242).LoadServices(ctx); len(sv) != 1 {
+		t.Errorf("services %+v", sv)
+	}
+	if sh, _ := e.store.LoadShards(ctx); len(sh) != 0 {
+		t.Errorf("shards saved outside the application: %+v", sh)
 	}
 }

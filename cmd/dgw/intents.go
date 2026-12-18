@@ -3,9 +3,11 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,7 +24,19 @@ func runIntents(args []string, in io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
-	yes := len(args) > 1 && (args[1] == "--yes" || args[1] == "-y")
+	yes, appArg := false, ""
+	for i := 1; i < len(args); i++ {
+		switch {
+		case args[i] == "--yes" || args[i] == "-y":
+			yes = true
+		case args[i] == "--app" && i+1 < len(args):
+			i++
+			appArg = args[i]
+		default:
+			fmt.Fprint(stderr, usage)
+			return 2
+		}
+	}
 	path := strings.TrimSpace(os.Getenv("SQLITE_PATH"))
 	if path == "" {
 		path = "dgw.db"
@@ -31,13 +45,20 @@ func runIntents(args []string, in io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "dgw: no state file at %s (set SQLITE_PATH): %v\n", path, err)
 		return 1
 	}
-	st, err := store.OpenSQLite(path)
+	root, err := store.OpenSQLite(path)
 	if err != nil {
 		fmt.Fprintf(stderr, "dgw: %v\n", err)
 		return 1
 	}
-	defer st.Close()
+	defer root.Close()
 	ctx := context.Background()
+	appID, err := pickApp(ctx, root, appArg)
+	if err != nil {
+		fmt.Fprintf(stderr, "dgw: %v\n", err)
+		return 1
+	}
+	st := root.App(appID)
+	fmt.Fprintf(stdout, "Application %d\n", appID)
 
 	shards, err := st.LoadShards(ctx)
 	if err != nil {
@@ -97,4 +118,31 @@ func names(mask uint64) string {
 		return "(none)"
 	}
 	return strings.Join(n, ", ")
+}
+
+// pickApp returns the application to act on: --app, or the only one with
+// saved state.
+func pickApp(ctx context.Context, st store.Store, arg string) (uint64, error) {
+	if arg != "" {
+		id, err := strconv.ParseUint(arg, 10, 64)
+		if err != nil || id == 0 {
+			return 0, fmt.Errorf("--app %q: want an application ID", arg)
+		}
+		return id, nil
+	}
+	apps, err := st.Apps(ctx)
+	if err != nil {
+		return 0, err
+	}
+	switch len(apps) {
+	case 0:
+		return 0, errors.New("no bot has run with this state file yet")
+	case 1:
+		return apps[0], nil
+	}
+	ids := make([]string, len(apps))
+	for i, a := range apps {
+		ids[i] = strconv.FormatUint(a, 10)
+	}
+	return 0, fmt.Errorf("several bots in this state file (%s): pass --app <application ID>", strings.Join(ids, ", "))
 }

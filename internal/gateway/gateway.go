@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -115,19 +116,9 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("writer epoch: %w", err)
 	}
-	var state cache.Cache = cache.NewMemory(cfg.Store, writer, log)
-	if cfg.NoCache {
-		state = cache.NewSelfOnly(cfg.Store, writer, log)
-	} else {
-		// The cache needs the guild events.
-		cfg.Intents |= guildsIntent
-	}
-	if err := state.Load(ctx); err != nil {
-		return fmt.Errorf("load the guild cache: %w", err)
-	}
 
 	// The REST proxy first: dgw's own calls go through its limits too.
-	rs, err := startREST(ctx, cfg, state, log)
+	rs, err := startREST(ctx, cfg, log)
 	if err != nil {
 		return err
 	}
@@ -140,9 +131,33 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 		return fmt.Errorf("GET /gateway/bot: %w", err)
 	}
-	budget := &loginBudget{store: cfg.Store, log: log}
+	// Everything the bot keeps is stored under its application ID.
+	app, err := api.Application(ctx)
+	if err != nil {
+		return fmt.Errorf("GET /applications/@me: %w", err)
+	}
+	appID, err := strconv.ParseUint(app.ID, 10, 64)
+	if err != nil || appID == 0 {
+		return fmt.Errorf("GET /applications/@me: bad application id %q", app.ID)
+	}
+	st := cfg.Store.App(appID)
+	log = log.With("app", app.ID)
+	var state cache.Cache = cache.NewMemory(st, writer, log)
+	if cfg.NoCache {
+		state = cache.NewSelfOnly(st, writer, log)
+	} else {
+		// The cache needs the guild events.
+		cfg.Intents |= guildsIntent
+	}
+	if err := state.Load(ctx); err != nil {
+		return fmt.Errorf("load the guild cache: %w", err)
+	}
+	if err := rs.setBot(ctx, cfg, st, state, log); err != nil {
+		return err
+	}
+	budget := &loginBudget{store: st, log: log}
 	budget.set(gb.SessionStartLimit)
-	saved, err := cfg.Store.LoadShards(ctx)
+	saved, err := st.LoadShards(ctx)
 	if err != nil {
 		return fmt.Errorf("load saved sessions: %w", err)
 	}
@@ -159,7 +174,7 @@ func Run(ctx context.Context, cfg Config) error {
 
 	names := broker.Names{Namespace: cfg.Namespace}
 	shards := make([]*shard.Shard, count)
-	ccfg := control.Config{AMQPURL: cfg.AMQPURL, Names: names, Store: cfg.Store, Intents: cfg.Intents,
+	ccfg := control.Config{AMQPURL: cfg.AMQPURL, Names: names, Store: st, Intents: cfg.Intents,
 		Allowed: cfg.AllowedIntents, Policy: cfg.IntentPolicy, Fleet: fleet(shards), Commands: fleet(shards),
 		AppIntents: func(ctx context.Context) (uint64, error) {
 			app, err := api.Application(ctx)
@@ -216,9 +231,9 @@ func Run(ctx context.Context, cfg Config) error {
 		scfg := shard.Config{
 			ID: id, Count: count, Token: cfg.Token, GatewayURL: gb.URL, Intents: firstIntents,
 			Names: names, Publisher: countingPublisher{pub}, WaitIdentify: waitIdentify,
-			Saved: savedByID[id], NextEpoch: cfg.Store.NextEpoch, QueueBytes: cfg.QueueBytes,
-			SaveNew: func(ctx context.Context, st store.ShardState) error {
-				return cfg.Store.SaveShards(ctx, []store.ShardState{st})
+			Saved: savedByID[id], NextEpoch: st.NextEpoch, QueueBytes: cfg.QueueBytes,
+			SaveNew: func(ctx context.Context, s store.ShardState) error {
+				return st.SaveShards(ctx, []store.ShardState{s})
 			},
 			Session: cfg.Session, Logger: log, State: state, OnChunk: ctl.OnChunk,
 		}
@@ -244,7 +259,7 @@ func Run(ctx context.Context, cfg Config) error {
 	}()
 	defer func() { <-ctlDone }()
 
-	sv := &saver{store: cfg.Store, shards: shards, cache: state, log: log, last: map[int]store.ShardState{}}
+	sv := &saver{store: st, shards: shards, cache: state, log: log, last: map[int]store.ShardState{}}
 	saverDone := make(chan struct{})
 	go func() {
 		defer close(saverDone)

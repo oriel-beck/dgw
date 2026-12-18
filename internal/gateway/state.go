@@ -22,9 +22,10 @@ const StatePrefix = "/dgw/v1"
 // Each object carries the position of its last change ("epoch-seq", like
 // x-dgw-pos). Instances consume first and fetch second; per object, the
 // highest position wins.
-func stateHandler(c cache.Cache, authorized func(string) bool) http.Handler {
+func stateHandler(current func() cache.Cache, authorized func(string) bool) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+StatePrefix+"/self", func(w http.ResponseWriter, r *http.Request) {
+		c := current()
 		self, err := c.Self(r.Context())
 		if err != nil {
 			stateError(w, http.StatusServiceUnavailable, "CACHE_UNAVAILABLE", err.Error())
@@ -38,6 +39,7 @@ func stateHandler(c cache.Cache, authorized func(string) bool) http.Handler {
 		_, _ = w.Write(self)
 	})
 	mux.HandleFunc("GET "+StatePrefix+"/guilds/{id}", func(w http.ResponseWriter, r *http.Request) {
+		c := current()
 		if !c.Enabled() {
 			stateError(w, http.StatusNotFound, "CACHE_OFF", "the guild cache is off (CACHE=off)")
 			return
@@ -60,6 +62,7 @@ func stateHandler(c cache.Cache, authorized func(string) bool) http.Handler {
 		_ = json.NewEncoder(w).Encode(g)
 	})
 	mux.HandleFunc("GET "+StatePrefix+"/guilds", func(w http.ResponseWriter, r *http.Request) {
+		c := current()
 		if !c.Enabled() {
 			stateError(w, http.StatusNotFound, "CACHE_OFF", "the guild cache is off (CACHE=off)")
 			return
@@ -106,6 +109,10 @@ func stateHandler(c cache.Cache, authorized func(string) bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !authorized(r.Header.Get("Authorization")) {
 			stateError(w, http.StatusUnauthorized, "UNAUTHORIZED", "send Authorization: Bot <REST secret>")
+			return
+		}
+		if current() == nil {
+			stateError(w, http.StatusServiceUnavailable, "NOT_READY", "dgw is starting")
 			return
 		}
 		mux.ServeHTTP(w, r)

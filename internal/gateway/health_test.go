@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/oriel-beck/dgw/internal/cache"
 	"github.com/oriel-beck/dgw/internal/rest"
 	"github.com/oriel-beck/dgw/internal/session"
 	"github.com/oriel-beck/dgw/internal/shard"
@@ -70,7 +69,7 @@ func TestNotReadyWhileStarting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := &status{proxy: proxy, state: cache.NewMemory(nil, 1, nil)}
+	st := &status{proxy: proxy}
 	if rd := st.readiness(); rd.Ready || rd.Broker || rd.ShardsReady != "0/0" || !rd.Token {
 		t.Fatalf("%+v", rd)
 	}

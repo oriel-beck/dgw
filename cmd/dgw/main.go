@@ -33,8 +33,9 @@ const usage = `usage: dgw <command>
 
 commands:
   all                     run the gateway in one process (standalone)
-  intents status          show the intents and any change waiting for approval
-  intents approve [--yes] approve the waiting change (shows its cost first)
+  intents status [--app ID]          show the intents and any change waiting for approval
+  intents approve [--yes] [--app ID] approve the waiting change (shows its cost first);
+                                     --app picks the bot when the state file has several
   health                  exit 0 if the dgw on REST_LISTEN is ready
   version                 print the version
 

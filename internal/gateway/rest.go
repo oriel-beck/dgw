@@ -33,18 +33,11 @@ type restServer struct {
 	status *status
 }
 
-// startREST resolves the secret, starts the proxy on cfg.RESTListen and
-// returns it. Stop it with stop.
-func startREST(ctx context.Context, cfg Config, state cache.Cache, log *slog.Logger) (*restServer, error) {
-	secret, shared := cfg.RESTSecret, ""
-	if secret == "" {
-		var err error
-		if secret, err = generatedSecret(ctx, cfg.Store); err != nil {
-			return nil, fmt.Errorf("REST proxy secret: %w", err)
-		}
-		shared = secret
-	}
-	rcfg := rest.Config{Token: cfg.Token, APIURL: cfg.APIURL, Secret: secret,
+// startREST starts the proxy on cfg.RESTListen and returns it. It refuses
+// instances until setBot gives it the bot's secret and cache. Stop it with
+// stop.
+func startREST(ctx context.Context, cfg Config, log *slog.Logger) (*restServer, error) {
+	rcfg := rest.Config{Token: cfg.Token, APIURL: cfg.APIURL,
 		GlobalPerSecond: cfg.RESTGlobalPerSecond, MaxBody: cfg.RESTMaxBody, MaxTotalBody: cfg.RESTMaxTotalBody, Logger: log}
 	if cfg.REST != nil {
 		cfg.REST(&rcfg)
@@ -67,13 +60,13 @@ func startREST(ctx context.Context, cfg Config, state cache.Cache, log *slog.Log
 	}
 	mux := http.NewServeMux()
 	mux.Handle(rest.Prefix+"/", proxy)
-	mux.Handle(StatePrefix+"/", stateHandler(state, proxy.Authorized))
-	st := &status{proxy: proxy, state: state}
+	st := &status{proxy: proxy}
+	mux.Handle(StatePrefix+"/", stateHandler(st.cache, proxy.Authorized))
 	health := healthHandler(st)
 	for _, p := range []string{"/healthz", "/readyz", "/metrics"} {
 		mux.Handle(p, health)
 	}
-	rs := &restServer{proxy: proxy, url: url, shared: shared, done: make(chan struct{}), status: st,
+	rs := &restServer{proxy: proxy, url: url, done: make(chan struct{}), status: st,
 		srv: &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}}
 	go func() {
 		defer close(rs.done)
@@ -82,9 +75,26 @@ func startREST(ctx context.Context, cfg Config, state cache.Cache, log *slog.Log
 		}
 	}()
 	go proxy.Run(ctx)
-	log.Info("REST proxy listening", "addr", ln.Addr().String(), "url", url, "secret", map[bool]string{
-		true: "generated (sent to instances when they register)", false: "REST_PROXY_SECRET"}[shared != ""])
+	log.Info("REST proxy listening", "addr", ln.Addr().String(), "url", url)
 	return rs, nil
+}
+
+// setBot gives the proxy the bot's secret (REST_PROXY_SECRET, or one
+// generated and saved in the bot's store) and the cache to serve.
+func (rs *restServer) setBot(ctx context.Context, cfg Config, st store.Store, state cache.Cache, log *slog.Logger) error {
+	secret := cfg.RESTSecret
+	if secret == "" {
+		var err error
+		if secret, err = generatedSecret(ctx, st); err != nil {
+			return fmt.Errorf("REST proxy secret: %w", err)
+		}
+		rs.shared = secret
+	}
+	rs.proxy.SetSecret(secret)
+	rs.status.state.Store(&state)
+	log.Info("REST proxy ready for instances", "secret", map[bool]string{
+		true: "generated (sent to instances when they register)", false: "REST_PROXY_SECRET"}[rs.shared != ""])
+	return nil
 }
 
 // stop lets requests in flight finish for up to timeout.
