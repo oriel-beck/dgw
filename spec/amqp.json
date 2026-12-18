@@ -22,6 +22,14 @@
       }
     }
   },
+  "cluster": {
+    "description": "Cluster mode only, and internal to dgw: how its processes (dgw control, gateway, rest) call each other. In AMQP_URL's vhost, which only dgw's own login reaches. Clients never use these; the names are listed so nothing else takes them. Messages carry type = the call, reply_to = direct reply-to; replies are {\"ok\": ...} or {\"error\": {\"message\", \"closeCode\"}}.",
+    "exchange": { "name": "{ns}.cluster", "type": "direct" },
+    "queues": {
+      "{ns}.cluster.{process}": "One per process, exclusive, routing key {process}.",
+      "{ns}.cluster.control": "Exclusive to the active control process, routing key control."
+    }
+  },
   "exchanges": {
     "events": {
       "name": "{ns}.events", "type": "topic", "durable": true,
