@@ -55,10 +55,17 @@ func TestHealthAndMetrics(t *testing.T) {
 
 	e.srv.SetChannel(1<<22, map[string]any{"id": "9", "name": "c"})
 	e.next()
+	// The confirm can come just after the consumer got the event.
+	waitFor(t, "the confirm's latency", func() bool {
+		_, body := get(t, base+"/metrics")
+		const k = `dgw_event_latency_seconds_count{app="1000",stage="confirmed"} `
+		return strings.Contains(body, k) && !strings.Contains(body, k+"0\n")
+	})
 	code, body := get(t, base+"/metrics")
 	for _, want := range []string{`dgw_shard_connected{app="1000",shard="1"} 1`, `dgw_broker_connected{app="1000"} 1`,
 		`dgw_token_valid{app="1000"} 1`, `dgw_cache_guilds{app="1000"} 1`,
-		`dgw_events_published_total{app="1000",type="CHANNEL_CREATE"}`, "go_goroutines"} {
+		`dgw_events_published_total{app="1000",type="CHANNEL_CREATE"}`, "go_goroutines",
+		`dgw_event_latency_seconds_count{app="1000",stage="queued"}`, `dgw_event_latency_seconds_count{app="1000",stage="confirmed"}`} {
 		if code != 200 || !strings.Contains(body, want) {
 			t.Fatalf("metrics %d: no %q in\n%s", code, want, body)
 		}

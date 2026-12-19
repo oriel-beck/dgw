@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -77,7 +78,16 @@ var eventsPublished = prometheus.NewCounterVec(prometheus.CounterOpts{
 	Name: "dgw_events_published_total", Help: "Events handed to RabbitMQ, by type (confirmed or not).",
 }, []string{"app", "type"})
 
-// countingPublisher counts what the shards publish.
+// eventLatency measures how long dgw holds an event: from reading it off
+// the WebSocket to handing it to the publisher (queued) and to RabbitMQ's
+// confirm (confirmed).
+var eventLatency = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+	Name:    "dgw_event_latency_seconds",
+	Help:    "Time from reading an event off the Gateway to handing it to the publisher (stage queued) and to RabbitMQ's confirm (stage confirmed).",
+	Buckets: []float64{.0005, .001, .0025, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10},
+}, []string{"app", "stage"})
+
+// countingPublisher counts and times what the shards publish.
 type countingPublisher struct {
 	*broker.Publisher
 	app string
@@ -85,6 +95,17 @@ type countingPublisher struct {
 
 func (c countingPublisher) Publish(ctx context.Context, m broker.Message) error {
 	eventsPublished.WithLabelValues(c.app, m.Publishing.Type).Inc()
+	if at := m.Publishing.Timestamp; !at.IsZero() {
+		eventLatency.WithLabelValues(c.app, "queued").Observe(time.Since(at).Seconds())
+		confirmed := eventLatency.WithLabelValues(c.app, "confirmed")
+		done := m.Confirmed
+		m.Confirmed = func() {
+			confirmed.Observe(time.Since(at).Seconds())
+			if done != nil {
+				done()
+			}
+		}
+	}
 	return c.Publisher.Publish(ctx, m)
 }
 
