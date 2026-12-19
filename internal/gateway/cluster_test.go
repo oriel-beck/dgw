@@ -66,7 +66,7 @@ func (e *clusterEnv) worker(id string) (stop func()) {
 	cfg := WorkerConfig{ID: id, Capacity: 8, Store: e.db.Open(e.t), Redis: e.rdb, AMQPURL: rabbit.URL,
 		Namespace: e.ns, Isolation: IsolationVhost, Box: e.cfg.Box, Poll: 50 * time.Millisecond,
 		Heartbeat: 200 * time.Millisecond, SaveInterval: 100 * time.Millisecond, Logger: e.cfg.Logger,
-		Session: e.cfg.Bot.Session}
+		Session: e.cfg.Bot.Session, Shard: e.cfg.Bot.Shard}
 	return e.goRun("worker "+id, func(ctx context.Context) error { return RunWorker(ctx, cfg) })
 }
 

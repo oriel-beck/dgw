@@ -75,12 +75,16 @@ type worker struct {
 	// cancel (a planned stop saves them first).
 	runCtx context.Context
 
-	mu       sync.Mutex
-	bots     map[uint64]*workerBot
-	shards   map[shardKey]*workerShard
-	failed   map[shardKey]time.Time // backoff after a refused shard
-	stopping bool
-	wg       sync.WaitGroup
+	mu     sync.Mutex
+	bots   map[uint64]*workerBot
+	shards map[shardKey]*workerShard
+	failed map[shardKey]time.Time // backoff after a refused shard
+	// splitting are a split's successors that control has not assigned
+	// here yet: reconcile leaves them running. The time is when the split
+	// finished (zero while it runs).
+	splitting map[shardKey]time.Time
+	stopping  bool
+	wg        sync.WaitGroup
 }
 
 type workerBot struct {
@@ -107,9 +111,23 @@ type workerShard struct {
 	stop  context.CancelFunc
 	done  chan struct{}
 	// why it stops: planned (save and release), lost (another worker has
-	// it: neither), ended (the bot left: forget the session).
-	planned, lost, ended bool
+	// it: neither), ended (the bot left: forget the session), replaced (a
+	// split's successors took over: forget the session, keep the guilds).
+	planned, lost, ended, replaced bool
+	// successor: a split's successor that has not taken over yet. Nothing
+	// of it is saved; if it ends so, the old shard carries on.
+	successor bool
 }
+
+// visible reports whether the shard counts as running: not stopping, not
+// replaced and not a successor waiting to take over. Called with w.mu held.
+func (ws *workerShard) visible() bool {
+	return !ws.planned && !ws.lost && !ws.ended && !ws.replaced && !ws.successor
+}
+
+// splitWindow is how long a split's successors keep running here
+// unassigned, waiting for control to assign them.
+const splitWindow = 2 * time.Minute
 
 // RunWorker runs a gateway worker until ctx ends, then stops its shards
 // as a planned move (wait for confirms, save, release the leases) so other
@@ -147,7 +165,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	runCtx, stopAll := context.WithCancel(context.Background())
 	defer stopAll()
 	w := &worker{cfg: cfg, cl: cl, log: log, runCtx: runCtx, bots: map[uint64]*workerBot{},
-		shards: map[shardKey]*workerShard{}, failed: map[shardKey]time.Time{}}
+		shards: map[shardKey]*workerShard{}, failed: map[shardKey]time.Time{}, splitting: map[shardKey]time.Time{}}
 	w.bus = cluster.NewBus(cluster.BusConfig{URL: cfg.AMQPURL, Namespace: cfg.Namespace, ID: cfg.ID,
 		Handler: w.handle, Logger: log})
 	busDone := make(chan struct{})
@@ -243,9 +261,18 @@ func (w *worker) reconcile(ctx context.Context) {
 		if _, ok := w.shards[k]; !ok && now.After(w.failed[k]) {
 			start = append(start, k)
 		}
+		if done, ok := w.splitting[k]; ok && !done.IsZero() {
+			delete(w.splitting, k) // assigned here now
+		}
 	}
 	for k, ws := range w.shards {
-		if !want[k] && !ws.planned && !ws.lost && !ws.ended {
+		if done, ok := w.splitting[k]; ok {
+			if done.IsZero() || now.Sub(done) < splitWindow {
+				continue // control assigns it here shortly
+			}
+			delete(w.splitting, k)
+		}
+		if !want[k] && ws.visible() {
 			w.log.Info("shard assigned elsewhere: handing it over", "shard", k.String())
 			ws.planned = true
 			ws.stop()
@@ -313,7 +340,9 @@ func (w *worker) start(ctx context.Context, k shardKey) {
 			fail(err)
 			return
 		}
-		b.redis.SetShardCount(k.count)
+		w.mu.Lock()
+		b.redis.SetShardCounts(w.countsLocked(k.app, k.count)...)
+		w.mu.Unlock()
 	}
 	if b.memory != nil {
 		b.memory.SetShardWriter(k.id, k.count, epoch)
@@ -337,10 +366,23 @@ func (w *worker) start(ctx context.Context, k shardKey) {
 
 	sctx, stop := context.WithCancel(w.runCtx)
 	ws := &workerShard{key: k, bot: b, lease: lease, stop: stop, done: make(chan struct{})}
+	scfg := w.shardConfig(b, k, lease, info, log)
+	scfg.Saved = saved
+	ws.sh = shard.New(scfg)
+	w.mu.Lock()
+	w.shards[k] = ws
+	w.wg.Add(1)
+	w.mu.Unlock()
+	log.Info("shard started", "lease_epoch", epoch, "resuming", saved != nil)
+	go w.run(ws, sctx, log)
+}
+
+// shardConfig is the config of shard k, run under lease.
+func (w *worker) shardConfig(b *workerBot, k shardKey, lease *cluster.Lease, info cluster.BotInfo, log *slog.Logger) shard.Config {
 	scfg := shard.Config{
 		ID: k.id, Count: k.count, Token: b.token, GatewayURL: info.GatewayURL, Intents: info.Intents,
 		Names: b.endpoint.Names, Publisher: countingPublisher{b.pub, strconv.FormatUint(k.app, 10)},
-		WaitIdentify: w.permit(k), Saved: saved, NextEpoch: w.cfg.Store.NextEpoch, QueueBytes: w.cfg.QueueBytes,
+		WaitIdentify: w.permit(k), NextEpoch: w.cfg.Store.NextEpoch, QueueBytes: w.cfg.QueueBytes,
 		SaveNew: func(ctx context.Context, s store.ShardState) error {
 			if !lease.Valid() {
 				return errors.New("the shard's lease is not valid")
@@ -358,13 +400,29 @@ func (w *worker) start(ctx context.Context, k shardKey) {
 	if w.cfg.Shard != nil {
 		w.cfg.Shard(&scfg)
 	}
-	ws.sh = shard.New(scfg)
-	w.mu.Lock()
-	w.shards[k] = ws
-	w.wg.Add(1)
-	w.mu.Unlock()
-	log.Info("shard started", "lease_epoch", epoch, "resuming", saved != nil)
-	go w.run(ws, sctx, log)
+	return scfg
+}
+
+// countsLocked returns the shard counts of bot app's shards here, plus
+// extra: the counts the guild cache checks fences under.
+func (w *worker) countsLocked(app uint64, extra ...int) []int {
+	seen := map[int]bool{}
+	var out []int
+	add := func(c int) {
+		if c > 0 && !seen[c] {
+			seen[c] = true
+			out = append(out, c)
+		}
+	}
+	for k, ws := range w.shards {
+		if k.app == app && !ws.successor {
+			add(k.count)
+		}
+	}
+	for _, c := range extra {
+		add(c)
+	}
+	return out
 }
 
 // run runs a shard and cleans up after it.
@@ -374,13 +432,27 @@ func (w *worker) run(ws *workerShard, ctx context.Context, log *slog.Logger) {
 	err := ws.sh.Run(ctx)
 	k, b := ws.key, ws.bot
 	w.mu.Lock()
-	planned, lost, ended := ws.planned, ws.lost, ws.ended
+	planned, lost, ended, replaced, successor := ws.planned, ws.lost, ws.ended, ws.replaced, ws.successor
 	w.mu.Unlock()
 	bg := context.Background()
 
 	switch {
+	case successor:
+		// The split did not happen: the old shard carries on with the
+		// guilds. Nothing of this one was saved.
+		if err != nil && ctx.Err() == nil {
+			log.Info("split successor stopped before taking over", "err", err)
+		}
 	case lost:
 		log.Warn("shard stopped: another worker took its lease")
+	case replaced:
+		// Its successors took over and were saved; its session is done.
+		if ws.lease.Valid() {
+			if err := b.st.DeleteShard(bg, k.id, k.count); err != nil {
+				log.Warn("could not delete the replaced session; control deletes it at its next start", "err", err)
+			}
+		}
+		log.Info("replaced shard closed")
 	case ended:
 		if err := b.st.DeleteShard(bg, k.id, k.count); err != nil {
 			log.Warn("could not forget the ended session", "err", err)
@@ -421,7 +493,12 @@ func (w *worker) run(ws *workerShard, ctx context.Context, log *slog.Logger) {
 		w.mu.Unlock()
 	}
 	if b.memory != nil {
-		b.memory.ForgetShard(k.id, k.count)
+		if successor || replaced {
+			// The guilds stay: the old shard, or its successors, have them.
+			b.memory.DropShardWriter(k.id, k.count)
+		} else {
+			b.memory.ForgetShard(k.id, k.count)
+		}
 	}
 	if !lost {
 		rctx, cancel := context.WithTimeout(bg, 5*time.Second)
@@ -429,7 +506,15 @@ func (w *worker) run(ws *workerShard, ctx context.Context, log *slog.Logger) {
 		cancel()
 	}
 	w.mu.Lock()
-	delete(w.shards, k)
+	if w.shards[k] == ws {
+		delete(w.shards, k)
+	}
+	if successor {
+		delete(w.splitting, k)
+	}
+	if b.redis != nil {
+		b.redis.SetShardCounts(w.countsLocked(k.app)...)
+	}
 	b.mu.Lock()
 	delete(b.saved, k.id)
 	b.mu.Unlock()
@@ -469,7 +554,8 @@ func (w *worker) save(ctx context.Context) {
 	w.mu.Lock()
 	byBot := map[*workerBot][]*workerShard{}
 	for _, ws := range w.shards {
-		if !ws.lost && ws.lease.Valid() {
+		// A successor is saved by its split; a replaced shard never again.
+		if !ws.lost && !ws.successor && !ws.replaced && ws.lease.Valid() {
 			byBot[ws.bot] = append(byBot[ws.bot], ws)
 		}
 	}
@@ -615,12 +701,13 @@ func (w *worker) onChunk(b *workerBot, shardID int) func(json.RawMessage) bool {
 	}
 }
 
-// find returns the running shard id of bot app (of any count).
-func (w *worker) find(app uint64, id int) *workerShard {
+// find returns the running shard id of count of bot app (count 0: of
+// any count).
+func (w *worker) find(app uint64, id, count int) *workerShard {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for k, ws := range w.shards {
-		if k.app == app && k.id == id && !ws.planned && !ws.lost && !ws.ended {
+		if k.app == app && k.id == id && (count == 0 || k.count == count) && ws.visible() {
 			return ws
 		}
 	}
@@ -638,9 +725,15 @@ func (w *worker) handle(ctx context.Context, typ string, body json.RawMessage) (
 		out := cluster.ShardsReply{Shards: map[int]cluster.ShardInfo{}}
 		w.mu.Lock()
 		for k, ws := range w.shards {
-			if k.app == r.App && !ws.planned && !ws.lost && !ws.ended {
+			if k.app == r.App && ws.visible() {
+				// A resumed session counts its servers from its next
+				// login only; the cache knows them.
+				guilds := ws.sh.Guilds()
+				if ws.bot.memory != nil {
+					guilds = max(guilds, ws.bot.memory.ShardGuilds(k.id, k.count))
+				}
 				out.Shards[k.id] = cluster.ShardInfo{Count: k.count, Intents: ws.sh.Intents(),
-					Connected: ws.sh.Connected(), Guilds: ws.sh.Guilds()}
+					Connected: ws.sh.Connected(), Guilds: guilds}
 			}
 		}
 		w.mu.Unlock()
@@ -650,7 +743,7 @@ func (w *worker) handle(ctx context.Context, typ string, body json.RawMessage) (
 		if err := json.Unmarshal(body, &r); err != nil {
 			return nil, err
 		}
-		ws := w.find(r.App, r.Shard)
+		ws := w.find(r.App, r.Shard, r.Count)
 		if ws == nil {
 			return nil, fmt.Errorf("shard %d of bot %d is not on worker %s", r.Shard, r.App, w.cfg.ID)
 		}
@@ -660,11 +753,17 @@ func (w *worker) handle(ctx context.Context, typ string, body json.RawMessage) (
 		if err := json.Unmarshal(body, &r); err != nil {
 			return nil, err
 		}
-		ws := w.find(r.App, r.Shard)
+		ws := w.find(r.App, r.Shard, r.Count)
 		if ws == nil {
 			return nil, fmt.Errorf("shard %d of bot %d is not on worker %s", r.Shard, r.App, w.cfg.ID)
 		}
 		return nil, ws.sh.Send(ctx, r.Op, r.D)
+	case cluster.TypeSplit:
+		var r cluster.ShardRequest
+		if err := json.Unmarshal(body, &r); err != nil {
+			return nil, err
+		}
+		return nil, w.split(r)
 	case cluster.TypeEnd:
 		var r cluster.AppRequest
 		if err := json.Unmarshal(body, &r); err != nil {

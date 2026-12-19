@@ -76,16 +76,18 @@ func TestWorkersAndAssignments(t *testing.T) {
 		t.Fatalf("after delete: %+v", ws)
 	}
 
-	_ = st.SaveAssignments(ctx, 7, 2, map[int]string{0: "w1", 1: "w2"})
-	_ = st.SaveAssignments(ctx, 9, 1, map[int]string{0: "w2"})
-	_ = st.SaveAssignments(ctx, 7, 4, map[int]string{3: "w3"}) // replaces app 7's
+	_ = st.SaveAssignments(ctx, 7, map[store.ShardKey]string{{0, 2}: "w1", {1, 2}: "w2"})
+	_ = st.SaveAssignments(ctx, 9, map[store.ShardKey]string{{0, 1}: "w2"})
+	// Replaces app 7's; two counts while it doubles.
+	_ = st.SaveAssignments(ctx, 7, map[store.ShardKey]string{{1, 2}: "w1", {0, 4}: "w3", {2, 4}: "w3"})
 	as, err := st.Assignments(ctx)
-	want := []store.Assignment{{App: 7, Count: 4, Shard: 3, Worker: "w3"}, {App: 9, Count: 1, Shard: 0, Worker: "w2"}}
-	if err != nil || len(as) != 2 || as[0] != want[0] || as[1] != want[1] {
+	want := []store.Assignment{{App: 7, Count: 2, Shard: 1, Worker: "w1"}, {App: 7, Count: 4, Shard: 0, Worker: "w3"},
+		{App: 7, Count: 4, Shard: 2, Worker: "w3"}, {App: 9, Count: 1, Shard: 0, Worker: "w2"}}
+	if err != nil || len(as) != 4 || as[0] != want[0] || as[1] != want[1] || as[2] != want[2] || as[3] != want[3] {
 		t.Fatalf("assignments: %+v %v", as, err)
 	}
 	_ = st.DeleteAssignments(ctx, 9)
-	if as, _ := st.Assignments(ctx); len(as) != 1 {
+	if as, _ := st.Assignments(ctx); len(as) != 3 {
 		t.Fatalf("after delete: %+v", as)
 	}
 

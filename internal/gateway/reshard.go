@@ -12,6 +12,9 @@ import (
 	"sync"
 	"time"
 
+	amqp "github.com/rabbitmq/amqp091-go"
+
+	"github.com/oriel-beck/dgw/internal/broker"
 	"github.com/oriel-beck/dgw/internal/cache"
 	"github.com/oriel-beck/dgw/internal/discord"
 	"github.com/oriel-beck/dgw/internal/session"
@@ -57,6 +60,18 @@ type ShardsChanged struct {
 	From   int    `json:"from"`
 	To     int    `json:"to"`
 	Reason string `json:"reason,omitempty"`
+}
+
+// announceShards publishes shards.changed on the bot's status exchange.
+func announceShards(ctx context.Context, pub *broker.Publisher, names broker.Names, c ShardsChanged, log *slog.Logger) {
+	body, _ := json.Marshal(map[string]any{"v": shard.ProtocolVersion, "type": "shards.changed",
+		"at": time.Now().UnixMilli(), "data": c})
+	err := pub.Publish(ctx, broker.Message{Exchange: names.Status(), RoutingKey: "shards.changed",
+		Publishing: amqp.Publishing{ContentType: "application/json", DeliveryMode: amqp.Persistent,
+			Type: "shards.changed", Timestamp: time.Now(), Body: body}})
+	if err != nil {
+		log.Warn("shards.changed not announced", "err", err)
+	}
 }
 
 func (r *resharder) tell(ctx context.Context, c ShardsChanged) {

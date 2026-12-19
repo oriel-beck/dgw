@@ -13,6 +13,10 @@ const (
 	TypeSend = "send" // SendRequest -> nothing
 	// TypeEnd closes a bot's sessions for good (code 1000): it left.
 	TypeEnd = "end" // AppRequest -> nothing
+	// TypeSplit replaces a shard of N with shards p and p+N of 2N on the
+	// same worker, without a gap (the shard count doubles). It answers
+	// once the successors publish and are saved.
+	TypeSplit = "split" // ShardRequest -> nothing
 )
 
 // Calls and notifications from a worker to control (key ControlKey).
@@ -41,15 +45,24 @@ type ShardInfo struct {
 	Guilds    int    `json:"guilds"`
 }
 
-// ShardsReply lists the worker's shards of a bot, by shard ID.
+// ShardsReply lists the worker's shards of a bot, by shard ID. A split's
+// successors are left out until they take over, and the old shard after.
 type ShardsReply struct {
 	Shards map[int]ShardInfo `json:"shards"`
+}
+
+// ShardRequest names one shard of a bot: shard Shard of Count.
+type ShardRequest struct {
+	App   uint64 `json:"app"`
+	Shard int    `json:"shard"`
+	Count int    `json:"count"`
 }
 
 // HandoverRequest moves a shard to a session with Intents.
 type HandoverRequest struct {
 	App     uint64 `json:"app"`
 	Shard   int    `json:"shard"`
+	Count   int    `json:"count"`
 	Intents uint64 `json:"intents"`
 }
 
@@ -58,6 +71,7 @@ type HandoverRequest struct {
 type SendRequest struct {
 	App   uint64          `json:"app"`
 	Shard int             `json:"shard"`
+	Count int             `json:"count"`
 	Op    int             `json:"op"`
 	D     json.RawMessage `json:"d"`
 }

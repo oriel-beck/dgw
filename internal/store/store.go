@@ -127,8 +127,9 @@ type Cluster interface {
 	Workers(ctx context.Context) ([]Worker, error)
 
 	// SaveAssignments replaces the application's shard assignments: shard
-	// ID -> worker ID, for shard count count.
-	SaveAssignments(ctx context.Context, app uint64, count int, owners map[int]string) error
+	// -> worker ID. While the shard count doubles, shards of both counts
+	// are assigned.
+	SaveAssignments(ctx context.Context, app uint64, owners map[ShardKey]string) error
 	// DeleteAssignments removes every assignment of the application.
 	DeleteAssignments(ctx context.Context, app uint64) error
 	// Assignments returns every assignment.
@@ -154,6 +155,9 @@ type Worker struct {
 	// Age is the time since the worker last reported.
 	Age time.Duration
 }
+
+// ShardKey names one shard of a shard count.
+type ShardKey struct{ Shard, Count int }
 
 // Assignment says which worker runs a shard.
 type Assignment struct {

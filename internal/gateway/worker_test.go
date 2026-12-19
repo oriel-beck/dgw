@@ -145,7 +145,11 @@ func (e *workersEnv) worker(id string, tweak func(*WorkerConfig)) (stop func()) 
 
 func (e *workersEnv) assign(owners map[int]string) {
 	e.t.Helper()
-	if err := e.st.SaveAssignments(context.Background(), e.app, 2, owners); err != nil {
+	keyed := map[store.ShardKey]string{}
+	for id, w := range owners {
+		keyed[store.ShardKey{Shard: id, Count: 2}] = w
+	}
+	if err := e.st.SaveAssignments(context.Background(), e.app, keyed); err != nil {
 		e.t.Fatal(err)
 	}
 }

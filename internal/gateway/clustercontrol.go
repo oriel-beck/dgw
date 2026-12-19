@@ -144,6 +144,8 @@ type clusterControl struct {
 
 	mu   sync.Mutex
 	bots map[uint64]*controlBot
+	// assignMu orders assign rounds and the assignment changes of splits.
+	assignMu sync.Mutex
 
 	dbUpSince time.Time
 	roomWarn  time.Time
@@ -152,7 +154,6 @@ type clusterControl struct {
 // controlBot is one bot's control side.
 type controlBot struct {
 	app      uint64
-	count    int
 	ctl      *control.Server
 	limiter  *IdentifyLimiter
 	budget   *loginBudget
@@ -258,24 +259,26 @@ func (cc *clusterControl) runBot(ctx context.Context, cfg Config) error {
 	} else if ok {
 		_ = json.Unmarshal(raw, &info)
 	}
-	count := cfg.Shards
-	if count <= 0 {
-		count = info.Shards
+	// The shard layout: the saved sessions', as in standalone mode, so a
+	// doubling a control failover interrupted carries on.
+	saved, err := st.LoadShards(ctx)
+	if err != nil {
+		return err
 	}
-	if count <= 0 {
-		states, err := st.LoadShards(ctx)
-		if err != nil {
-			return err
+	recommended := info.Shards
+	if recommended <= 0 {
+		recommended = max(1, gb.Shards)
+	}
+	slots, stale := planLayout(recommended, cfg.Shards, saved, log)
+	for _, s := range stale {
+		// Replaced by a split whose worker did not delete it.
+		if err := st.DeleteShard(ctx, s.ShardID, s.ShardCount); err != nil {
+			return fmt.Errorf("delete a replaced session: %w", err)
 		}
-		for _, s := range states {
-			count = max(count, s.ShardCount)
-		}
 	}
-	if count <= 0 {
-		count = max(1, gb.Shards)
-	}
-	if cfg.AutoReshard {
-		log.Warn("AUTO_RESHARD is not supported in cluster mode yet; the shard count stays", "shards", count)
+	layout := map[int]int{}
+	for _, s := range slots {
+		layout[s.id] = s.count
 	}
 
 	names := broker.Names{Namespace: cfg.Namespace}
@@ -289,7 +292,7 @@ func (cc *clusterControl) runBot(ctx context.Context, cfg Config) error {
 	budget.set(gb.SessionStartLimit)
 	limiter := NewIdentifyLimiter(gb.SessionStartLimit.MaxConcurrency, cfg.IdentifyInterval)
 	limiter.HoldUntil(lastLogin(ctx, st))
-	fleet := &remoteFleet{cc: cc, app: appID, count: count, log: log}
+	fleet := &remoteFleet{cc: cc, app: appID, layout: layout, log: log}
 
 	ccfg := control.Config{AMQPURL: cfg.AMQPURL, Names: names, Bot: bot, Store: st, Intents: cfg.Intents,
 		Allowed: cfg.AllowedIntents, Policy: cfg.IntentPolicy, Fleet: fleet, Commands: fleet,
@@ -319,14 +322,24 @@ func (cc *clusterControl) runBot(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	cb := &controlBot{app: appID, count: count, ctl: ctl, limiter: limiter, budget: budget, fleet: fleet,
+	cb := &controlBot{app: appID, ctl: ctl, limiter: limiter, budget: budget, fleet: fleet,
 		rejected: make(chan struct{}), permits: map[string]func(){}}
-	saveInfo := func(intents uint64) error {
-		raw, _ := json.Marshal(cluster.BotInfo{GatewayURL: gb.URL, Shards: count, Intents: intents})
-		return st.SaveValue(ctx, cluster.KeyBotInfo, raw)
-	}
+	var infoMu sync.Mutex
 	intents := ctl.Desired()
-	if err := saveInfo(intents); err != nil {
+	// saveInfo saves BotInfo; Shards is the lowest count (while the count
+	// doubles, the one being left).
+	saveInfo := func(ctx context.Context, d uint64) error {
+		infoMu.Lock()
+		defer infoMu.Unlock()
+		lowest, _ := fleet.counts()
+		raw, _ := json.Marshal(cluster.BotInfo{GatewayURL: gb.URL, Shards: lowest, Intents: d})
+		if err := st.SaveValue(ctx, cluster.KeyBotInfo, raw); err != nil {
+			return err
+		}
+		intents = d
+		return nil
+	}
+	if err := saveInfo(ctx, intents); err != nil {
 		return err
 	}
 	cc.mu.Lock()
@@ -339,7 +352,7 @@ func (cc *clusterControl) runBot(ctx context.Context, cfg Config) error {
 		}
 		cc.mu.Unlock()
 	}()
-	log.Info("bot ready in the cluster", "shards", count, "intents", intents)
+	log.Info("bot ready in the cluster", "shards", len(layout), "intents", intents)
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -350,6 +363,46 @@ func (cc *clusterControl) runBot(ctx context.Context, cfg Config) error {
 	}()
 	defer func() { cancel(); <-ctlDone }()
 	go fleet.refresh(runCtx)
+
+	// shards.changed goes out on the bot's status exchange.
+	statusPub := broker.NewPublisher(broker.PublisherConfig{URL: bot.URL, Names: bot.Names, Logger: log})
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = statusPub.Close(cctx)
+	}()
+	if cfg.ReshardCheck <= 0 {
+		cfg.ReshardCheck = time.Minute
+	}
+	if cfg.ReshardWarn <= 0 {
+		cfg.ReshardWarn = DefaultReshardWarn
+	}
+	rsh := &clusterResharder{cc: cc, fleet: fleet, store: st, log: log, auto: cfg.AutoReshard, warnAt: cfg.ReshardWarn,
+		slots: 3 * max(gb.SessionStartLimit.MaxConcurrency, 1),
+		limit: func(ctx context.Context) (discord.SessionStartLimit, error) {
+			gb, err := api.GatewayBot(ctx)
+			if err != nil {
+				return discord.SessionStartLimit{}, err
+			}
+			budget.set(gb.SessionStartLimit)
+			return gb.SessionStartLimit, nil
+		},
+		announce: func(ctx context.Context, c ShardsChanged) { announceShards(ctx, statusPub, bot.Names, c, log) },
+		saved: func(ctx context.Context) error {
+			infoMu.Lock()
+			d := intents
+			infoMu.Unlock()
+			return saveInfo(ctx, d)
+		}}
+	if cfg.Shards > 0 {
+		rsh.disabled = "SHARDS is set: raise it and restart (with a gap) to change the count"
+	}
+	reshardDone := make(chan struct{})
+	go func() {
+		defer close(reshardDone)
+		rsh.loop(runCtx, cfg.ReshardCheck)
+	}()
+	defer func() { cancel(); <-reshardDone }()
 
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
@@ -368,10 +421,11 @@ func (cc *clusterControl) runBot(ctx context.Context, cfg Config) error {
 				return errTokenRejected
 			}
 		case <-t.C:
-			if d := ctl.DesiredNow(); d != 0 && d != intents {
-				if err := saveInfo(d); err == nil {
-					intents = d
-				}
+			infoMu.Lock()
+			cur := intents
+			infoMu.Unlock()
+			if d := ctl.DesiredNow(); d != 0 && d != cur {
+				_ = saveInfo(ctx, d)
 			}
 		}
 	}
@@ -501,8 +555,11 @@ func (cc *clusterControl) bot(app uint64) *controlBot {
 
 // assign gives every shard of every running bot a live worker, spreading
 // them evenly, and moves one shard per bot per round from the busiest
-// worker to the idlest while they differ by more than one.
+// worker to the idlest while they differ by more than one (not while the
+// bot's shard count doubles).
 func (cc *clusterControl) assign(ctx context.Context) {
+	cc.assignMu.Lock()
+	defer cc.assignMu.Unlock()
 	workers, err := cc.cl.Workers(ctx)
 	if err != nil {
 		cc.dbUpSince = time.Time{}
@@ -535,26 +592,40 @@ func (cc *clusterControl) assign(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	type botLayout struct {
+		keys     []store.ShardKey
+		doubling bool
+	}
 	cc.mu.Lock()
-	bots := map[uint64]int{}
+	bots := map[uint64]botLayout{}
 	for app, cb := range cc.bots {
-		bots[app] = cb.count
+		bots[app] = botLayout{cb.fleet.keys(), cb.fleet.isDoubling()}
 	}
 	cc.mu.Unlock()
+	inLayout := func(app uint64, k store.ShardKey) bool {
+		for _, x := range bots[app].keys {
+			if x == k {
+				return true
+			}
+		}
+		return false
+	}
 	load := map[string]int{}
-	owners := map[uint64]map[int]string{}
+	owners := map[uint64]map[store.ShardKey]string{}
+	saved := map[uint64]int{} // assignments stored per bot
 	for _, a := range as {
-		count, ok := bots[a.App]
-		if ok && a.Count != count {
-			continue // an old shard count: dropped below
+		saved[a.App]++
+		k := store.ShardKey{Shard: a.Shard, Count: a.Count}
+		if _, ok := bots[a.App]; ok && !inLayout(a.App, k) {
+			continue // not in the layout (an old count): dropped below
 		}
 		if _, live := capacity[a.Worker]; !live {
 			continue
 		}
 		if owners[a.App] == nil {
-			owners[a.App] = map[int]string{}
+			owners[a.App] = map[store.ShardKey]string{}
 		}
-		owners[a.App][a.Shard] = a.Worker
+		owners[a.App][k] = a.Worker
 		load[a.Worker]++
 	}
 	total := 0
@@ -564,22 +635,22 @@ func (cc *clusterControl) assign(ctx context.Context) {
 	}
 	sort.Slice(apps, func(i, j int) bool { return apps[i] < apps[j] })
 	for _, app := range apps {
-		count := bots[app]
-		total += count
+		bl := bots[app]
+		total += len(bl.keys)
 		if len(ids) == 0 {
 			continue
 		}
 		own := owners[app]
 		if own == nil {
-			own = map[int]string{}
+			own = map[store.ShardKey]string{}
 		}
 		changed := false
-		for s := 0; s < count; s++ {
-			if _, ok := own[s]; ok {
+		for _, k := range bl.keys {
+			if _, ok := own[k]; ok {
 				continue
 			}
 			w := pickWorker(ids, load, capacity, "")
-			own[s] = w
+			own[k] = w
 			load[w]++
 			changed = true
 		}
@@ -593,10 +664,10 @@ func (cc *clusterControl) assign(ctx context.Context) {
 				idlest = id
 			}
 		}
-		if busiest != idlest && load[busiest]-load[idlest] > 1 && load[idlest] < capacity[idlest] {
-			for s := 0; s < count; s++ {
-				if own[s] == busiest {
-					own[s] = idlest
+		if !bl.doubling && busiest != idlest && load[busiest]-load[idlest] > 1 && load[idlest] < capacity[idlest] {
+			for _, k := range bl.keys {
+				if own[k] == busiest {
+					own[k] = idlest
 					load[busiest]--
 					load[idlest]++
 					changed = true
@@ -604,8 +675,8 @@ func (cc *clusterControl) assign(ctx context.Context) {
 				}
 			}
 		}
-		if changed || len(own) != countAssigned(as, app, count) {
-			if err := cc.cl.SaveAssignments(ctx, app, count, own); err != nil {
+		if changed || len(own) != saved[app] {
+			if err := cc.cl.SaveAssignments(ctx, app, own); err != nil {
 				cc.log.Warn("saving shard assignments failed", "app", app, "err", err)
 			}
 		}
@@ -617,17 +688,26 @@ func (cc *clusterControl) assign(ctx context.Context) {
 	}
 }
 
-func countAssigned(as []store.Assignment, app uint64, count int) int {
-	n := 0
+// splitAssigned replaces shard old with its successors in app's
+// assignments, on worker (where they run now), and in the layout.
+func (cc *clusterControl) splitAssigned(ctx context.Context, f *remoteFleet, old store.ShardKey, worker string) error {
+	cc.assignMu.Lock()
+	defer cc.assignMu.Unlock()
+	f.split(old)
+	as, err := cc.cl.Assignments(ctx)
+	if err != nil {
+		return err
+	}
+	own := map[store.ShardKey]string{}
 	for _, a := range as {
-		if a.App == app {
-			if a.Count != count {
-				return -1 // replace an old count's
-			}
-			n++
+		if a.App == f.app {
+			own[store.ShardKey{Shard: a.Shard, Count: a.Count}] = a.Worker
 		}
 	}
-	return n
+	delete(own, old)
+	own[store.ShardKey{Shard: old.Shard, Count: 2 * old.Count}] = worker
+	own[store.ShardKey{Shard: old.Shard + old.Count, Count: 2 * old.Count}] = worker
+	return cc.cl.SaveAssignments(ctx, f.app, own)
 }
 
 // pickWorker returns the least loaded worker with room (or, if none has
@@ -652,16 +732,74 @@ func pickWorker(ids []string, load, capacity map[string]int, not string) string 
 }
 
 // remoteFleet is a bot's shards on the workers, as control's Fleet and
-// Commander.
+// Commander. Its layout maps each shard ID to its count: one count, or
+// two while the count doubles (shard p of N, or p and p+N of 2N).
 type remoteFleet struct {
-	cc    *clusterControl
-	app   uint64
-	count int
-	log   *slog.Logger
+	cc  *clusterControl
+	app uint64
+	log *slog.Logger
+	// reshape is held shared by intent handovers and exclusively while the
+	// shard count doubles.
+	reshape sync.RWMutex
 
-	mu     sync.Mutex
-	shards map[int]cluster.ShardInfo
-	owner  map[int]string
+	mu       sync.Mutex
+	layout   map[int]int
+	doubling bool
+	shards   map[int]cluster.ShardInfo
+	owner    map[int]string
+}
+
+// keys returns the layout's shards in ID order.
+func (f *remoteFleet) keys() []store.ShardKey {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]store.ShardKey, 0, len(f.layout))
+	for id, n := range f.layout {
+		out = append(out, store.ShardKey{Shard: id, Count: n})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Shard < out[j].Shard })
+	return out
+}
+
+// counts returns the layout's lowest and highest shard count.
+func (f *remoteFleet) counts() (lowest, highest int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, n := range f.layout {
+		if lowest == 0 || n < lowest {
+			lowest = n
+		}
+		highest = max(highest, n)
+	}
+	return lowest, highest
+}
+
+func (f *remoteFleet) countOf(id int) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.layout[id]
+}
+
+func (f *remoteFleet) isDoubling() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.doubling
+}
+
+func (f *remoteFleet) setDoubling(on bool) {
+	f.mu.Lock()
+	f.doubling = on
+	f.mu.Unlock()
+}
+
+// split puts shard old's successors in its place in the layout.
+func (f *remoteFleet) split(old store.ShardKey) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.layout[old.Shard] == old.Count {
+		f.layout[old.Shard] = 2 * old.Count
+		f.layout[old.Shard+old.Count] = 2 * old.Count
+	}
 }
 
 // refresh keeps the shards' state current for ShardsReady.
@@ -676,7 +814,8 @@ func (f *remoteFleet) refresh(ctx context.Context) {
 	}
 }
 
-// query asks the workers holding the bot's shard leases about them.
+// query asks the workers holding the bot's shard leases about the
+// layout's shards.
 func (f *remoteFleet) query(ctx context.Context) map[int]cluster.ShardInfo {
 	qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -694,7 +833,7 @@ func (f *remoteFleet) query(ctx context.Context) map[int]cluster.ShardInfo {
 			}
 			mu.Lock()
 			for id, s := range rep.Shards {
-				if s.Count == f.count {
+				if s.Count == f.countOf(id) {
 					shards[id], owner[id] = s, w
 				}
 			}
@@ -708,16 +847,23 @@ func (f *remoteFleet) query(ctx context.Context) map[int]cluster.ShardInfo {
 	return shards
 }
 
+// last returns what the last query found.
+func (f *remoteFleet) last() map[int]cluster.ShardInfo {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.shards
+}
+
 func (f *remoteFleet) ready() (int, int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	n := 0
-	for _, s := range f.shards {
-		if s.Connected {
+	for id, s := range f.shards {
+		if s.Connected && s.Count == f.layout[id] {
 			n++
 		}
 	}
-	return n, f.count
+	return n, len(f.layout)
 }
 
 // ShardIntents implements control.Fleet.
@@ -747,24 +893,37 @@ func (f *remoteFleet) ownerOf(id int) (string, error) {
 
 // Handover implements control.Fleet.
 func (f *remoteFleet) Handover(ctx context.Context, id int, intents uint64) error {
+	if !f.reshape.TryRLock() {
+		return errReshaping
+	}
+	defer f.reshape.RUnlock()
 	w, err := f.ownerOf(id)
 	if err != nil {
 		return err
 	}
-	return f.cc.bus.Call(ctx, w, cluster.TypeHandover, cluster.HandoverRequest{App: f.app, Shard: id, Intents: intents}, nil)
+	return f.cc.bus.Call(ctx, w, cluster.TypeHandover,
+		cluster.HandoverRequest{App: f.app, Shard: id, Count: f.countOf(id), Intents: intents}, nil)
 }
 
 // ShardIDs implements control.Commander.
 func (f *remoteFleet) ShardIDs() []int {
-	ids := make([]int, f.count)
-	for i := range ids {
-		ids[i] = i
+	keys := f.keys()
+	ids := make([]int, len(keys))
+	for i, k := range keys {
+		ids[i] = k.Shard
 	}
 	return ids
 }
 
 // GuildShard implements control.Commander.
-func (f *remoteFleet) GuildShard(guild uint64) int { return int((guild >> 22) % uint64(f.count)) }
+func (f *remoteFleet) GuildShard(guild uint64) int {
+	for _, k := range f.keys() {
+		if int((guild>>22)%uint64(k.Count)) == k.Shard {
+			return k.Shard
+		}
+	}
+	return 0
+}
 
 // Send implements control.Commander.
 func (f *remoteFleet) Send(ctx context.Context, id, op int, d json.RawMessage) error {
@@ -774,5 +933,6 @@ func (f *remoteFleet) Send(ctx context.Context, id, op int, d json.RawMessage) e
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return f.cc.bus.Call(cctx, w, cluster.TypeSend, cluster.SendRequest{App: f.app, Shard: id, Op: op, D: d}, nil)
+	return f.cc.bus.Call(cctx, w, cluster.TypeSend,
+		cluster.SendRequest{App: f.app, Shard: id, Count: f.countOf(id), Op: op, D: d}, nil)
 }

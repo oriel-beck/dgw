@@ -119,7 +119,7 @@ func (s *Postgres) Workers(ctx context.Context) ([]Worker, error) {
 }
 
 // SaveAssignments implements Cluster.
-func (s *Postgres) SaveAssignments(ctx context.Context, app uint64, count int, owners map[int]string) error {
+func (s *Postgres) SaveAssignments(ctx context.Context, app uint64, owners map[ShardKey]string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("postgres: save assignments: %w", err)
@@ -129,9 +129,9 @@ func (s *Postgres) SaveAssignments(ctx context.Context, app uint64, count int, o
 		return fmt.Errorf("postgres: save assignments: %w", err)
 	}
 	var b pgx.Batch
-	for shard, w := range owners {
+	for k, w := range owners {
 		b.Queue(`INSERT INTO shard_assignments (app_id, shard_count, shard_id, worker) VALUES ($1, $2, $3, $4)`,
-			int64(app), count, shard, w)
+			int64(app), k.Count, k.Shard, w)
 	}
 	if err := tx.SendBatch(ctx, &b).Close(); err != nil {
 		return fmt.Errorf("postgres: save assignments: %w", err)

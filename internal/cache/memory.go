@@ -825,6 +825,20 @@ func (c *Memory) LoadShard(ctx context.Context, shard, count int) error {
 	return nil
 }
 
+// ShardGuilds returns how many guilds of shard shard (of count) the
+// cache holds.
+func (c *Memory) ShardGuilds(shard, count int) int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	n := 0
+	for id := range c.guilds {
+		if int((id>>22)%uint64(count)) == shard {
+			n++
+		}
+	}
+	return n
+}
+
 // ForgetShard drops shard shard's guilds (of count) from memory, saved or
 // not: the shard moved to another process. Flush first to keep changes.
 func (c *Memory) ForgetShard(shard, count int) {
