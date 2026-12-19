@@ -35,9 +35,12 @@ type Config struct {
 	// IntentPolicy is auto, approve or locked.
 	IntentPolicy string
 	Shards       int
-	// AutoReshard doubles the shard count when a shard passes 1,800
-	// servers (AUTO_RESHARD=true). Default false: dgw warns instead.
+	// AutoReshard doubles the shard count when a shard passes ReshardAt
+	// servers (AUTO_RESHARD, default true; false: dgw only warns).
 	AutoReshard bool
+	// ReshardAt is that server count (RESHARD_AT, default 1800, below
+	// Discord's 2,500 per shard).
+	ReshardAt int
 	// SQLitePath is the standalone store's file.
 	SQLitePath string
 	// QueueType is classic (default) or quorum, for service queues.
@@ -117,6 +120,7 @@ func (c Config) LogValue() slog.Value {
 		slog.String("intent_policy", c.IntentPolicy),
 		slog.Int("shards", c.Shards),
 		slog.Bool("auto_reshard", c.AutoReshard),
+		slog.Int("reshard_at", c.ReshardAt),
 		slog.String("sqlite_path", c.SQLitePath),
 		slog.String("queue_type", c.QueueType),
 		slog.Duration("service_ttl", c.ServiceTTL),
@@ -292,12 +296,16 @@ func LoadRole(role string, lookup func(string) (string, bool)) (Config, error) {
 		}
 		c.Shards = n
 	}
-	switch v := get("AUTO_RESHARD", "false"); v {
+	switch v := get("AUTO_RESHARD", "true"); v {
 	case "true":
 		c.AutoReshard = true
 	case "false":
 	default:
 		errs = append(errs, fmt.Errorf("AUTO_RESHARD %q: want true or false", v))
+	}
+	c.ReshardAt = int(positive("RESHARD_AT", 1800))
+	if c.ReshardAt >= 2500 {
+		errs = append(errs, fmt.Errorf("RESHARD_AT %d: must be below 2500, Discord's limit of servers per shard", c.ReshardAt))
 	}
 	if c.QueueType != "classic" && c.QueueType != "quorum" {
 		errs = append(errs, fmt.Errorf("QUEUE_TYPE %q: want classic or quorum", c.QueueType))

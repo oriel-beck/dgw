@@ -48,12 +48,15 @@ func TestMinimal(t *testing.T) {
 		c.Intents != 0 || c.AllowedIntents != 0 || c.IntentPolicy != "auto" || c.Shards != 0 || c.LogLevel != slog.LevelInfo || c.SQLitePath != "dgw.db" ||
 		c.QueueType != "classic" || c.ServiceTTL != 24*time.Hour ||
 		c.RESTListen != "127.0.0.1:8833" || c.RESTURL != "" || c.RESTGlobalPerSecond != 50 ||
-		c.RESTMaxBody != 100<<20 || c.RESTMaxTotalBody != 256<<20 || c.AutoReshard {
+		c.RESTMaxBody != 100<<20 || c.RESTMaxTotalBody != 256<<20 || !c.AutoReshard || c.ReshardAt != 1800 {
 		t.Fatalf("%+v", c)
 	}
-	c, err = Load(env(base(t, map[string]string{"AUTO_RESHARD": "true"})))
-	if err != nil || !c.AutoReshard {
-		t.Fatalf("AUTO_RESHARD=true: %v %v", c.AutoReshard, err)
+	c, err = Load(env(base(t, map[string]string{"AUTO_RESHARD": "false", "RESHARD_AT": "2000"})))
+	if err != nil || c.AutoReshard || c.ReshardAt != 2000 {
+		t.Fatalf("AUTO_RESHARD=false RESHARD_AT=2000: %v %v %v", c.AutoReshard, c.ReshardAt, err)
+	}
+	if _, err := Load(env(base(t, map[string]string{"RESHARD_AT": "2500"}))); err == nil || !strings.Contains(err.Error(), "RESHARD_AT") {
+		t.Fatalf("RESHARD_AT=2500: %v", err)
 	}
 }
 

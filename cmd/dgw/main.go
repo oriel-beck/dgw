@@ -7,7 +7,7 @@
 //	dgw join-info                 print the bootstrap address and password for instances
 //	dgw bot-key [--app ID]        print a joined bot's key, for its instances
 //	dgw intents status|approve    show or approve a pending intent change
-//	dgw shards status|double      show the shards, or double their count
+//	dgw shards status             show the shards and their server counts
 //	dgw health                    exit 0 if the running dgw is ready (container health checks)
 //	dgw version                   print the version
 package main
@@ -51,7 +51,6 @@ commands:
   intents approve [--yes] [--app ID] approve the waiting change (shows its cost first);
                                      --app picks the bot when the state file has several
   shards status [--app ID]           show the shards and their server counts
-  shards double [--yes] [--app ID]   double the shard count without a gap (shows its cost first)
   health                  exit 0 if the dgw on REST_LISTEN is ready
   version                 print the version
 
@@ -93,7 +92,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runJoinInfo(args[1:], stdout, stderr)
 	}
 	if len(args) > 0 && args[0] == "shards" {
-		return runShards(args[1:], stdin, stdout, stderr)
+		return runShards(args[1:], stdout, stderr)
 	}
 	if len(args) != 1 {
 		fmt.Fprint(stderr, usage)
@@ -188,7 +187,7 @@ func botsConfig(cfg config.Config, st store.Store, log *slog.Logger) (gateway.Bo
 		Bot: gateway.Config{
 			APIURL: cfg.APIURL, AMQPURL: cfg.AMQPURL, Namespace: cfg.Namespace,
 			Intents: cfg.Intents, AllowedIntents: cfg.AllowedIntents, IntentPolicy: cfg.IntentPolicy,
-			Shards: cfg.Shards, AutoReshard: cfg.AutoReshard, NoCache: cfg.Cache == "off",
+			Shards: cfg.Shards, AutoReshard: cfg.AutoReshard, ReshardWarn: cfg.ReshardAt, NoCache: cfg.Cache == "off",
 			Control:    func(c *control.Config) { c.QueueType, c.ServiceTTL = cfg.QueueType, cfg.ServiceTTL },
 			RESTListen: cfg.RESTListen, RESTURL: cfg.RESTURL,
 			RESTGlobalPerSecond: cfg.RESTGlobalPerSecond, RESTMaxBody: cfg.RESTMaxBody, RESTMaxTotalBody: cfg.RESTMaxTotalBody,

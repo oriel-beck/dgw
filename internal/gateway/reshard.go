@@ -22,8 +22,8 @@ import (
 // Growing the shard count (PLAN.md, "Growing the shard count").
 const (
 	// DefaultReshardWarn is the server count on one shard above which dgw
-	// warns, or doubles the shard count with AUTO_RESHARD. Discord allows
-	// 2,500.
+	// doubles the shard count (RESHARD_AT), or warns with
+	// AUTO_RESHARD=false. Discord allows 2,500.
 	DefaultReshardWarn = 1800
 	// reserveShare is the share of the daily logins always kept, as for
 	// intent changes.
@@ -32,20 +32,8 @@ const (
 	warnEvery = time.Hour
 )
 
-// Store keys.
-const (
-	// KeyDoubleRequest holds a DoubleRequest written by "dgw shards double".
-	KeyDoubleRequest = "shards.double"
-	// KeyShardInfo holds a ShardInfo, saved by the running dgw.
-	KeyShardInfo = "shards.info"
-)
-
-// DoubleRequest asks the running dgw to double the shard count from From.
-// It is ignored once the count is no longer From.
-type DoubleRequest struct {
-	From      int       `json:"from"`
-	Requested time.Time `json:"requested"`
-}
+// KeyShardInfo holds a ShardInfo, saved by the running dgw.
+const KeyShardInfo = "shards.info"
 
 // ShardInfo is what the running dgw last reported about its shards.
 type ShardInfo struct {
@@ -140,9 +128,9 @@ func planLayout(recommended, configured int, saved []store.ShardState, log *slog
 	return slots, stale
 }
 
-// resharder doubles the shard count: when an operator asks
-// ("dgw shards double"), when a shard passes the warning level with
-// AUTO_RESHARD, and to finish a doubling a restart interrupted.
+// resharder doubles the shard count when a shard passes RESHARD_AT
+// servers (unless AUTO_RESHARD=false), and to finish a doubling a restart
+// interrupted.
 type resharder struct {
 	fleet    *fleet
 	store    store.Store
@@ -268,14 +256,12 @@ func (r *resharder) check(ctx context.Context) string {
 	switch {
 	case lowest != highest:
 		why = fmt.Sprintf("finishing the doubling from %d to %d shards", lowest, highest)
-	case r.requested(ctx, lowest):
-		why = fmt.Sprintf("an operator asked to double from %d to %d shards", lowest, 2*lowest)
 	case most > r.warnAt && r.auto && r.disabled == "":
-		why = fmt.Sprintf("shard %d/%d holds %d servers, more than %d (AUTO_RESHARD)", busiest.ID(), busiest.Count(), most, r.warnAt)
+		why = fmt.Sprintf("shard %d/%d holds %d servers, more than %d (RESHARD_AT)", busiest.ID(), busiest.Count(), most, r.warnAt)
 	case most > r.warnAt:
 		if time.Since(r.lastWarn) >= warnEvery {
 			r.lastWarn = time.Now()
-			hint := "run 'dgw shards double' or set AUTO_RESHARD=true"
+			hint := "AUTO_RESHARD=false: set it to true, or raise SHARDS and restart"
 			if r.disabled != "" {
 				hint = r.disabled
 			}
@@ -295,16 +281,6 @@ func (r *resharder) check(ctx context.Context) string {
 	}
 	r.doubling = true
 	return why
-}
-
-// requested reports whether an operator asked to double from count.
-func (r *resharder) requested(ctx context.Context, count int) bool {
-	b, ok, err := r.store.LoadValue(ctx, KeyDoubleRequest)
-	if err != nil || !ok {
-		return false
-	}
-	var req DoubleRequest
-	return json.Unmarshal(b, &req) == nil && req.From == count
 }
 
 // double splits every shard of the lowest count, in batches. A shard that

@@ -48,10 +48,11 @@ type Config struct {
 	// doubling off: the count stays what the operator set.
 	Shards int
 	// AutoReshard doubles the shard count when a shard holds more than
-	// ReshardWarn servers (AUTO_RESHARD). Without it dgw warns, and doubles
-	// when an operator asks ("dgw shards double").
+	// ReshardWarn servers (AUTO_RESHARD, on by default in the settings).
+	// Without it dgw only warns.
 	AutoReshard bool
-	// ReshardWarn is that server count. Default DefaultReshardWarn (1800).
+	// ReshardWarn is that server count (RESHARD_AT). Default
+	// DefaultReshardWarn (1800).
 	ReshardWarn int
 	// ReshardCheck is how often the shards' server counts and doubling
 	// requests are checked. Default 1 minute.

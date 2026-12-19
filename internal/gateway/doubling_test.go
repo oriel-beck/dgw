@@ -196,11 +196,11 @@ func (d *doubling) connected() map[int]int {
 	return out
 }
 
-func requestDouble(t *testing.T, st store.Store, from int) {
-	t.Helper()
-	b, _ := json.Marshal(DoubleRequest{From: from, Requested: time.Now()})
-	if err := st.SaveValue(context.Background(), KeyDoubleRequest, b); err != nil {
-		t.Fatal(err)
+// join adds n servers on shard id of count, so that shard passes the
+// auto-reshard threshold.
+func (d *doubling) join(id, count, n int) {
+	for k := range n {
+		d.srv.AddGuild(fakediscord.Guild{ID: uint64(id+count*(100+k)) << 22})
 	}
 }
 
@@ -315,7 +315,7 @@ func TestDoublingUnderTraffic(t *testing.T) {
 				return 80 * time.Millisecond
 			}
 			return 0
-		}}, nil)
+		}}, func(c *Config) { c.AutoReshard, c.ReshardWarn = true, 4 })
 	st, stop := d.run()
 	waitFor(t, "4 shards", func() bool { return d.connected()[4] == 4 })
 
@@ -323,7 +323,7 @@ func TestDoublingUnderTraffic(t *testing.T) {
 	msgs := startMessages(d.srv, guilds, 200)
 	time.Sleep(500 * time.Millisecond)
 	started := time.Now()
-	requestDouble(t, st, 4)
+	d.join(0, 8, 1) // shard 0 of 4 holds 5 servers, more than 4
 	waitFor(t, "8 shards, the old ones closed", func() bool {
 		c := d.connected()
 		return c[8] == 8 && c[4] == 0
@@ -391,11 +391,11 @@ func testDoublingInterrupted(t *testing.T, db testutil.StoreDB) {
 	}
 	// One login bucket, 300 ms apart: the splits finish one by one.
 	d := newDoubling(t, "interrupt-"+db.Kind, fakediscord.Config{Shards: 4, IdentifyInterval: 300 * time.Millisecond, Guilds: fg},
-		func(c *Config) { c.IdentifyInterval = 300 * time.Millisecond })
+		func(c *Config) { c.IdentifyInterval, c.AutoReshard, c.ReshardWarn = 300*time.Millisecond, true, 2 })
 	d.db = db
 	st, stop := d.run()
 	waitFor(t, "4 shards", func() bool { return d.connected()[4] == 4 })
-	requestDouble(t, st, 4)
+	d.join(0, 8, 1) // shard 0 of 4 holds 3 servers, more than 2
 	waitFor(t, "the first split saved", func() bool { return rowCounts(t, st)[8] >= 2 })
 	stop()
 
@@ -430,11 +430,12 @@ func testDoublingInterrupted(t *testing.T, db testutil.StoreDB) {
 // stops trying; with SHARDS set it never doubles.
 func TestDoublingRefusedOrDisabled(t *testing.T) {
 	t.Run("refused", func(t *testing.T) {
-		d := newDoubling(t, "refused", fakediscord.Config{Shards: 2, MaxConcurrency: 2, IdentifyInterval: 10 * time.Millisecond}, nil)
+		d := newDoubling(t, "refused", fakediscord.Config{Shards: 2, MaxConcurrency: 2, IdentifyInterval: 10 * time.Millisecond},
+			func(c *Config) { c.AutoReshard, c.ReshardWarn = true, 1 })
 		st, _ := d.run()
 		waitFor(t, "2 shards", func() bool { return d.connected()[2] == 2 })
 		d.srv.FailNextIdentify(4010)
-		requestDouble(t, st, 2)
+		d.join(0, 4, 2)
 		var info ShardInfo
 		waitFor(t, "the doubling to stop", func() bool {
 			var ok bool
@@ -465,7 +466,6 @@ func TestDoublingRefusedOrDisabled(t *testing.T) {
 			func(c *Config) { c.Shards, c.AutoReshard, c.ReshardWarn = 1, true, 1 })
 		st, _ := d.run()
 		waitFor(t, "1 shard", func() bool { return d.connected()[1] == 1 })
-		requestDouble(t, st, 1)
 		var info ShardInfo
 		waitFor(t, "the shard info", func() bool {
 			var ok bool
