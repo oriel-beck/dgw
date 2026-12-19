@@ -16,6 +16,7 @@ import (
 
 	"github.com/oriel-beck/dgw/internal/broker"
 	"github.com/oriel-beck/dgw/internal/cache"
+	"github.com/oriel-beck/dgw/internal/control"
 	"github.com/oriel-beck/dgw/internal/discord"
 	"github.com/oriel-beck/dgw/internal/session"
 	"github.com/oriel-beck/dgw/internal/shard"
@@ -35,8 +36,96 @@ const (
 	warnEvery = time.Hour
 )
 
-// KeyShardInfo holds a ShardInfo, saved by the running dgw.
-const KeyShardInfo = "shards.info"
+// Store keys.
+const (
+	// KeyDoubleRequest holds a DoubleRequest: "dgw shards double", or a
+	// bot's reshard request.
+	KeyDoubleRequest = "shards.double"
+	// KeyShardInfo holds a ShardInfo, saved by the running dgw.
+	KeyShardInfo = "shards.info"
+)
+
+// DoubleRequest asks the running dgw to double the shard count from From,
+// whatever AUTO_RESHARD and RESHARD_AT say. It is ignored once the count
+// is no longer From.
+type DoubleRequest struct {
+	From      int       `json:"from"`
+	Requested time.Time `json:"requested"`
+	// By is who asked: "operator" (dgw shards double) or "bot" (a reshard
+	// request).
+	By string `json:"by,omitempty"`
+}
+
+// ErrNoShardInfo: the running dgw has not reported its shards yet.
+var ErrNoShardInfo = errors.New("dgw has not reported its shards yet; try again in a minute")
+
+// ReshardRefusedError: the shard count cannot double now (SHARDS is set,
+// or Discord refused the doubled count).
+type ReshardRefusedError struct{ Reason string }
+
+func (e *ReshardRefusedError) Error() string { return e.Reason }
+
+// RequestDouble asks the running dgw to double the shard count (it starts
+// at its next check, within RESHARD_CHECK). It returns the last shard
+// report; when a doubling runs already, nothing is saved.
+func RequestDouble(ctx context.Context, st store.Store, by string) (ShardInfo, error) {
+	var info ShardInfo
+	raw, ok, err := st.LoadValue(ctx, KeyShardInfo)
+	if err != nil {
+		return info, err
+	}
+	if !ok || json.Unmarshal(raw, &info) != nil || info.Count == 0 {
+		return info, ErrNoShardInfo
+	}
+	switch {
+	case info.Disabled != "":
+		return info, &ReshardRefusedError{"doubling is off: " + info.Disabled}
+	case info.Stopped != "":
+		return info, &ReshardRefusedError{"doubling stopped: " + info.Stopped}
+	case info.Doubling:
+		return info, nil
+	}
+	b, _ := json.Marshal(DoubleRequest{From: info.Count, Requested: time.Now(), By: by})
+	return info, st.SaveValue(ctx, KeyDoubleRequest, b)
+}
+
+// botReshard answers a bot's reshard request (control.Config.Reshard).
+func botReshard(ctx context.Context, st store.Store) (control.ReshardResult, error) {
+	info, err := RequestDouble(ctx, st, "bot")
+	var refused *ReshardRefusedError
+	if errors.As(err, &refused) {
+		return control.ReshardResult{}, &control.ReshardRefused{Reason: refused.Reason}
+	}
+	if err != nil {
+		return control.ReshardResult{}, err
+	}
+	return control.ReshardResult{From: info.Count, To: 2 * info.Count, Doubling: info.Doubling}, nil
+}
+
+// doubleRequested reports whether someone asked to double from count.
+func doubleRequested(ctx context.Context, st store.Store, count int) (by string, ok bool) {
+	b, ok, err := st.LoadValue(ctx, KeyDoubleRequest)
+	if err != nil || !ok {
+		return "", false
+	}
+	var req DoubleRequest
+	if json.Unmarshal(b, &req) != nil || req.From != count {
+		return "", false
+	}
+	if req.By == "" {
+		req.By = "operator"
+	}
+	return req.By, true
+}
+
+// requestedWhy is the reason given for a requested doubling.
+func requestedWhy(by string, count int) string {
+	who := "an operator (dgw shards double)"
+	if by == "bot" {
+		who = "the bot (a reshard request)"
+	}
+	return fmt.Sprintf("%s asked to double from %d to %d shards", who, count, 2*count)
+}
 
 // ShardInfo is what the running dgw last reported about its shards.
 type ShardInfo struct {
@@ -271,12 +360,14 @@ func (r *resharder) check(ctx context.Context) string {
 	switch {
 	case lowest != highest:
 		why = fmt.Sprintf("finishing the doubling from %d to %d shards", lowest, highest)
+	case r.requested(ctx, lowest) != "":
+		why = r.requested(ctx, lowest)
 	case most > r.warnAt && r.auto && r.disabled == "":
 		why = fmt.Sprintf("shard %d/%d holds %d servers, more than %d (RESHARD_AT)", busiest.ID(), busiest.Count(), most, r.warnAt)
 	case most > r.warnAt:
 		if time.Since(r.lastWarn) >= warnEvery {
 			r.lastWarn = time.Now()
-			hint := "AUTO_RESHARD=false: set it to true, or raise SHARDS and restart"
+			hint := "AUTO_RESHARD=false: run 'dgw shards double', send a reshard request, or set AUTO_RESHARD=true"
 			if r.disabled != "" {
 				hint = r.disabled
 			}
@@ -296,6 +387,14 @@ func (r *resharder) check(ctx context.Context) string {
 	}
 	r.doubling = true
 	return why
+}
+
+// requested returns why a requested doubling from count should run, or "".
+func (r *resharder) requested(ctx context.Context, count int) string {
+	if by, ok := doubleRequested(ctx, r.store, count); ok {
+		return requestedWhy(by, count)
+	}
+	return ""
 }
 
 // double splits every shard of the lowest count, in batches. A shard that

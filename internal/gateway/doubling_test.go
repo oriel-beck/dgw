@@ -3,10 +3,12 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,6 +17,7 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 
 	"github.com/oriel-beck/dgw/internal/broker"
+	"github.com/oriel-beck/dgw/internal/control"
 	"github.com/oriel-beck/dgw/internal/session"
 	"github.com/oriel-beck/dgw/internal/shard"
 	"github.com/oriel-beck/dgw/internal/store"
@@ -508,5 +511,62 @@ func TestAutoReshard(t *testing.T) {
 		if n != 2 {
 			t.Errorf("shard %s: %d guilds, want 2", k, n)
 		}
+	}
+}
+
+// A bot asks for its shard count to double (a reshard request, as "dgw
+// shards double" does), with AUTO_RESHARD=false and no shard near
+// RESHARD_AT: dgw doubles; with SHARDS set it refuses.
+func TestBotReshardRequest(t *testing.T) {
+	a := fakediscord.New(fakediscord.Config{Token: "token-8001", ApplicationID: 8001, BotUserID: 8002,
+		IdentifyInterval: 10 * time.Millisecond, HeartbeatInterval: time.Second, Shards: 1, MaxConcurrency: 2,
+		Guilds: []fakediscord.Guild{{ID: 1 << 22}, {ID: 2 << 22}}})
+	defer a.Close()
+	e := newBotsEnv(t, func(c *BotsConfig) {
+		c.Bot.AutoReshard, c.Bot.ReshardCheck = false, 100*time.Millisecond
+	}, a)
+	e.run()
+	c := e.client(a.Token())
+	if r := c.Register("svc", "i1", "GUILDS"); r.Status == control.StatusRejected {
+		t.Fatalf("register: %+v", r)
+	}
+	waitFor(t, "1 shard and its report", func() bool {
+		_, ok := shardInfo(e.db.Open(t).App(8001))
+		return connected(a) == 1 && ok
+	})
+	r := c.Do(map[string]any{"type": "reshard", "service": "svc", "instanceId": "i1"})
+	if r.Status != control.StatusOK || r.Reshard == nil || *r.Reshard != (control.ReshardResult{From: 1, To: 2}) {
+		t.Fatalf("reshard: %+v %+v", r, r.Reshard)
+	}
+	waitFor(t, "2 shards, the old one closed", func() bool {
+		n := map[int]int{}
+		for _, s := range a.Sessions() {
+			if s.Connected {
+				n[s.ShardCount]++
+			}
+		}
+		return n[2] == 2 && n[1] == 0
+	})
+	if ids := a.Stats().Identifies; ids != 1+2 {
+		t.Errorf("identifies %d, want 1 + 2", ids)
+	}
+}
+
+// The control side of a reshard request: RESHARD_REFUSED when the count
+// cannot double, UNAVAILABLE before dgw reported its shards.
+func TestBotReshardRefused(t *testing.T) {
+	db := testutil.NewStoreDB(t)
+	st := db.Open(t).App(1)
+	if _, err := botReshard(context.Background(), st); !errors.Is(err, ErrNoShardInfo) {
+		t.Fatalf("no report: %v", err)
+	}
+	b, _ := json.Marshal(ShardInfo{Count: 1, Disabled: "SHARDS is set"})
+	_ = st.SaveValue(context.Background(), KeyShardInfo, b)
+	var refused *control.ReshardRefused
+	if _, err := botReshard(context.Background(), st); !errors.As(err, &refused) || !strings.Contains(refused.Reason, "SHARDS") {
+		t.Fatalf("SHARDS set: %v", err)
+	}
+	if _, ok, _ := st.LoadValue(context.Background(), KeyDoubleRequest); ok {
+		t.Fatal("a refused request was saved")
 	}
 }

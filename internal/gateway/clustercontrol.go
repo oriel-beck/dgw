@@ -314,7 +314,8 @@ func (cc *clusterControl) runBot(ctx context.Context, cfg Config) error {
 			return control.Budget{Total: l.Total, Remaining: l.Remaining,
 				ResetAfter: time.Duration(l.ResetAfter) * time.Millisecond, MaxConcurrency: l.MaxConcurrency}, nil
 		},
-		ShardsReady: fleet.ready, Logger: log}
+		ShardsReady: fleet.ready, Logger: log,
+		Reshard: func(ctx context.Context) (control.ReshardResult, error) { return botReshard(ctx, st) }}
 	if cfg.Control != nil {
 		cfg.Control(&ccfg)
 	}

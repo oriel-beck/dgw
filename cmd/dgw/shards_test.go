@@ -40,6 +40,25 @@ func TestShardsCommand(t *testing.T) {
 		!strings.Contains(out, "Busiest: 0/2 with 1900 servers") || !strings.Contains(out, "only warns (AUTO_RESHARD=false)") {
 		t.Fatalf("status: %d %s", code, out)
 	}
+	code, out = cli0("n\n", "shards", "double")
+	if code != 1 || !strings.Contains(out, "4 logins (two per shard), 990 of 1000") || !strings.Contains(out, "20s") ||
+		!strings.Contains(out, "Not doubled") {
+		t.Fatalf("double, no: %d %s", code, out)
+	}
+	if _, ok, _ := st.LoadValue(ctx, gateway.KeyDoubleRequest); ok {
+		t.Fatal("saved a request after no")
+	}
+	if code, out := cli0("", "shards", "double", "--yes"); code != 0 || !strings.Contains(out, "Requested") {
+		t.Fatalf("double --yes: %d %s", code, out)
+	}
+	raw, _, _ := st.LoadValue(ctx, gateway.KeyDoubleRequest)
+	var req gateway.DoubleRequest
+	if json.Unmarshal(raw, &req) != nil || req.From != 2 || req.By != "operator" {
+		t.Fatalf("request %s", raw)
+	}
+	if code, out := cli0("", "shards", "status"); code != 0 || !strings.Contains(out, "Doubling to 4 shards was requested by an operator") {
+		t.Fatalf("status after the request: %d %s", code, out)
+	}
 	info.Auto, info.Doubling = true, true
 	save(gateway.KeyShardInfo, info)
 	if code, out := cli0("", "shards", "status"); code != 0 || !strings.Contains(out, "Above 1800 (RESHARD_AT), dgw doubles") ||
@@ -52,8 +71,7 @@ func TestShardsCommand(t *testing.T) {
 	if code, out := cli0("", "shards", "status"); code != 0 || !strings.Contains(out, "Doubling is off: SHARDS is set") {
 		t.Fatalf("disabled: %d %s", code, out)
 	}
-	// The command is gone.
-	if code, _ := cli0("", "shards", "double"); code != 2 {
-		t.Fatalf("shards double: exit %d, want 2 (usage)", code)
+	if code, out := cli0("", "shards", "double", "--yes"); code != 1 || !strings.Contains(out, "Doubling is off: SHARDS is set") || strings.Contains(out, "Requested") {
+		t.Fatalf("double while disabled: %d %s", code, out)
 	}
 }

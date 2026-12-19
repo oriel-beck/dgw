@@ -74,6 +74,10 @@ type Config struct {
 	ExpiryInterval time.Duration
 	// ShardsReady returns how many shards are connected, of how many.
 	ShardsReady func() (ready, total int)
+	// Reshard asks for the shard count to double (a reshard request).
+	// Without it, reshard requests are refused. A *ReshardRefused error
+	// becomes RESHARD_REFUSED; other errors UNAVAILABLE.
+	Reshard func(ctx context.Context) (ReshardResult, error)
 	// RestURL is the REST proxy's base URL, passed to instances. RestSecret,
 	// if set, is passed too (only for a secret dgw generated itself).
 	RestURL, RestSecret string
@@ -432,6 +436,8 @@ func (s *Server) handle(ctx context.Context, body []byte, replyTo, correlationID
 		reply, err = s.unregister(ctx, r)
 	case TypeCommand:
 		reply, err = s.command(ctx, r, replyTo, correlationID)
+	case TypeReshard:
+		reply, err = s.reshard(ctx)
 	}
 	if err != nil {
 		s.log.Info("request rejected", "type", r.Type, "service", r.Service, "instance", r.InstanceID, "code", err.code, "err", err.msg)

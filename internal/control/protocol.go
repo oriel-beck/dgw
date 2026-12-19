@@ -33,6 +33,9 @@ const (
 	// and a new bot key (answered by the bot manager, not by a bot's
 	// control server).
 	TypeRotateCredentials = "rotate_credentials"
+	// TypeReshard asks dgw to double the bot's shard count, without a
+	// gap, as "dgw shards double" does.
+	TypeReshard = "reshard"
 )
 
 // Reply statuses.
@@ -81,6 +84,9 @@ const (
 	// CodeUnavailable: dgw cannot answer for this bot right now (it is
 	// being set up, restarting or leaving); retry after retryAfterMs.
 	CodeUnavailable = "UNAVAILABLE"
+	// CodeReshardRefused: the shard count cannot double (SHARDS is set,
+	// or Discord refused the doubled count until dgw restarts).
+	CodeReshardRefused = "RESHARD_REFUSED"
 )
 
 // Modes and orderings.
@@ -181,7 +187,23 @@ type Reply struct {
 	// BotKey (register and rotate_credentials) identifies the bot in
 	// later requests, as bot.key, instead of its token.
 	BotKey string `json:"botKey,omitempty"`
+	// Reshard answers a reshard request.
+	Reshard *ReshardResult `json:"reshard,omitempty"`
 }
+
+// ReshardResult answers a reshard request: the shard count doubles From
+// To, starting within a minute. Doubling: it runs already.
+type ReshardResult struct {
+	From     int  `json:"from"`
+	To       int  `json:"to"`
+	Doubling bool `json:"doubling"`
+}
+
+// ReshardRefused is the error Config.Reshard returns when the shard count
+// cannot double.
+type ReshardRefused struct{ Reason string }
+
+func (e *ReshardRefused) Error() string { return e.Reason }
 
 // Reject returns a rejected reply.
 func Reject(code string, retryAfter time.Duration, format string, args ...any) Reply {
@@ -250,7 +272,7 @@ func decode(body []byte) (Request, *rejection) {
 		return r, reject(CodeUnsupportedVersion, "protocol version %d is not supported; use one of %v", r.V, SupportedVersions)
 	}
 	switch r.Type {
-	case TypeRegister, TypeHeartbeat, TypeUnregister, TypeCommand:
+	case TypeRegister, TypeHeartbeat, TypeUnregister, TypeCommand, TypeReshard:
 	default:
 		return r, reject(CodeBadRequest, "unknown request type %q", r.Type)
 	}

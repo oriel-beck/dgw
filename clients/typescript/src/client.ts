@@ -21,6 +21,7 @@ import {
   type RejectCode,
   type Reply,
   type Request,
+  type ReshardResult,
 } from './protocol.ts';
 
 /** Event payloads by name, from discord-api-types. */
@@ -435,6 +436,22 @@ export class Bot {
       throw err;
     }
     return done;
+  }
+
+  /**
+   * Asks dgw to double the bot's shard count now, without a gap, whatever
+   * its AUTO_RESHARD and RESHARD_AT settings say. dgw starts within a
+   * minute; follow it with shards.changed on the status exchange. Throws
+   * DgwError RESHARD_REFUSED when the count cannot double (SHARDS is set,
+   * or Discord refused the doubled count), UNAVAILABLE right after dgw
+   * starts.
+   */
+  async reshard(): Promise<ReshardResult> {
+    const reply = await this.request(this.base('reshard'));
+    if (reply.status === 'rejected' || !reply.reshard) {
+      throw new DgwError(reply.code ?? 'BAD_REQUEST', `dgw rejected the reshard request: ${reply.code}: ${reply.message ?? ''}`, reply);
+    }
+    return reply.reshard;
   }
 
   private async command(op: 3 | 8, d: unknown, id?: string): Promise<Reply> {

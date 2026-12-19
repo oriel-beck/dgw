@@ -74,7 +74,22 @@ export interface CommandRequest {
   d: unknown;
 }
 
-export type Request = RegisterRequest | HeartbeatRequest | UnregisterRequest | CommandRequest | RotateCredentialsRequest;
+/** Asks dgw to double the bot's shard count now, without a gap. */
+export interface ReshardRequest {
+  type: 'reshard';
+  v: number;
+  bot: BotAuth;
+  service: string;
+  instanceId: string;
+}
+
+export type Request =
+  | RegisterRequest
+  | HeartbeatRequest
+  | UnregisterRequest
+  | CommandRequest
+  | RotateCredentialsRequest
+  | ReshardRequest;
 
 export type Status = 'active' | 'pending' | 'approval_needed' | 'rejected' | 'removed' | 'ok';
 
@@ -92,7 +107,16 @@ export type RejectCode =
   | 'INSECURE_TRANSPORT'
   | 'UNAVAILABLE'
   | 'SHARD_NOT_CONNECTED'
-  | 'UNSUPPORTED_VERSION';
+  | 'UNSUPPORTED_VERSION'
+  | 'RESHARD_REFUSED';
+
+/** A reshard reply: the shard count doubles from `from` to `to`. */
+export interface ReshardResult {
+  from: number;
+  to: number;
+  /** It was doubling already; nothing new was asked. */
+  doubling: boolean;
+}
 
 /** The bot's own RabbitMQ login: consume the queues with it, in its vhost. */
 export interface BrokerLogin {
@@ -132,6 +156,8 @@ export interface Reply {
   broker?: BrokerLogin;
   /** register and rotate_credentials: the bot key, for every later request instead of the token. */
   botKey?: string;
+  /** reshard: what doubles. */
+  reshard?: ReshardResult;
 }
 
 /** Names under a namespace; mirrors broker.Names. */

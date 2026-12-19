@@ -6,7 +6,7 @@
   "type": "object",
   "required": ["type", "v", "service", "instanceId", "bot"],
   "properties": {
-    "type": { "enum": ["register", "heartbeat", "unregister", "command", "rotate_credentials"] },
+    "type": { "enum": ["register", "heartbeat", "unregister", "command", "rotate_credentials", "reshard"] },
     "bot": {
       "description": "Which bot the request is for, and the proof: exactly one of token and key. token: the Discord bot token, only with register (a bot's first instance, or after the token was reset) and rotate_credentials, together with joinKey; dgw checks it with Discord. key: the bot key from a register or rotate_credentials reply, on every other request and on later registers, so deployed instances need no Discord token. An unknown, replaced or expired key gets BOT_KEY_INVALID; a key whose bot's token Discord rejected gets BOT_TOKEN_INVALID. Never logged; dgw stores both encrypted.",
       "type": "object",
@@ -41,7 +41,7 @@
   },
   "allOf": [
     {
-      "if": { "properties": { "type": { "enum": ["heartbeat", "unregister", "command"] } } },
+      "if": { "properties": { "type": { "enum": ["heartbeat", "unregister", "command", "reshard"] } } },
       "then": { "properties": { "bot": { "required": ["key"] } } }
     }
   ],
@@ -50,7 +50,8 @@
     { "$ref": "#/$defs/heartbeat" },
     { "$ref": "#/$defs/unregister" },
     { "$ref": "#/$defs/command" },
-    { "$ref": "#/$defs/rotate_credentials" }
+    { "$ref": "#/$defs/rotate_credentials" },
+    { "$ref": "#/$defs/reshard" }
   ],
   "$defs": {
     "register": {
@@ -115,6 +116,11 @@
       "type": "object",
       "required": ["joinKey"],
       "properties": { "type": { "const": "rotate_credentials" } }
+    },
+    "reshard": {
+      "description": "Double the bot's shard count now, without a gap, as the operator's `dgw shards double` does: whatever AUTO_RESHARD and RESHARD_AT say. dgw starts within a minute and spends two logins per shard, keeping 20% of the daily logins in reserve (it waits for the reset otherwise). The reply (status ok) carries reshard; follow the doubling with shards.changed on the status exchange. With SHARDS set, or after Discord refused a doubled count, the reply is RESHARD_REFUSED; before dgw has reported its shards (just after a start), UNAVAILABLE.",
+      "type": "object",
+      "properties": { "type": { "const": "reshard" } }
     },
     "command": {
       "description": "Send a Gateway command. Each shard accepts 60 commands a minute (RATE_LIMITED beyond that).",

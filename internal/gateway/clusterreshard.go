@@ -98,12 +98,14 @@ func (r *clusterResharder) check(ctx context.Context) string {
 	switch {
 	case lowest != highest:
 		why = fmt.Sprintf("finishing the doubling from %d to %d shards", lowest, highest)
+	case r.requested(ctx, lowest) != "":
+		why = r.requested(ctx, lowest)
 	case most > r.warnAt && r.auto && r.disabled == "":
 		why = fmt.Sprintf("shard %d/%d holds %d servers, more than %d (RESHARD_AT)", busiest.Shard, busiest.Count, most, r.warnAt)
 	case most > r.warnAt:
 		if time.Since(r.lastWarn) >= warnEvery {
 			r.lastWarn = time.Now()
-			hint := "AUTO_RESHARD=false: set it to true, or raise SHARDS and restart"
+			hint := "AUTO_RESHARD=false: run 'dgw shards double', send a reshard request, or set AUTO_RESHARD=true"
 			if r.disabled != "" {
 				hint = r.disabled
 			}
@@ -211,6 +213,14 @@ func (r *clusterResharder) double(ctx context.Context, why string) {
 	r.mu.Unlock()
 	r.log.Info("shard count doubled", "count", 2*lowest, "took", time.Since(start).Round(time.Millisecond))
 	r.announce(ctx, ShardsChanged{Phase: "doubled", From: lowest, To: 2 * lowest})
+}
+
+// requested returns why a requested doubling from count should run, or "".
+func (r *clusterResharder) requested(ctx context.Context, count int) string {
+	if by, ok := doubleRequested(ctx, r.store, count); ok {
+		return requestedWhy(by, count)
+	}
+	return ""
 }
 
 func (r *clusterResharder) postpone(err error) {

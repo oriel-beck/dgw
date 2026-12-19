@@ -7,7 +7,7 @@
 //	dgw join-info                 print the bootstrap address and password for instances
 //	dgw bot-key [--app ID]        print a joined bot's key, for its instances
 //	dgw intents status|approve    show or approve a pending intent change
-//	dgw shards status             show the shards and their server counts
+//	dgw shards status|double      show the shards, or double their count
 //	dgw health                    exit 0 if the running dgw is ready (container health checks)
 //	dgw version                   print the version
 package main
@@ -51,6 +51,7 @@ commands:
   intents approve [--yes] [--app ID] approve the waiting change (shows its cost first);
                                      --app picks the bot when the state file has several
   shards status [--app ID]           show the shards and their server counts
+  shards double [--yes] [--app ID]   double the shard count without a gap (shows its cost first)
   health                  exit 0 if the dgw on REST_LISTEN is ready
   version                 print the version
 
@@ -92,7 +93,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runJoinInfo(args[1:], stdout, stderr)
 	}
 	if len(args) > 0 && args[0] == "shards" {
-		return runShards(args[1:], stdout, stderr)
+		return runShards(args[1:], stdin, stdout, stderr)
 	}
 	if len(args) != 1 {
 		fmt.Fprint(stderr, usage)

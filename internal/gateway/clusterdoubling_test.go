@@ -62,8 +62,8 @@ func nextChange(t *testing.T, ch <-chan amqp.Delivery) ShardsChanged {
 // RESHARD_AT, control doubles the shard count from 2 to 4 under traffic.
 // Each worker splits the shards it runs (two logins per old shard, within
 // the bot's limits), control assigns the successors where they run, and
-// no message is lost. A new control process carries on from the saved
-// layout.
+// no message is lost. A bot's reshard request doubles again, run by a new
+// control process.
 func TestClusterDoubling(t *testing.T) {
 	var fg []fakediscord.Guild
 	var guilds []uint64
@@ -213,4 +213,22 @@ func TestClusterDoubling(t *testing.T) {
 		t.Errorf("identifies after the control restart: %d, was %d", after.Identifies, stats.Identifies)
 	}
 
+	// The bot asks for another doubling (no shard is near RESHARD_AT):
+	// the new control runs it.
+	rr := c.Do(map[string]any{"type": "reshard", "service": "svc", "instanceId": "i1"})
+	if rr.Status != control.StatusOK || rr.Reshard == nil || *rr.Reshard != (control.ReshardResult{From: 4, To: 8}) {
+		t.Fatalf("reshard: %+v %+v", rr, rr.Reshard)
+	}
+	waitFor(t, "8 shards, the old ones closed", func() bool {
+		n := map[int]int{}
+		for _, s := range a.Sessions() {
+			if s.Connected {
+				n[s.ShardCount]++
+			}
+		}
+		return n[8] == 8 && n[4] == 0
+	})
+	if ids := a.Stats().Identifies; ids != stats.Identifies+8 {
+		t.Errorf("identifies after the requested doubling: %d, want %d + 8", ids, stats.Identifies)
+	}
 }

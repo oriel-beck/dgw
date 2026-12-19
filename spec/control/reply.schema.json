@@ -7,7 +7,7 @@
   "required": ["status", "queues", "partitions", "missingIntents", "blockedIntents"],
   "properties": {
     "status": {
-      "description": "register and heartbeat: active (every intent is on), pending (dgw is turning intents on; consume now, missingIntents arrive later), approval_needed (an operator must approve the intents first: dgw intents approve). unregister: removed. command and rotate_credentials: ok. Any request: rejected, with code and message.",
+      "description": "register and heartbeat: active (every intent is on), pending (dgw is turning intents on; consume now, missingIntents arrive later), approval_needed (an operator must approve the intents first: dgw intents approve). unregister: removed. command, rotate_credentials and reshard: ok. Any request: rejected, with code and message.",
       "enum": ["active", "pending", "approval_needed", "rejected", "removed", "ok"]
     },
     "code": {
@@ -15,7 +15,8 @@
       "enum": [
         "BAD_REQUEST", "UNSUPPORTED_VERSION", "INTENT_NOT_ALLOWED", "EVENT_NOT_COVERED",
         "QUEUE_CONFIG_CONFLICT", "UNKNOWN_INSTANCE", "RATE_LIMITED", "SHARD_NOT_CONNECTED",
-        "JOIN_KEY_INVALID", "JOIN_RATE_LIMITED", "BOT_TOKEN_INVALID", "BOT_KEY_INVALID", "INSECURE_TRANSPORT", "UNAVAILABLE"
+        "JOIN_KEY_INVALID", "JOIN_RATE_LIMITED", "BOT_TOKEN_INVALID", "BOT_KEY_INVALID", "INSECURE_TRANSPORT", "UNAVAILABLE",
+        "RESHARD_REFUSED"
       ]
     },
     "message": { "description": "Human-readable detail. Not stable: match on code.", "type": "string" },
@@ -46,6 +47,16 @@
       "properties": { "vhost": { "type": "string" }, "username": { "type": "string" }, "password": { "type": "string" } }
     },
     "nonce": { "description": "Opcode 8 commands: the nonce dgw gave the request. Its GUILD_MEMBERS_CHUNK events follow on the reply queue.", "type": "string", "pattern": "^dgw[0-9a-f]{24}$" },
+    "reshard": {
+      "description": "reshard: the shard count doubles from from to to, starting within a minute; doubling: it is doubling already (nothing new was asked).",
+      "type": "object",
+      "required": ["from", "to", "doubling"],
+      "properties": {
+        "from": { "type": "integer", "minimum": 1 },
+        "to": { "type": "integer", "minimum": 2 },
+        "doubling": { "type": "boolean" }
+      }
+    },
     "retryAfterMs": { "description": "With RATE_LIMITED, JOIN_RATE_LIMITED and UNAVAILABLE: when to retry.", "type": "integer", "minimum": 0 },
     "supportedVersions": { "description": "With UNSUPPORTED_VERSION: the versions dgw accepts.", "type": "array", "items": { "type": "integer" } }
   },
