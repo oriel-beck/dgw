@@ -53,6 +53,9 @@ func StartRabbit() (*Rabbit, error) {
 	return &Rabbit{URL: url, AdminURL: admin, c: c}, nil
 }
 
+// ContainerID is the container's Docker ID.
+func (r *Rabbit) ContainerID() string { return r.c.GetContainerID() }
+
 // Stop removes the container.
 func (r *Rabbit) Stop() {
 	if r != nil {
