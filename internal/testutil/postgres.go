@@ -42,7 +42,8 @@ func PostgresURL(t testing.TB) string {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 		c, err := postgres.Run(ctx, PostgresImage, postgres.WithDatabase("dgw"), postgres.WithUsername("dgw"),
-			postgres.WithPassword("dgw"), postgres.BasicWaitStrategies())
+			postgres.WithPassword("dgw"), postgres.BasicWaitStrategies(),
+			testcontainers.WithCmdArgs("-c", "max_connections=300"))
 		if err != nil {
 			pg.err = fmt.Errorf("start PostgreSQL: %w", err)
 			return

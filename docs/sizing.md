@@ -73,7 +73,20 @@ its own cores, or its own machine, for more.
 
 ## 2,000-shard cluster
 
-Pending.
+Measured with `TestCluster2000` (`internal/gateway/cluster2000_test.go`) on
+2026-12-19, on an Intel Core i5-13500HX (14 cores, 20 threads), 38 GB RAM,
+Linux 7.2 (Fedora 44), Podman 5.8.7. One `rest`, one `control` and three
+`gateway` workers (capacity 800 each) ran in one process against
+PostgreSQL 18, Valkey 9.2 and RabbitMQ 4.4 containers, with zstd
+compression off and reduced traffic (~1,000 channel events/s across all
+2,000 shards; `IdentifyInterval` 10 ms).
+
+- **Start (2,000 shards on `w1`–`w3`):** 7 s (2,000 logins, 1 per shard).
+- **Rolling update (`w1`–`w3` replaced by `w4`–`w6`):** 15 s (0 logins).
+- **Intent handover (2,000 shards adding `GUILD_MESSAGES`):** 1 m 31 s
+  (2,000 logins, 1 per shard).
+- **Messages:** 99,906 sent throughout, 0 lost (4,000 logins total,
+  32,671 resumes).
 
 ## Rerunning
 
