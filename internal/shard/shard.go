@@ -562,8 +562,14 @@ func (sh *Shard) handle(l *line, ev session.Event) {
 		// whole event, on all three shards.
 		sp.mu.Lock()
 		defer sp.mu.Unlock()
+		if sp.over && sp.switched && sh == sp.old {
+			// Split done: the old session is closing and its successors
+			// publish everything; events it still delivers are skipped.
+			sh.tracker(l).skip(ev.Seq)
+			return
+		}
 		if sp.over {
-			sp = nil
+			sp = nil // aborted, or a successor after the split
 		} else if sh.handlePending(l, ev) {
 			return
 		}
