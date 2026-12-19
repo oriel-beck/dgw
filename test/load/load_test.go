@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -38,6 +40,7 @@ var (
 	flagCPUs     = flag.String("load.cpus", "0-3", "CPUs for the measured dgw process (taskset -c); empty: no pinning")
 	flagProcs    = flag.Int("load.gomaxprocs", 4, "GOMAXPROCS of the measured dgw process; 0: Go's default")
 	flagOut      = flag.String("load.out", "", "append the result as one JSON line to this file")
+	flagPprof    = flag.String("load.pprof", "", "serve pprof from the measured process on this address, and save a heap profile at the end to heap.pprof here")
 )
 
 var rabbit *testutil.Rabbit
@@ -141,6 +144,9 @@ func run(t *testing.T, cfg config) Result {
 			cmd = exec.Command(bin, args...)
 		}
 		cmd.Env = append(append([]string(nil), env...), extra...)
+		if measured && *flagPprof != "" {
+			cmd.Env = append(cmd.Env, "DGW_TEST_PPROF="+*flagPprof)
+		}
 		if measured && cfg.procs > 0 {
 			cmd.Env = append(cmd.Env, "GOMAXPROCS="+strconv.Itoa(cfg.procs))
 		}
@@ -198,6 +204,9 @@ func run(t *testing.T, cfg config) Result {
 	sent := gen.run(cfg.rate, cfg.duration)
 	cpu1, wall1 := cpuTime(t, pid), time.Now()
 	rss, peak := memory(t, pid)
+	if *flagPprof != "" {
+		saveProfile(t, "http://"+*flagPprof+"/debug/pprof/heap", "heap.pprof")
+	}
 
 	// Wait for the rest, up to 30s; what never comes counts as lost.
 	deadline := time.Now().Add(30 * time.Second)
@@ -211,6 +220,20 @@ func run(t *testing.T, cfg config) Result {
 		PerSec: float64(min(got, sent)) / secs, P50ms: pct(lat, 0.50), P99ms: pct(lat, 0.99), MaxMs: pct(lat, 1),
 		CPUCores: (cpu1 - cpu0).Seconds() / secs, RSSMB: rss, PeakRSSMB: peak, StartupSec: startup.Seconds(),
 		At: time.Now().UTC().Format(time.RFC3339)}
+}
+
+// saveProfile saves a pprof profile from url to file.
+func saveProfile(t *testing.T, url, file string) {
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Logf("profile: %v", err)
+		return
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	if err := os.WriteFile(file, b, 0o644); err != nil {
+		t.Logf("profile: %v", err)
+	}
 }
 
 func guildID(i int) uint64 { return uint64(i+1) << 22 }
