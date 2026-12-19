@@ -256,7 +256,12 @@ func TestClusterFailover(t *testing.T) {
 	c.waitFor("r1 active", func() bool { return c.holderOf("rest") == "r1" })
 	c.run("rest", "r2")
 
-	// A worker dies.
+	// A worker dies, once every session was saved: a session killed
+	// before its first save (right after its login) cannot be resumed.
+	c.waitFor("every session saved", func() bool {
+		states, _ := c.pg.App(appID).LoadShards(context.Background())
+		return len(states) == clusterShards
+	})
 	stop := c.traffic()
 	t0 := time.Now()
 	c.kill("w1", syscall.SIGKILL)
