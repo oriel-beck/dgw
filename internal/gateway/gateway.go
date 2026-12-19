@@ -120,6 +120,9 @@ type Config struct {
 	// box seals the bot's REST secret (TOKEN_KEY); the bot manager sets
 	// it.
 	box *joinkey.Box
+	// app is the bot's application ID, known to the bot manager from the
+	// join (0: Run asks Discord).
+	app uint64
 	// onApp is called with the application ID once it is known.
 	onApp func(appID uint64)
 }
@@ -491,7 +494,7 @@ func watchBot(ctx context.Context, leave <-chan struct{}, stopOnReject bool, pro
 
 func rejected(err error) bool {
 	var ae *discord.APIError
-	return errors.As(err, &ae) && ae.Status == http.StatusUnauthorized
+	return errors.As(err, &ae) && ae.Status == http.StatusUnauthorized && !ae.Local
 }
 
 // shardCount picks the shard count: an explicit setting, else the saved

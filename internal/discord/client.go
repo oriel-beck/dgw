@@ -51,6 +51,10 @@ type Application struct {
 type APIError struct {
 	Status int
 	Body   string
+	// Local is set when dgw's REST proxy answered (X-Dgw-Local: true),
+	// not Discord: a wrong secret or a proxy limit, never a token Discord
+	// rejected.
+	Local bool
 }
 
 func (e *APIError) Error() string {
@@ -98,7 +102,7 @@ func (c *Client) get(ctx context.Context, path string, out any) error {
 		return err
 	}
 	if resp.StatusCode/100 != 2 {
-		return &APIError{Status: resp.StatusCode, Body: string(body)}
+		return &APIError{Status: resp.StatusCode, Body: string(body), Local: resp.Header.Get("X-Dgw-Local") == "true"}
 	}
 	if err := json.Unmarshal(body, out); err != nil {
 		return fmt.Errorf("discord API %s: %w", path, err)

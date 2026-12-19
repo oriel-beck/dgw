@@ -54,7 +54,7 @@ func newCluster(t *testing.T, ns string, redisDB int, db testutil.StoreDB, dbURL
 	c.addrs["r1"], c.addrs["r2"] = freeAddr(t), freeAddr(t)
 	h.env = append(h.env, "DATABASE_URL="+dbURL,
 		fmt.Sprintf("REDIS_URL=%s/%d", testutil.RedisURL(t), redisDB),
-		"REST_URL=http://"+c.addrs["r1"])
+		"REST_URL=http://"+c.addrs["r1"]+"/api/v10")
 	c.pg = db.Open(t).(*store.Postgres)
 	return c
 }
@@ -188,10 +188,12 @@ func (c *clusterHarness) cacheMatches(base string) {
 
 func (c *clusterHarness) logins() int { return c.srv.Stats().Identifies }
 
-// start runs control c1 and the given workers, joins the bot and waits
-// for its shards, one login each.
+// start runs rest r1 (control reaches Discord through it), control c1
+// and the given workers, joins the bot and waits for its shards, one
+// login each.
 func (c *clusterHarness) start(workers ...string) {
 	c.t.Helper()
+	c.run("rest", "r1")
 	c.run("control", "c1")
 	for _, w := range workers {
 		c.run("gateway", w)
@@ -212,7 +214,6 @@ func TestClusterRollingUpdate(t *testing.T) {
 	c := newCluster(t, "clroll", 1, db, db.URL())
 	c.addrs["w3"] = freeAddr(t) // its health endpoint
 	c.start("w1", "w2")
-	c.run("rest", "r1")
 	stop := c.traffic()
 	began := time.Now()
 	for _, step := range [][2]string{{"w1", "w3"}, {"w2", "w4"}} {
@@ -252,7 +253,6 @@ func TestClusterFailover(t *testing.T) {
 	c := newCluster(t, "clfail", 2, db, db.URL())
 	c.start("w1", "w2")
 	c.run("control", "c2")
-	c.run("rest", "r1")
 	c.waitFor("r1 active", func() bool { return c.holderOf("rest") == "r1" })
 	c.run("rest", "r2")
 

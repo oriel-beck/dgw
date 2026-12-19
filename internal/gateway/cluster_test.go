@@ -33,6 +33,9 @@ type clusterEnv struct {
 	*botsEnv
 	st  *store.Postgres
 	rdb valkey.Client
+	// restURL is where control reaches Discord: a rest process's
+	// /api/v10.
+	restURL string
 }
 
 func newClusterEnv(t *testing.T, fakes ...*fakediscord.Server) *clusterEnv {
@@ -55,6 +58,7 @@ func (e *clusterEnv) control(id string) (stop func()) {
 		LeaseTTL: 3 * time.Second, LeaseRenew: time.Second}
 	cfg.Bots.Store = e.db.Open(e.t)
 	cfg.Bots.Bot.RESTListen = "127.0.0.1:0"
+	cfg.Bots.Bot.RESTURL = e.restURL
 	return e.goRun("control "+id, func(ctx context.Context) error { return RunControl(ctx, cfg) })
 }
 
@@ -156,6 +160,8 @@ func TestClusterControl(t *testing.T) {
 		Guilds: []fakediscord.Guild{{ID: g0, Members: 1200}, {ID: g1}}})
 	defer a.Close()
 	e := newClusterEnv(t, a)
+	base, _ := e.rest("r1")
+	e.restURL = base + "/api/v10"
 	stopC1 := e.control("c1")
 	time.Sleep(300 * time.Millisecond)
 	e.control("c2") // standby
@@ -175,6 +181,17 @@ func TestClusterControl(t *testing.T) {
 	if st := a.Stats(); st.Identifies != 2 {
 		t.Fatalf("identifies: %+v", st)
 	}
+	// Control reached Discord through the rest role: no instance has
+	// called REST, yet the active rest process counted requests.
+	waitFor(t, "control's calls on the rest process", func() bool {
+		resp, err := http.Get(base + "/metrics")
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return strings.Contains(string(body), `dgw_rest_requests_total{app="6001"`)
+	})
 	a.SetChannel(g1, map[string]any{"id": "77", "name": "a"})
 	nextEvent(t, msgs, "CHANNEL_CREATE")
 
@@ -248,14 +265,15 @@ func TestClusterREST(t *testing.T) {
 		Guilds: []fakediscord.Guild{{ID: 1 << 22}}})
 	defer a.Close()
 	e := newClusterEnv(t, a)
-	e.control("c1")
-	e.worker("w1")
 	r1, stopR1 := e.rest("r1")
 	waitFor(t, "r1 active", func() bool {
 		ls, _ := e.st.Leases(context.Background(), "rest")
 		return len(ls) == 1 && ls[0].Holder == "r1"
 	})
 	r2, _ := e.rest("r2")
+	e.restURL = r2 + "/api/v10" // through the standby, which takes over
+	e.control("c1")
+	e.worker("w1")
 	reg := e.client(a.Token()).Register("svc", "i1", "GUILDS")
 	if reg.Status == control.StatusRejected || reg.RestSecret == "" {
 		t.Fatalf("register: %+v", reg)

@@ -10,6 +10,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -195,6 +196,7 @@ func serveBots(ctx context.Context, cfg RESTRoleConfig, f *front, log *slog.Logg
 				} else {
 					state = cache.NewSelfOnly(st, 0, blog)
 				}
+				bh.status.setApp(strconv.FormatUint(app, 10)) // the metrics' app label
 				bh.status.proxy.SetSecret(string(secret))
 				bh.status.state.Store(&state)
 				bh.set(app, string(secret))

@@ -72,6 +72,32 @@ func RunControl(ctx context.Context, cfg ControlConfig) error {
 		})
 }
 
+// viaRESTRole calls the rest role until it answers for the bot: right
+// after a bot joins, the active rest process may not serve it yet (it
+// picks joined bots up within seconds), and during a rest failover nothing
+// answers. Answers from Discord, errors included, are returned.
+func viaRESTRole[T any](ctx context.Context, log *slog.Logger, call func() (T, error)) (T, error) {
+	wait := 200 * time.Millisecond
+	warned := time.Now()
+	for {
+		v, err := call()
+		var ae *discord.APIError
+		if err == nil || errors.As(err, &ae) && !ae.Local || ctx.Err() != nil {
+			return v, err
+		}
+		if time.Since(warned) > 15*time.Second {
+			log.Warn("the rest role does not answer for the bot yet (check REST_URL and the rest processes)", "err", err)
+			warned = time.Now()
+		}
+		select {
+		case <-ctx.Done():
+			return v, ctx.Err()
+		case <-time.After(wait):
+		}
+		wait = min(2*wait, 2*time.Second)
+	}
+}
+
 // standbyHealth serves /healthz and /readyz for a standby control
 // process: ready (it is doing its job, waiting to take over), with
 // standby set.
@@ -195,8 +221,22 @@ func runActiveControl(ctx context.Context, cfg ControlConfig, cl store.Cluster, 
 // permits here, its shards on the workers.
 func (cc *clusterControl) runBot(ctx context.Context, cfg Config) error {
 	log := cfg.Logger
-	api := &discord.Client{BaseURL: cfg.APIURL, Token: cfg.Token, HTTP: &http.Client{Timeout: 30 * time.Second}}
-	gb, err := gatewayBot(ctx, api, 0, log)
+	appID := cfg.app
+	if appID == 0 {
+		return errors.New("cluster control: the bot's application ID is unknown")
+	}
+	if cfg.onApp != nil {
+		cfg.onApp(appID)
+	}
+	st := cfg.Store.App(appID)
+	// Discord is reached through the rest role (REST_URL), with the bot's
+	// REST secret like any instance, so one process counts its limits.
+	secret, err := generatedSecret(ctx, st, cfg.box, appID)
+	if err != nil {
+		return fmt.Errorf("REST proxy secret: %w", err)
+	}
+	api := &discord.Client{BaseURL: cfg.RESTURL, Token: secret, HTTP: &http.Client{Timeout: 30 * time.Second}}
+	gb, err := viaRESTRole(ctx, log, func() (discord.GatewayBot, error) { return api.GatewayBot(ctx) })
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil
@@ -206,19 +246,8 @@ func (cc *clusterControl) runBot(ctx context.Context, cfg Config) error {
 		}
 		return fmt.Errorf("GET /gateway/bot: %w", err)
 	}
-	app, err := api.Application(ctx)
-	if err != nil {
-		return fmt.Errorf("GET /applications/@me: %w", err)
-	}
-	appID, err := strconv.ParseUint(app.ID, 10, 64)
-	if err != nil || appID == 0 {
-		return fmt.Errorf("GET /applications/@me: bad application id %q", app.ID)
-	}
-	if cfg.onApp != nil {
-		cfg.onApp(appID)
-	}
+	app := discord.Application{ID: strconv.FormatUint(appID, 10)}
 	log = log.With("app", app.ID)
-	st := cfg.Store.App(appID)
 	if !cfg.NoCache {
 		cfg.Intents |= guildsIntent // the cache needs the guild events
 	}
@@ -255,10 +284,6 @@ func (cc *clusterControl) runBot(ctx context.Context, cfg Config) error {
 		if bot, err = cfg.Broker(ctx, appID); err != nil {
 			return fmt.Errorf("the bot's RabbitMQ endpoint: %w", err)
 		}
-	}
-	secret, err := generatedSecret(ctx, st, cfg.box, appID)
-	if err != nil {
-		return fmt.Errorf("REST proxy secret: %w", err)
 	}
 	budget := &loginBudget{store: st, log: log}
 	budget.set(gb.SessionStartLimit)
