@@ -351,8 +351,14 @@ Start with the count Discord recommends in `GET /gateway/bot`, and save it. A sh
 - Grow by doubling. With `N` shards becoming `2N`, the servers on shard `p` move only to shards `p` and `p + N`.
 - One worker runs the old shard and both new ones, so the handover above still works. It switches over once both are ready.
 - Doubling also keeps the count a multiple of the number Discord requires for bots above 150,000 servers. If Discord closes with 4010, stop and tell the operator.
-- Warn when any shard passes 1,800 servers. Double automatically only if `AUTO_RESHARD=true`.
-- Any other change of shard count needs a full restart with a gap. Put it behind an explicit command.
+- Double automatically when any shard passes `RESHARD_AT` servers (default 1,800, must be under 2,500). This is on by default. With `AUTO_RESHARD=false`, only warn. A fixed `SHARDS` also turns it off.
+- Check the login budget first: the doubling costs two logins per old shard, and 20% of the daily logins stay in reserve. Otherwise wait for the reset.
+- Announce it on the status exchange as `shards.changed`: `doubling`, then `doubled`, or `stopped` when Discord refuses the new count. Intent changes wait until it is done.
+- In a cluster, the active `control` runs the doubling. It asks the worker running each old shard to split it. That worker logs both new shards in with control's permits and switches over. Then `control` assigns the new shards to that worker.
+- A restart or a `control` failover in the middle finishes the doubling. Shard `p` of `N` counts as replaced once both of its new shards are saved.
+- The operator can double at any time with `dgw shards double`, which shows the cost first. A bot can ask the same with a `reshard` control request (with its bot key). Both work whatever `AUTO_RESHARD` and `RESHARD_AT` say, and are refused when `SHARDS` is set.
+- Bots need no code for this: their queues follow the guild ID, not the shard, so each guild's events keep reaching the same queue. Only code that assumes a shard count should follow `shards.changed`.
+- Any other change (a lower count, or a jump other than doubling) means setting `SHARDS` and a full restart with a gap.
 
 ### Assigning shards in a cluster
 
