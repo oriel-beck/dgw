@@ -41,8 +41,9 @@ type Split struct {
 	mu        sync.Mutex
 	published *fpSet // by the old shard before the switch
 	switched  bool
-	closing   bool // the comparison is over; the old shard's events are skipped
-	over      bool // the split is done or aborted: the successors are on their own
+	oldAt     time.Time // ReceivedAt of the old shard's last event
+	closing   bool      // the comparison is over; the old shard's events are skipped
+	over      bool      // the split is done or aborted: the successors are on their own
 	o, n      map[string]int
 	closed    chan struct{}
 }
@@ -327,14 +328,7 @@ func (sh *Shard) handlePending(l *line, ev session.Event) bool {
 		return true
 	}
 	p.buf = append(p.buf, buffered{ev: ev, fp: fingerprint(ev.Name, ev.Data), done: t.add(ev.Seq)})
-	i := 0
-	for i < len(p.buf) && now.Sub(p.buf[i].ev.ReceivedAt) > sh.cfg.BufferWindow {
-		p.buf[i].done()
-		i++
-	}
-	if i > 0 {
-		p.buf = append(p.buf[:0], p.buf[i:]...)
-	}
+	p.buf = trimBuffer(p.buf, now, sh.sp.oldAt, sh.cfg.BufferWindow)
 	sh.mu.Unlock()
 	return true
 }

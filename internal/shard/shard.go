@@ -178,8 +178,9 @@ type handover struct {
 	burst    map[uint64]bool // guilds whose GUILD_CREATE is still due
 	timer    *time.Timer
 	switched bool
-	skipped  int   // burst events not published
-	lastSeq  int64 // of the new session's buffered events
+	skipped  int       // burst events not published
+	lastSeq  int64     // of the new session's buffered events
+	oldAt    time.Time // ReceivedAt of the old session's last event
 }
 
 func (ho *handover) finish(err error) {
@@ -570,6 +571,8 @@ func (sh *Shard) handle(l *line, ev session.Event) {
 		}
 		if sp.over {
 			sp = nil // aborted, or a successor after the split
+		} else if sh == sp.old {
+			sp.oldAt = ev.ReceivedAt
 		} else if sh.handlePending(l, ev) {
 			return
 		}
@@ -679,6 +682,7 @@ func (sh *Shard) publish(l *line, ev session.Event, sp *Split) {
 			fp = fingerprint(ev.Name, ev.Data)
 		}
 		ho.old.add(fp, now)
+		ho.oldAt = ev.ReceivedAt
 	}
 	if sp != nil && sh == sp.old && !sp.switched {
 		// Remember what the old shard published, and for which successor.
@@ -799,17 +803,30 @@ func (sh *Shard) handleNew(ho *handover, l *line, ev session.Event) {
 		return
 	}
 	ho.buf = append(ho.buf, buffered{ev: ev, fp: fingerprint(ev.Name, ev.Data), done: t.add(ev.Seq)})
-	// Keep only the last BufferWindow; older events are the old session's
-	// to publish.
-	i := 0
-	for i < len(ho.buf) && now.Sub(ho.buf[i].ev.ReceivedAt) > sh.cfg.BufferWindow {
-		ho.buf[i].done()
-		i++
-	}
-	if i > 0 {
-		ho.buf = append(ho.buf[:0], ho.buf[i:]...)
-	}
+	ho.buf = trimBuffer(ho.buf, now, ho.oldAt, sh.cfg.BufferWindow)
 	sh.mu.Unlock()
+}
+
+// trimBuffer drops the buffered events the old session has certainly
+// published: received more than window ago, and at least window before
+// the last event the old session handled (oldAt; both sessions stamp
+// events as they read them). Under load the old session can lag: an
+// event dropped before it got its own copy could be lost in the
+// comparison after the switch. Past 10 windows events go regardless, so
+// a stalled old session cannot grow the buffer for ever.
+func trimBuffer(buf []buffered, now, oldAt time.Time, window time.Duration) []buffered {
+	i := 0
+	for ; i < len(buf); i++ {
+		at := buf[i].ev.ReceivedAt
+		if now.Sub(at) <= window || oldAt.Sub(at) < window && now.Sub(at) <= 10*window {
+			break
+		}
+		buf[i].done()
+	}
+	if i == 0 {
+		return buf
+	}
+	return append(buf[:0], buf[i:]...)
 }
 
 // switchOver makes the new session the publishing one (steps 5 to 7).

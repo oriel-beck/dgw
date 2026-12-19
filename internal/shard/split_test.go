@@ -294,3 +294,42 @@ func TestSplitFailureKeepsOld(t *testing.T) {
 		t.Fatalf("second split: %v", err)
 	}
 }
+
+// trimBuffer keeps what a lagging old session has not got yet: an event
+// goes once it is older than the window and the old session handled one
+// received a window after it, or after 10 windows regardless.
+func TestTrimBuffer(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	w := time.Second
+	var dropped []int
+	mk := func(at ...time.Duration) []buffered {
+		var b []buffered
+		for i, d := range at {
+			b = append(b, buffered{ev: session.Event{Seq: int64(i), ReceivedAt: t0.Add(d)}, done: func() { dropped = append(dropped, i) }})
+		}
+		return b
+	}
+	seqs := func(b []buffered) (s []int64) {
+		for _, x := range b {
+			s = append(s, x.ev.Seq)
+		}
+		return s
+	}
+	for _, c := range []struct {
+		name     string
+		now, old time.Duration
+		keep     []int64
+	}{
+		{"old session caught up", 3 * w, 3 * w, []int64{2}},
+		{"old session lags", 3 * w, w / 2, []int64{0, 1, 2}},
+		{"old session past the first", 3 * w, w + w/4, []int64{1, 2}},
+		{"within the window", w / 2, 3 * w, []int64{0, 1, 2}},
+		{"stalled old session", 12 * w, 0, []int64{2}},
+	} {
+		dropped = nil
+		got := seqs(trimBuffer(mk(0, w/2, 2*w+w/2), t0.Add(c.now), t0.Add(c.old), w))
+		if fmt.Sprint(got) != fmt.Sprint(c.keep) || len(dropped)+len(got) != 3 {
+			t.Errorf("%s: kept %v (dropped %v), want %v", c.name, got, dropped, c.keep)
+		}
+	}
+}
