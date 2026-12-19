@@ -57,6 +57,12 @@ news. Fetch it from `GET /dgw/v1/guilds` instead.
 
 ## Guild state
 
+A framework that starts from scratch can take its start-up state from
+`GET /dgw/v1/ready?shard=p&shards=n`: a READY for the shard, then a
+GUILD_CREATE for each of its guilds, one dispatch per line, in Discord's
+format. Consume the shard's events first, then fetch: an event of a guild
+at or before that guild's `asOf` is already in its payload.
+
 To keep guild state, receive the events in `cachedEvents` below, then:
 
 1. Start consuming a partition, then fetch

@@ -43,6 +43,42 @@
           "application": { "description": "READY's partial application (id, flags).", "type": "object" }
         }
       },
+      "ReadyLine": {
+        "description": "One line of GET /dgw/v1/ready: READY, or GUILD_CREATE.",
+        "oneOf": [{ "$ref": "#/components/schemas/ReadyDispatch" }, { "$ref": "#/components/schemas/GuildCreateDispatch" }]
+      },
+      "ReadyDispatch": {
+        "description": "READY for one shard: the bot's user and application, and every guild of the shard listed unavailable. Discord's own READY, without session_id, resume_gateway_url and the fields dgw does not cache (user_settings, relationships, private_channels, read_state, presences, guild_join_requests, and so on).",
+        "type": "object", "required": ["t", "d"],
+        "properties": {
+          "t": { "const": "READY" },
+          "d": {
+            "type": "object", "required": ["v", "user", "application", "shard", "guilds"],
+            "properties": {
+              "v": { "const": 10 },
+              "user": { "description": "Discord's user object for the bot.", "type": "object" },
+              "application": { "description": "READY's partial application (id, flags).", "type": "object" },
+              "shard": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 2, "maxItems": 2, "description": "[shard id, shard count]." },
+              "guilds": {
+                "type": "array",
+                "items": {
+                  "type": "object", "required": ["id", "unavailable"],
+                  "properties": { "id": { "type": "string" }, "unavailable": { "const": true } }
+                }
+              }
+            }
+          }
+        }
+      },
+      "GuildCreateDispatch": {
+        "description": "A guild of the shard, as Discord's GUILD_CREATE (guild data, channels, roles and active threads), with the position of its last change.",
+        "type": "object", "required": ["t", "d", "asOf"],
+        "properties": {
+          "t": { "const": "GUILD_CREATE" },
+          "d": { "type": "object", "required": ["id"], "description": "Discord's GUILD_CREATE payload; members, presences and voice_states are not cached and are absent." },
+          "asOf": { "$ref": "#/components/schemas/Position" }
+        }
+      },
       "Error": {
         "description": "An error from dgw's own endpoints; code is in errors.json (where: http).",
         "type": "object", "required": ["code", "message"],
@@ -130,6 +166,23 @@
         ],
         "responses": {
           "200": { "description": "NDJSON, one Guild per line. A cut stream ends early.", "content": { "application/x-ndjson": { "schema": { "$ref": "#/components/schemas/Guild" } } } },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/dgw/v1/ready": {
+      "get": {
+        "description": "A framework's start-up state in Discord's dispatch format, as NDJSON: one line per dispatch, the READY first, then a GUILD_CREATE for each available guild of the shard. READY lists every guild of the shard, unavailable (as Discord does), so a client knows what to expect: a stream that ends before every listed guild has arrived was cut, and is fetched again. Each GUILD_CREATE has asOf, the position of the guild's last change; events of that guild at or before it are already in the payload. READY leaves out session_id and resume_gateway_url (the sessions are dgw's, and must not be resumed by a client) and the fields dgw does not cache (see the Guild schema). Replay the lines to a framework as dispatches, then the events of the shard. A guild that left during the fetch is listed without a GUILD_CREATE; its GUILD_DELETE event follows on the queue.",
+        "security": [{ "restSecret": [] }],
+        "parameters": [
+          { "name": "shard", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 65534, "default": 0 } },
+          { "name": "shards", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 1 } }
+        ],
+        "responses": {
+          "200": { "description": "NDJSON, one dispatch per line: READY first, then GUILD_CREATE lines. A cut stream ends early.", "content": { "application/x-ndjson": { "schema": { "$ref": "#/components/schemas/ReadyLine" } } } },
           "400": { "$ref": "#/components/responses/Error" },
           "401": { "$ref": "#/components/responses/Error" },
           "404": { "$ref": "#/components/responses/Error" },

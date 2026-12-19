@@ -42,6 +42,20 @@ func stateGet(t *testing.T, url, auth string) (int, string) {
 				spectest.Validate(t, schemas+"Guild", []byte(line))
 			}
 		}
+	case strings.HasSuffix(path, "/ready"):
+		for _, line := range strings.Split(strings.TrimSpace(b.String()), "\n") {
+			var kind struct {
+				T string `json:"t"`
+			}
+			if err := json.Unmarshal([]byte(line), &kind); err != nil {
+				t.Fatalf("ready line %q: %v", line, err)
+			}
+			ref := "ReadyDispatch"
+			if kind.T == "GUILD_CREATE" {
+				ref = "GuildCreateDispatch"
+			}
+			spectest.Validate(t, schemas+ref, []byte(line))
+		}
 	default:
 		spectest.Validate(t, schemas+"Guild", []byte(b.String()))
 	}
@@ -145,6 +159,9 @@ func TestCacheOff(t *testing.T) {
 	}
 	if code, body := stateGet(t, base+"/guilds/4194304", "Bot sec"); code != 404 || !strings.Contains(body, "CACHE_OFF") {
 		t.Fatalf("guild: %d %s", code, body)
+	}
+	if code, body := stateGet(t, base+"/ready", "Bot sec"); code != 404 || !strings.Contains(body, "CACHE_OFF") {
+		t.Fatalf("ready: %d %s", code, body)
 	}
 	waitFor(t, "self", func() bool { code, _ := stateGet(t, base+"/self", "Bot sec"); return code == 200 })
 }
