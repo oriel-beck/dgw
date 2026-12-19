@@ -1,11 +1,13 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"strings"
 	"testing"
 
+	"github.com/oriel-beck/dgw/internal/joinkey"
 	"github.com/oriel-beck/dgw/test/fakediscord"
 )
 
@@ -41,19 +43,47 @@ func TestRESTProxyGeneratedSecret(t *testing.T) {
 	}
 }
 
-// The generated secret is kept in the store, so instances keep working
-// across restarts.
+// The generated secret is kept in the store, sealed with TOKEN_KEY, so
+// instances keep working across restarts; one saved unsealed by an older
+// dgw is sealed on first use.
 func TestGeneratedSecretKept(t *testing.T) {
-	st := openStore(t)
-	a, err := generatedSecret(context.Background(), st)
+	ctx := context.Background()
+	tk, _ := joinkey.NewTokenKey()
+	box, err := joinkey.NewBox(tk)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := generatedSecret(context.Background(), st)
+	st := openStore(t)
+	a, err := generatedSecret(ctx, st, box, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := generatedSecret(ctx, st, box, 1)
 	if err != nil || a != b || len(a) != 64 {
 		t.Fatalf("%q %q %v", a, b, err)
 	}
-	if c, _ := generatedSecret(context.Background(), openStore(t)); c == a {
+	if raw, _, _ := st.LoadValue(ctx, keyRESTSecret); bytes.Contains(raw, []byte(a)) {
+		t.Fatal("the REST secret is saved in plain text")
+	}
+	if _, _, err := loadRESTSecret(ctx, st, box, 2); err == nil {
+		t.Fatal("the secret opened for another bot")
+	}
+	if c, _ := generatedSecret(ctx, openStore(t), box, 1); c == a {
 		t.Fatal("two stores share a secret")
+	}
+
+	old := openStore(t)
+	plain := strings.Repeat("ab", 32)
+	if err := old.SaveValue(ctx, keyRESTSecret, []byte(plain)); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := generatedSecret(ctx, old, box, 1); err != nil || s != plain {
+		t.Fatalf("an unsealed secret: %q %v", s, err)
+	}
+	if raw, _, _ := old.LoadValue(ctx, keyRESTSecret); bytes.Contains(raw, []byte(plain)) {
+		t.Fatal("the old secret was not sealed")
+	}
+	if s, ok, err := loadRESTSecret(ctx, old, box, 1); err != nil || !ok || s != plain {
+		t.Fatalf("after sealing: %q %v %v", s, ok, err)
 	}
 }

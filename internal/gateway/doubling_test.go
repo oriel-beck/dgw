@@ -149,7 +149,7 @@ func (d *doubling) run() (st store.Store, stop func()) {
 	t := d.t
 	root := d.db.Open(t)
 	mask, _ := spec.ParseNames([]string{"GUILD_MESSAGES"})
-	cfg := Config{
+	cfg := Config{box: testBox(),
 		Token: d.srv.Token(), APIURL: d.srv.URL() + "/api/v10", AMQPURL: rabbit.URL, Namespace: d.ns,
 		Intents: mask, IdentifyInterval: 10 * time.Millisecond, Logger: logger(), Store: root,
 		restSecret: "sec", ReshardCheck: 100 * time.Millisecond,

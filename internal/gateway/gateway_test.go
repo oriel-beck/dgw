@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/oriel-beck/dgw/internal/broker"
 	"github.com/oriel-beck/dgw/internal/control"
+	"github.com/oriel-beck/dgw/internal/joinkey"
 	"github.com/oriel-beck/dgw/internal/session"
 	"github.com/oriel-beck/dgw/internal/store"
 	"github.com/oriel-beck/dgw/internal/testutil"
@@ -92,7 +94,7 @@ func startGatewayWith(t *testing.T, ns string, fcfg fakediscord.Config, tweak fu
 	cfg := Config{
 		Token: srv.Token(), APIURL: srv.URL() + "/api/v10", AMQPURL: rabbit.URL, Namespace: ns,
 		Intents: mask, IdentifyInterval: 10 * time.Millisecond, Logger: logger(), Store: e.store,
-		Session: func(c *session.Config) { c.MinBackoff = 20 * time.Millisecond },
+		Session: func(c *session.Config) { c.MinBackoff = 20 * time.Millisecond }, box: testBox(),
 	}
 	if tweak != nil {
 		tweak(&cfg)
@@ -350,7 +352,7 @@ func TestDisallowedIntentStops(t *testing.T) {
 	srv := fakediscord.New(fakediscord.Config{NoPrivileged: true})
 	defer srv.Close()
 	mask, _ := spec.ParseNames([]string{"GUILD_MEMBERS"})
-	err := Run(context.Background(), Config{
+	err := Run(context.Background(), Config{box: testBox(),
 		Token: srv.Token(), APIURL: srv.URL() + "/api/v10", AMQPURL: rabbit.URL, Namespace: "refused",
 		Intents: mask, Logger: logger(), Store: openStore(t),
 	})
@@ -464,7 +466,7 @@ func TestBotEndpoint(t *testing.T) {
 	done := make(chan error, 1)
 	var asked atomic.Uint64
 	go func() {
-		done <- Run(ctx, Config{Token: srv.Token(), APIURL: srv.URL() + "/api/v10", AMQPURL: rabbit.URL,
+		done <- Run(ctx, Config{box: testBox(), Token: srv.Token(), APIURL: srv.URL() + "/api/v10", AMQPURL: rabbit.URL,
 			Namespace: "botep", IdentifyInterval: 10 * time.Millisecond, Logger: logger(), Store: openStore(t),
 			Intents: 1 | 1<<9, // GUILDS, GUILD_MESSAGES
 			Session: func(c *session.Config) { c.MinBackoff = 20 * time.Millisecond },
@@ -519,4 +521,19 @@ func TestBotEndpoint(t *testing.T) {
 	if _, err := c.QueueDeclarePassive(rep.Queues[0], true, false, false, false, nil); err == nil {
 		t.Errorf("%s exists on the control vhost", rep.Queues[0])
 	}
+}
+
+var (
+	testBoxOnce sync.Once
+	testBoxV    *joinkey.Box
+)
+
+// testBox seals the REST secrets of bots that tests run without the bot
+// manager.
+func testBox() *joinkey.Box {
+	testBoxOnce.Do(func() {
+		tk, _ := joinkey.NewTokenKey()
+		testBoxV, _ = joinkey.NewBox(tk)
+	})
+	return testBoxV
 }

@@ -256,7 +256,7 @@ func (cc *clusterControl) runBot(ctx context.Context, cfg Config) error {
 			return fmt.Errorf("the bot's RabbitMQ endpoint: %w", err)
 		}
 	}
-	secret, err := generatedSecret(ctx, st)
+	secret, err := generatedSecret(ctx, st, cfg.box, appID)
 	if err != nil {
 		return fmt.Errorf("REST proxy secret: %w", err)
 	}

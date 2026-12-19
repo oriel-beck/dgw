@@ -107,7 +107,7 @@ func testCacheSurvivesResume(t *testing.T, db testutil.StoreDB) {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
 		go func() {
-			done <- Run(ctx, Config{
+			done <- Run(ctx, Config{box: testBox(),
 				Token: srv.Token(), APIURL: srv.URL() + "/api/v10", AMQPURL: rabbit.URL, Namespace: "resume-" + db.Kind,
 				Intents: mask, IdentifyInterval: 10 * time.Millisecond, Logger: logger(), Store: st,
 				restSecret: "sec", Session: func(c *session.Config) { c.MinBackoff = 20 * time.Millisecond },

@@ -23,6 +23,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/oriel-beck/dgw/internal/cache"
+	"github.com/oriel-beck/dgw/internal/joinkey"
 	"github.com/oriel-beck/dgw/internal/rest"
 	"github.com/oriel-beck/dgw/internal/store"
 )
@@ -260,7 +261,7 @@ func (b *botHTTP) setBot(ctx context.Context, cfg Config, appID uint64, st store
 	secret, shared := cfg.restSecret, ""
 	if secret == "" {
 		var err error
-		if secret, err = generatedSecret(ctx, st); err != nil {
+		if secret, err = generatedSecret(ctx, st, cfg.box, appID); err != nil {
 			return "", fmt.Errorf("REST proxy secret: %w", err)
 		}
 		shared = secret
@@ -273,20 +274,55 @@ func (b *botHTTP) setBot(ctx context.Context, cfg Config, appID uint64, st store
 	return shared, nil
 }
 
-func generatedSecret(ctx context.Context, st store.Store) (string, error) {
-	b, ok, err := st.LoadValue(ctx, keyRESTSecret)
-	if err != nil {
-		return "", err
+// restSecretLabel seals a bot's REST secret in its store.
+func restSecretLabel(app uint64) string { return "restsecret:" + strconv.FormatUint(app, 10) }
+
+// loadRESTSecret returns bot app's saved REST secret, sealed with
+// TOKEN_KEY. A secret saved unsealed by an older dgw is sealed now.
+func loadRESTSecret(ctx context.Context, st store.Store, box *joinkey.Box, app uint64) (secret string, ok bool, err error) {
+	if box == nil {
+		return "", false, errors.New("no TOKEN_KEY to open the REST secret with")
 	}
-	if ok && len(b) > 0 {
-		return string(b), nil
+	b, ok, err := st.LoadValue(ctx, keyRESTSecret)
+	if err != nil || !ok || len(b) == 0 {
+		return "", false, err
+	}
+	plain, err := box.Open(restSecretLabel(app), b)
+	if err == nil {
+		return string(plain), true, nil
+	}
+	if !isPlainSecret(b) {
+		return "", false, fmt.Errorf("the bot's REST secret: %w", err)
+	}
+	if err := st.SaveValue(ctx, keyRESTSecret, box.Seal(restSecretLabel(app), b)); err != nil {
+		return "", false, err
+	}
+	return string(b), true, nil
+}
+
+// isPlainSecret reports whether b is a secret as older versions saved it:
+// 64 hex digits.
+func isPlainSecret(b []byte) bool {
+	if len(b) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(string(b))
+	return err == nil
+}
+
+// generatedSecret returns bot app's REST secret, generating and saving
+// (sealed) one the first time.
+func generatedSecret(ctx context.Context, st store.Store, box *joinkey.Box, app uint64) (string, error) {
+	secret, ok, err := loadRESTSecret(ctx, st, box, app)
+	if err != nil || ok {
+		return secret, err
 	}
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
 		return "", err
 	}
-	secret := hex.EncodeToString(raw)
-	return secret, st.SaveValue(ctx, keyRESTSecret, []byte(secret))
+	secret = hex.EncodeToString(raw)
+	return secret, st.SaveValue(ctx, keyRESTSecret, box.Seal(restSecretLabel(app), []byte(secret)))
 }
 
 // defaultURL is the proxy's URL for instances when REST_URL is unset.

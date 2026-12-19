@@ -508,7 +508,7 @@ func (m *manager) start(b *bot) {
 	ctx, cancel := context.WithCancel(m.ctx)
 	b.running, b.cancel, b.leaveCh = true, cancel, make(chan struct{})
 	cfg := m.cfg.Bot
-	cfg.Token, cfg.Store, cfg.front = b.token, m.cfg.Store, m.front
+	cfg.Token, cfg.Store, cfg.front, cfg.box = b.token, m.cfg.Store, m.front, m.cfg.Box
 	cfg.stopOnRejectedToken, cfg.leave, cfg.Logger = true, b.leaveCh, m.log
 	cfg.Broker = func(_ context.Context, app uint64) (broker.Endpoint, error) {
 		if app != b.app {

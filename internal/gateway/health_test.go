@@ -101,7 +101,7 @@ func TestRejectedTokenWaits(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, Config{Token: srv.Token(), APIURL: srv.URL() + "/api/v10", AMQPURL: rabbit.URL,
+		done <- Run(ctx, Config{box: testBox(), Token: srv.Token(), APIURL: srv.URL() + "/api/v10", AMQPURL: rabbit.URL,
 			Namespace: "badtoken", IdentifyInterval: 10 * time.Millisecond, Logger: logger(), Store: openStore(t),
 			RESTListen: addr, TokenRecheck: 300 * time.Millisecond,
 			Session: func(c *session.Config) { c.MinBackoff = 20 * time.Millisecond }})
@@ -160,7 +160,7 @@ func TestRejectedTokenShutdown(t *testing.T) {
 	srv.SetTokenValid(false)
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
-	err := Run(ctx, Config{Token: srv.Token(), APIURL: srv.URL() + "/api/v10", AMQPURL: "amqp://127.0.0.1:1",
+	err := Run(ctx, Config{box: testBox(), Token: srv.Token(), APIURL: srv.URL() + "/api/v10", AMQPURL: "amqp://127.0.0.1:1",
 		Logger: logger(), Store: openStore(t)})
 	if err != nil {
 		t.Fatal(err)

@@ -132,10 +132,10 @@ func RunREST(ctx context.Context, cfg RESTRoleConfig) error {
 
 // restBot is a bot served by the active rest process.
 type restBot struct {
-	token  []byte
-	secret string
-	remove func()
-	cancel context.CancelFunc
+	token     []byte // sealed, as saved
+	rawSecret []byte // sealed, as saved
+	remove    func()
+	cancel    context.CancelFunc
 }
 
 // serveBots keeps a proxy for every joined bot until ctx ends.
@@ -157,12 +157,17 @@ func serveBots(ctx context.Context, cfg RESTRoleConfig, f *front, log *slog.Logg
 				if err != nil || !ok {
 					continue
 				}
-				secret, ok, err := st.LoadValue(ctx, keyRESTSecret)
+				rawSecret, ok, err := st.LoadValue(ctx, keyRESTSecret)
 				if err != nil || !ok {
 					continue // control has not finished setting the bot up
 				}
 				seen[app] = true
-				if b := bots[app]; b != nil && bytes.Equal(b.token, sealed) && b.secret == string(secret) {
+				if b := bots[app]; b != nil && bytes.Equal(b.token, sealed) && bytes.Equal(b.rawSecret, rawSecret) {
+					continue
+				}
+				secret, ok, err := loadRESTSecret(ctx, st, cfg.Box, app)
+				if err != nil || !ok {
+					log.Error("cannot open a bot's REST secret", "app", app, "err", err)
 					continue
 				}
 				token, err := cfg.Box.Open(tokenLabel(app), sealed)
@@ -193,7 +198,7 @@ func serveBots(ctx context.Context, cfg RESTRoleConfig, f *front, log *slog.Logg
 				bh.status.proxy.SetSecret(string(secret))
 				bh.status.state.Store(&state)
 				bh.set(app, string(secret))
-				bots[app] = &restBot{token: sealed, secret: string(secret), remove: f.add(bh), cancel: cancel}
+				bots[app] = &restBot{token: sealed, rawSecret: rawSecret, remove: f.add(bh), cancel: cancel}
 				blog.Info("serving the bot's REST proxy")
 			}
 			for app, b := range bots {

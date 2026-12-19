@@ -20,6 +20,7 @@ import (
 	"github.com/oriel-beck/dgw/internal/cache"
 	"github.com/oriel-beck/dgw/internal/control"
 	"github.com/oriel-beck/dgw/internal/discord"
+	"github.com/oriel-beck/dgw/internal/joinkey"
 	"github.com/oriel-beck/dgw/internal/rest"
 	"github.com/oriel-beck/dgw/internal/session"
 	"github.com/oriel-beck/dgw/internal/shard"
@@ -116,6 +117,9 @@ type Config struct {
 	front               *front
 	stopOnRejectedToken bool
 	leave               <-chan struct{}
+	// box seals the bot's REST secret (TOKEN_KEY); the bot manager sets
+	// it.
+	box *joinkey.Box
 	// onApp is called with the application ID once it is known.
 	onApp func(appID uint64)
 }
