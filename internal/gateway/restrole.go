@@ -69,9 +69,10 @@ func RunREST(ctx context.Context, cfg RESTRoleConfig) error {
 		return err
 	}
 	defer f.stop(10 * time.Second)
+	checker := newTokenChecker(cfg.Box, cfg.APIURL, log)
 	forward := func(w http.ResponseWriter, r *http.Request) bool {
 		if active.Load() {
-			return false
+			return checker.serve(w, r)
 		}
 		if p := fwd.Load(); p != nil {
 			p.ServeHTTP(w, r)

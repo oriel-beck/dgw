@@ -190,7 +190,8 @@ func TestClusterControl(t *testing.T) {
 		}
 		defer resp.Body.Close()
 		body, _ := io.ReadAll(resp.Body)
-		return strings.Contains(string(body), `dgw_rest_requests_total{app="6001"`)
+		return strings.Contains(string(body), `dgw_rest_requests_total{app="6001"`) &&
+			strings.Contains(string(body), `dgw_rest_token_checks_total{result="ok"}`)
 	})
 	a.SetChannel(g1, map[string]any{"id": "77", "name": "a"})
 	nextEvent(t, msgs, "CHANNEL_CREATE")

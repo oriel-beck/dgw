@@ -215,6 +215,9 @@ func runActiveControl(ctx context.Context, cfg ControlConfig, cl store.Cluster, 
 
 	bcfg := cfg.Bots
 	bcfg.runner = cc.runBot
+	// Only the rest role talks to Discord: joining bots' tokens are
+	// checked through it too.
+	bcfg.checkToken = restRoleTokenCheck(cfg.Bots.Bot.RESTURL, cfg.Bots.Box, log)
 	return RunBots(ctx, bcfg)
 }
 

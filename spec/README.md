@@ -94,6 +94,13 @@ Point your REST client at the reply's `restUrl` and send
 Discord's rate limits; responses it answers itself carry
 `X-Dgw-Local: true`.
 
+In a cluster, the `rest` processes also answer token checks from `control`:
+`GET /api/v10/applications/@me` with a joining bot's token as
+`Authorization: Bot <token>` and `X-Dgw-Token-Check` set to the base64url
+(no padding) HMAC-SHA256 of the token, label `token-check`, under a key
+derived from `TOKEN_KEY`. They pass Discord's response through, or answer
+403 (local) for a wrong proof. Clients never send this header.
+
 ## Versions
 
 Every request carries `v`. `dgw` accepts the current major version and the

@@ -3,7 +3,9 @@ package joinkey
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -17,6 +19,7 @@ import (
 // swapped for another.
 type Box struct {
 	aead cipher.AEAD
+	mac  []byte // HMAC key derived from TOKEN_KEY, for MAC
 }
 
 // NewTokenKey returns a new random TOKEN_KEY: 32 bytes, unpadded
@@ -59,7 +62,20 @@ func NewBox(key string) (*Box, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Box{aead: aead}, nil
+	h := hmac.New(sha256.New, raw)
+	h.Write([]byte("dgw mac key v1"))
+	return &Box{aead: aead, mac: h.Sum(nil)}, nil
+}
+
+// MAC authenticates data, bound to label, with a key derived from
+// TOKEN_KEY: dgw processes sharing TOKEN_KEY can prove a request came from
+// one of them.
+func (b *Box) MAC(label string, data []byte) []byte {
+	h := hmac.New(sha256.New, b.mac)
+	h.Write([]byte(label))
+	h.Write([]byte{0})
+	h.Write(data)
+	return h.Sum(nil)
 }
 
 // Seal encrypts plain, bound to label.

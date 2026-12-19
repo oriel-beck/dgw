@@ -113,3 +113,25 @@ func hashUnchecked(key string) string {
 	sum := argon2.IDKey([]byte(key), salt, 1, minMemoryKiB, 1, hashLen)
 	return "$argon2id$v=19$m=19456,t=1,p=1$" + b64.EncodeToString(salt) + "$" + b64.EncodeToString(sum)
 }
+
+// MAC depends on the label, the data and TOKEN_KEY, and is stable for a
+// key.
+func TestBoxMAC(t *testing.T) {
+	k1, _ := NewTokenKey()
+	k2, _ := NewTokenKey()
+	a, _ := NewBox(k1)
+	a2, _ := NewBox(k1)
+	b, _ := NewBox(k2)
+	m := a.MAC("l", []byte("data"))
+	if len(m) != 32 || !bytes.Equal(m, a2.MAC("l", []byte("data"))) {
+		t.Fatal("MAC is not stable for one TOKEN_KEY")
+	}
+	for name, o := range map[string][]byte{
+		"label": a.MAC("m", []byte("data")), "data": a.MAC("l", []byte("datb")),
+		"key": b.MAC("l", []byte("data")), "split": a.MAC("ld", []byte("ata")),
+	} {
+		if bytes.Equal(m, o) {
+			t.Errorf("another %s gives the same MAC", name)
+		}
+	}
+}

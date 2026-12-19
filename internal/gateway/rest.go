@@ -230,7 +230,7 @@ func (f *front) health(mux *http.ServeMux) {
 	})
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
-		&collector{bots: f.list}, eventsPublished)
+		&collector{bots: f.list}, eventsPublished, tokenChecks)
 	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 }
 

@@ -66,6 +66,10 @@ type BotsConfig struct {
 	// runner runs one bot (default Run, which runs everything in this
 	// process); cluster control runs only its control side.
 	runner func(ctx context.Context, cfg Config) error
+	// checkToken reads a joining bot's application with its token
+	// (default: GET /applications/@me at Bot.APIURL); cluster control
+	// asks the rest role.
+	checkToken func(ctx context.Context, token string) (discord.Application, error)
 }
 
 // Saved values: in each bot's store, and the bootstrap password in the
@@ -947,8 +951,14 @@ func (m *manager) join(ctx context.Context, j joinJob) joinResult {
 	}
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	api := &discord.Client{BaseURL: m.cfg.Bot.APIURL, Token: j.token, HTTP: &http.Client{Timeout: 15 * time.Second}}
-	app, err := api.Application(cctx)
+	check := m.cfg.checkToken
+	if check == nil {
+		check = func(ctx context.Context, token string) (discord.Application, error) {
+			api := &discord.Client{BaseURL: m.cfg.Bot.APIURL, Token: token, HTTP: &http.Client{Timeout: 15 * time.Second}}
+			return api.Application(ctx)
+		}
+	}
+	app, err := check(cctx, j.token)
 	if rejected(err) {
 		return joinResult{job: j, tokenBad: true}
 	}

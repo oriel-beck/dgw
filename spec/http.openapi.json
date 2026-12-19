@@ -83,7 +83,8 @@
       "description": "The REST proxy: Discord's REST API under the same paths, sent within Discord's rate limits with the bot token. Any method, headers, user agent and multipart body. Interaction callbacks and webhook routes with their own token need no secret.",
       "parameters": [
         { "name": "path", "in": "path", "required": true, "schema": { "type": "string" } },
-        { "name": "X-Dgw-Service", "in": "header", "description": "Optional: the caller's service name, for metrics.", "schema": { "type": "string" } }
+        { "name": "X-Dgw-Service", "in": "header", "description": "Optional: the caller's service name, for metrics.", "schema": { "type": "string" } },
+        { "name": "X-Dgw-Token-Check", "in": "header", "description": "Internal to a cluster: control's proof for a token check (GET applications/@me with a joining bot's token), see README.md. Clients never send it; a wrong proof is answered 403 (X-Dgw-Local: true).", "schema": { "type": "string" } }
       ],
       "get": {
         "security": [{ "restSecret": [] }],
