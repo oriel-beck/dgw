@@ -616,6 +616,7 @@ Add PostgreSQL, the three roles, leases, epochs, shard moves and standbys. Add b
 - **Done when** killing a worker moves its shards, and they resume elsewhere without loss.
 - **Done when** killing the active `control` or `rest` process recovers within 45 seconds.
 - **Done when** a PostgreSQL outage does not stop open sessions from publishing.
+- **Done when** doubling the shard count in a cluster under traffic loses nothing, logs in only the new shards, and a `control` failover afterwards needs no login.
 
 - **Done when** a second bot registering starts its shards with no operator action, and the first bot sees no change.
 - **Done when** a bot with no instances for `BOT_TTL` has its sessions closed and its token, state, queues and vhost deleted.
