@@ -149,8 +149,16 @@ The body is Discord’s `d` value, byte for byte. Everything else travels in AMQ
 | `x-dgw-v` | Protocol version, `1` |
 | `x-dgw-shard` | `<shard id>/<shard count>` |
 | `x-dgw-pos` | `<epoch>-<n>`. Later events for a guild always have a higher position, also after a shard moves. |
+| `x-dgw-received-ms` | When the worker received it, in Unix milliseconds. `timestamp` holds whole seconds only, AMQP’s limit. |
 
 Delivery is at least once, so instances must tolerate duplicates.
+
+`x-dgw-received-ms` is the moment the worker read the event from Discord’s connection. Use it for:
+
+- **Latency.** An instance subtracts it from its own clock when it handles the event, and gets the time the event spent in `dgw`, RabbitMQ and its own queue. A gap that keeps growing means the consumers fall behind. The load tests measure the 50 ms target with it.
+- **Timing within a second,** in logs and traces, where `timestamp` cannot tell events apart.
+
+It is not part of the event’s identity. A replayed event keeps its `message_id` but carries a new receive time, so deduplicate by `message_id` and order by `x-dgw-pos`, never by this header. Small values are only as accurate as the clocks of the worker and the instance, so keep both synced (NTP).
 
 ## Registration protocol
 
