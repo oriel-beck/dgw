@@ -44,13 +44,16 @@ func RedisPrefix(app uint64) string {
 // back in position. Returns the number of rows applied, or -1 when
 // refused.
 //
-// KEYS[1] = the guild hash, KEYS[2] = the guild set, KEYS[3] = the fence
-// of the guild's shard.
+// KEYS[1] = the guild hash, KEYS[2] = the guild set, KEYS[3...] = the
+// fences of the guild's shard, one per shard count the process runs (two
+// while the count doubles).
 // ARGV[1] = writer, ARGV[2] = guild ID, then five per row:
 // op (set|del|drop), field, epoch, seq, value.
 var saveGuild = valkey.NewLuaScript(`
 local w = tonumber(ARGV[1])
-if w < tonumber(redis.call('GET', KEYS[3]) or '0') then return -1 end
+for i = 3, #KEYS do
+  if w < tonumber(redis.call('GET', KEYS[i]) or '0') then return -1 end
+end
 local hw = tonumber(redis.call('HGET', KEYS[1], 'w') or '0')
 if w < hw then return -1 end
 if w > hw then redis.call('HSET', KEYS[1], 'w', ARGV[1]) end
@@ -102,20 +105,38 @@ type RedisSink struct {
 	rdb    valkey.Client
 	prefix string
 	log    *slog.Logger
-	count  atomic.Int64 // the shard count, for the fences (0: none set)
+	counts atomic.Pointer[[]int] // the shard counts, for the fences (none: none set)
 }
 
 // SetShardCount sets the bot's shard count, which picks the fence each
 // guild's writes are checked against. Before it is set, only the guilds'
 // own writer epochs are checked.
-func (r *RedisSink) SetShardCount(count int) { r.count.Store(int64(count)) }
+func (r *RedisSink) SetShardCount(count int) { r.SetShardCounts(count) }
 
-func (r *RedisSink) fenceKey(gid uint64, count int64) string {
-	if count <= 0 {
-		return r.prefix + "f:0:0" // never set
+// SetShardCounts sets the shard counts the process runs shards of: while
+// the count doubles, shards of N and 2N. A write is checked against the
+// guild's fence under each.
+func (r *RedisSink) SetShardCounts(counts ...int) {
+	var cs []int
+	for _, c := range counts {
+		if c > 0 {
+			cs = append(cs, c)
+		}
 	}
-	shard := (gid >> 22) % uint64(count)
-	return r.prefix + "f:" + strconv.FormatInt(count, 10) + ":" + strconv.FormatUint(shard, 10)
+	r.counts.Store(&cs)
+}
+
+// fenceKeys returns the keys of guild gid's fences.
+func (r *RedisSink) fenceKeys(gid uint64, counts []int) []string {
+	if len(counts) == 0 {
+		return []string{r.prefix + "f:0:0"} // never set
+	}
+	out := make([]string, len(counts))
+	for i, count := range counts {
+		shard := (gid >> 22) % uint64(count)
+		out[i] = r.prefix + "f:" + strconv.Itoa(count) + ":" + strconv.FormatUint(shard, 10)
+	}
+	return out
 }
 
 // raiseFence sets a fence to ARGV[1] unless it is higher already.
@@ -196,10 +217,14 @@ func (r *RedisSink) SaveCache(ctx context.Context, rows []store.CacheRow) error 
 		b.args = append(b.args, op, field(row),
 			strconv.FormatInt(row.Epoch, 10), strconv.FormatInt(row.Seq, 10), value)
 	}
-	count := r.count.Load()
+	var counts []int
+	if p := r.counts.Load(); p != nil {
+		counts = *p
+	}
 	calls := make([]valkey.LuaExec, len(order))
 	for i, b := range order {
-		calls[i] = valkey.LuaExec{Keys: []string{r.guildKey(b.gid), r.setKey(), r.fenceKey(b.gid, count)}, Args: b.args}
+		keys := append([]string{r.guildKey(b.gid), r.setKey()}, r.fenceKeys(b.gid, counts)...)
+		calls[i] = valkey.LuaExec{Keys: keys, Args: b.args}
 	}
 	for i, res := range saveGuild.ExecMulti(ctx, r.rdb, calls...) {
 		n, err := res.AsInt64()
@@ -372,6 +397,9 @@ func NewRedis(rdb valkey.Client, app uint64, writer int64, log *slog.Logger) *Re
 
 // SetShardCount: see RedisSink.SetShardCount.
 func (c *Redis) SetShardCount(count int) { c.sink.SetShardCount(count) }
+
+// SetShardCounts: see RedisSink.SetShardCounts.
+func (c *Redis) SetShardCounts(counts ...int) { c.sink.SetShardCounts(counts...) }
 
 // Fence: see RedisSink.Fence.
 func (c *Redis) Fence(ctx context.Context, shardID, count int, writer int64) error {

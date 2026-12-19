@@ -189,3 +189,69 @@ func TestRedisShardWriters(t *testing.T) {
 		t.Fatal("ForgetShard kept the guild")
 	}
 }
+
+// While a cluster doubles the shard count, a split's successors take
+// their old shard's guilds over in the same process: the rows carry the
+// successor's lease epoch (the higher count wins), writes are checked
+// against the fences of both counts, and a writer below a successor's
+// fence is refused.
+func TestRedisSplitFences(t *testing.T) {
+	ctx := context.Background()
+	rdb, app := redisClient(t)
+	// Shard 1 of 2 holds 4194304 (shard 1 of 4) and 12582912 (shard 3 of 4).
+	a := NewRedis(rdb, app, 1, nil)
+	a.SetShardCount(2)
+	if err := a.Fence(ctx, 1, 2, 10); err != nil {
+		t.Fatal(err)
+	}
+	a.SetShardWriter(1, 2, 10)
+	a.Apply("GUILD_CREATE", json.RawMessage(guildCreate), Pos{1, 1})
+	a.Apply("GUILD_CREATE", json.RawMessage(`{"id":"12582912","name":"hi"}`), Pos{1, 2})
+	flush(t, a)
+
+	// The split: successors 1 and 3 of 4, leases 20 and 21.
+	a.SetShardWriter(1, 4, 20)
+	a.SetShardWriter(3, 4, 21)
+	a.SetShardCounts(2, 4)
+	a.mu.RLock()
+	w := a.writerFor(4194304)
+	a.mu.RUnlock()
+	if w != 20 {
+		t.Fatalf("writer %d, want the successor's 20", w)
+	}
+	flush(t, a)
+	for _, f := range [][3]int64{{1, 4, 20}, {3, 4, 21}} {
+		if err := a.Fence(ctx, int(f[0]), int(f[1]), f[2]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.DropShardWriter(1, 2)
+	a.Apply("CHANNEL_UPDATE", json.RawMessage(`{"id":"10","guild_id":"4194304","name":"split"}`), Pos{2, 1})
+	flush(t, a)
+	a.SetShardCounts(4)
+	a.Apply("GUILD_UPDATE", json.RawMessage(`{"id":"12582912","name":"hi2"}`), Pos{2, 2})
+	flush(t, a)
+
+	// A writer between the old fence and a successor's is refused.
+	b := NewRedis(rdb, app, 1, nil)
+	b.SetShardCounts(2, 4)
+	b.SetShardWriter(1, 2, 15)
+	b.Apply("GUILD_UPDATE", json.RawMessage(`{"id":"12582912","name":"stale"}`), Pos{3, 1})
+	b.Apply("GUILD_CREATE", json.RawMessage(`{"id":"29360128","name":"new on 3 of 4"}`), Pos{3, 2})
+	flush(t, b)
+
+	reader := NewRedis(rdb, app, 99, nil)
+	g, _ := guildOf(t, reader, 4194304)
+	if !eq(names(t, g.Channels), []string{"10:split", "11:voice"}) {
+		t.Fatalf("successor's write: %v", names(t, g.Channels))
+	}
+	hi, _ := guildOf(t, reader, 12582912)
+	var d struct{ Name string }
+	_ = json.Unmarshal(hi.Guild.Data, &d)
+	if d.Name != "hi2" {
+		t.Fatalf("guild 12582912 is %q, want hi2", d.Name)
+	}
+	if _, ok := guildOf(t, reader, 29360128); ok {
+		t.Fatal("a writer below the successor's fence added a guild")
+	}
+}

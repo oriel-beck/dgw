@@ -70,10 +70,9 @@ type Memory struct {
 	// off keeps only the bot user and application (CACHE=off).
 	off bool
 	// shardWriters, in a cluster, are the lease epochs of the shards this
-	// process runs (shard count writerCount): each guild's rows carry its
+	// process runs, by {count, shard}: each guild's rows carry its
 	// shard's. Others use writer.
-	writerCount  int
-	shardWriters map[int]int64
+	shardWriters map[[2]int]int64
 
 	mu     sync.RWMutex
 	guilds map[uint64]*guild
@@ -755,21 +754,31 @@ func (g *guild) status(gid uint64, writer int64) store.CacheRow {
 func (c *Memory) SetShardWriter(shard, count int, writer int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.writerCount != count {
-		c.writerCount, c.shardWriters = count, map[int]int64{}
+	if c.shardWriters == nil {
+		c.shardWriters = map[[2]int]int64{}
 	}
-	c.shardWriters[shard] = writer
+	c.shardWriters[[2]int{count, shard}] = writer
 }
 
-// writerFor is the writer epoch of guild gid's rows. Called with c.mu
-// held.
+// DropShardWriter forgets shard shard's (of count) writer but keeps its
+// guilds: a split's successors in this process own them now.
+func (c *Memory) DropShardWriter(shard, count int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.shardWriters, [2]int{count, shard})
+}
+
+// writerFor is the writer epoch of guild gid's rows: that of the shard
+// holding it, of the highest count if two do (a split's successor took
+// over from the old shard). Called with c.mu held.
 func (c *Memory) writerFor(gid uint64) int64 {
-	if c.writerCount > 0 {
-		if w, ok := c.shardWriters[int((gid>>22)%uint64(c.writerCount))]; ok {
-			return w
+	best, w := 0, c.writer
+	for k, v := range c.shardWriters {
+		if k[0] > best && int((gid>>22)%uint64(k[0])) == k[1] {
+			best, w = k[0], v
 		}
 	}
-	return c.writer
+	return w
 }
 
 // guildLoader is a Sink that loads some guilds only (RedisSink).
@@ -822,7 +831,7 @@ func (c *Memory) ForgetShard(shard, count int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.forgetLocked(func(id uint64) bool { return int((id>>22)%uint64(count)) == shard })
-	delete(c.shardWriters, shard)
+	delete(c.shardWriters, [2]int{count, shard})
 }
 
 func (c *Memory) forgetLocked(match func(uint64) bool) {
