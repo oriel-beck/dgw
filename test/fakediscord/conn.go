@@ -130,7 +130,11 @@ func (c *conn) writer() {
 		enc *zstd.Encoder
 	)
 	if c.zstd {
-		enc, _ = zstd.NewWriter(&buf, zstd.WithEncoderConcurrency(1))
+		// Discord's settings: level 6, window log 18 (256 KiB), from
+		// https://discord.com/blog/how-discord-reduced-websocket-traffic-by-40-percent.
+		// The window decides what each session costs the client.
+		enc, _ = zstd.NewWriter(&buf, zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(1<<18),
+			zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(6)))
 		defer enc.Close()
 	}
 	for {
