@@ -158,8 +158,11 @@ type Server struct {
 	cfg Config
 	hs  *httptest.Server
 
-	mu           sync.Mutex
-	sessions     map[string]*session
+	mu       sync.Mutex
+	sessions map[string]*session
+	// byShard indexes the sessions that may still get events by shard
+	// count, then shard ID, so Dispatch does not look at every session.
+	byShard      map[int]map[int][]*session
 	conns        map[*conn]struct{}
 	lastIdentify map[int]time.Time
 	remaining    int
@@ -198,6 +201,7 @@ func New(cfg Config) *Server {
 	s := &Server{
 		cfg:          cfg,
 		sessions:     map[string]*session{},
+		byShard:      map[int]map[int][]*session{},
 		conns:        map[*conn]struct{}{},
 		lastIdentify: map[int]time.Time{},
 		remaining:    cfg.SessionStartTotal,
@@ -465,21 +469,45 @@ func (s *Server) Dispatch(ev Event) int {
 	defer s.mu.Unlock()
 	now := time.Now()
 	n := 0
-	for _, ss := range s.sessions {
-		if !s.resumableLocked(ss, now) {
-			continue
-		}
+	for count, shards := range s.byShard {
 		shard := 0
 		if scope == spec.ScopeGuild {
-			shard = int((ev.GuildID >> 22) % uint64(ss.shardCount))
+			shard = int((ev.GuildID >> 22) % uint64(count))
 		}
-		if shard != ss.shardID || !spec.Allowed(ev.Name, scope, ss.intents) {
-			continue
+		list := shards[shard]
+		live := list[:0]
+		for _, ss := range list {
+			if !s.resumableLocked(ss, now) {
+				continue // dropped from the index for good
+			}
+			live = append(live, ss)
+			if spec.Allowed(ev.Name, scope, ss.intents) {
+				s.deliverLocked(ss, ev.Name, s.filterContent(ev.Name, scope, ss.intents, d))
+				n++
+			}
 		}
-		s.deliverLocked(ss, ev.Name, s.filterContent(ev.Name, scope, ss.intents, d))
-		n++
+		clear(list[len(live):])
+		switch {
+		case len(live) > 0:
+			shards[shard] = live
+		case list != nil:
+			delete(shards, shard)
+			if len(shards) == 0 {
+				delete(s.byShard, count)
+			}
+		}
 	}
 	return n
+}
+
+// indexLocked adds a new session to byShard.
+func (s *Server) indexLocked(ss *session) {
+	m := s.byShard[ss.shardCount]
+	if m == nil {
+		m = map[int][]*session{}
+		s.byShard[ss.shardCount] = m
+	}
+	m[ss.shardID] = append(m[ss.shardID], ss)
 }
 
 func (s *Server) deliverLocked(ss *session, name string, d []byte) {
@@ -494,7 +522,7 @@ func (s *Server) deliverLocked(ss *session, name string, d []byte) {
 	p = append(p, '}')
 	ss.buf = append(ss.buf, dispatch{seq: ss.seq, payload: p})
 	if over := len(ss.buf) - s.cfg.ReplayBuffer; over > 0 {
-		ss.buf = append(ss.buf[:0:0], ss.buf[over:]...)
+		ss.buf = ss.buf[over:] // append copies only the kept part when it grows
 	}
 	if ss.conn != nil {
 		ss.conn.enqueue(p)

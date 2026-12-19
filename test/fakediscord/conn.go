@@ -347,6 +347,7 @@ func (c *conn) identify(raw json.RawMessage) {
 	ss := &session{id: newSessionID(), shardID: shardID, shardCount: shardCount, intents: *d.Intents, conn: c,
 		presence: d.Presence}
 	s.sessions[ss.id] = ss
+	s.indexLocked(ss)
 	c.session = ss
 	c.setLatency(ss)
 
