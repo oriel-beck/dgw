@@ -111,6 +111,9 @@ func splitRun(t *testing.T, seed uint64, rate int) (dups, checked int) {
 	case <-time.After(10 * time.Second):
 		t.Fatalf("seed %d: the old session was not closed", seed)
 	}
+	// From here on the old shard skips its events (closing is set before
+	// Closed); a fixed delay after the switch would be late under load.
+	closed := time.Now()
 	select {
 	case <-old.Done():
 	case <-time.After(10 * time.Second):
@@ -119,6 +122,16 @@ func splitRun(t *testing.T, seed uint64, rate int) (dups, checked int) {
 	time.Sleep(time.Duration(100+rng.IntN(500)) * time.Millisecond)
 	close(stop)
 	<-trDone
+	// Under load the new shards can publish the last events a while after
+	// the traffic stops: wait for every event (up to 5s), not for a quiet
+	// moment, then for late duplicates.
+	tr.mu.Lock()
+	sent := map[string]int{}
+	for _, s := range tr.sent {
+		sent[s.key]++
+	}
+	tr.mu.Unlock()
+	pub.waitAll(sent, 5*time.Second)
 	pub.settle(200 * time.Millisecond)
 
 	got := map[string]int{}
@@ -132,7 +145,6 @@ func splitRun(t *testing.T, seed uint64, rate int) (dups, checked int) {
 		got[k]++
 		from[k], _ = m.Publishing.Headers["x-dgw-shard"].(string)
 	}
-	closed := switched.Add(time.Second + 300*time.Millisecond)
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 	want := map[string]int{}
@@ -151,9 +163,13 @@ func splitRun(t *testing.T, seed uint64, rate int) (dups, checked int) {
 			}
 		}
 	}
+	sentAt := map[string][]time.Duration{}
+	for _, x := range tr.sent {
+		sentAt[x.key] = append(sentAt[x.key], x.at.Sub(switched).Round(time.Millisecond))
+	}
 	for k, w := range want {
 		if got[k] < w {
-			t.Errorf("seed %d: %s published %d times, sent %d", seed, k, got[k], w)
+			t.Errorf("seed %d: %s published %d times, sent %d (at %v from the switch)", seed, k, got[k], w, sentAt[k])
 		}
 		if got[k] > w {
 			dups += got[k] - w

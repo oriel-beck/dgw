@@ -58,6 +58,27 @@ func (c *counting) settle(d time.Duration) {
 	}
 }
 
+// waitAll waits until every event in want (by eventKey) was published at
+// least that many times, or d passed.
+func (c *counting) waitAll(want map[string]int, d time.Duration) {
+	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		got := map[string]int{}
+		for _, m := range c.snapshot() {
+			got[eventKey(m.Publishing.Type, m.Publishing.Body)]++
+		}
+		done := true
+		for k, n := range want {
+			if got[k] < n {
+				done = false
+				break
+			}
+		}
+		if done {
+			return
+		}
+	}
+}
+
 func mustIntents(names ...string) uint64 {
 	m, err := spec.ParseNames(names)
 	if err != nil {
@@ -223,6 +244,17 @@ func handoverRun(t *testing.T, seed uint64, rate int) (dups, checked int) {
 	time.Sleep(time.Duration(300+rng.IntN(1200)) * time.Millisecond)
 	close(stop)
 	<-trDone
+	// Wait for every expected event (up to 5s), not for a quiet moment:
+	// under load the last ones can come later.
+	expect := map[string]int{}
+	tr.mu.Lock()
+	for _, s := range tr.sent {
+		if inOld, inNew := spec.Allowed(s.name, s.scope, from), spec.Allowed(s.name, s.scope, to); inOld && inNew || inNew && s.at.After(switched) {
+			expect[s.key]++
+		}
+	}
+	tr.mu.Unlock()
+	pub.waitAll(expect, 5*time.Second)
 	pub.settle(200 * time.Millisecond)
 
 	if sh.Intents() != to {
