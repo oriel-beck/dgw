@@ -405,7 +405,7 @@ Every call to Discord’s REST API goes through the proxy, so all instances and 
 
 **One active proxy**
 
-Only one `rest` process tracks limits, because splitting the count risks going over. One Go process can handle far more than Discord’s global limit, so a second is only for failover. A standby forwards requests to the active one and can send interaction callbacks itself.
+Only one `rest` process tracks limits, because splitting the count risks going over. One Go process can handle far more than Discord’s global limit, so a second is only for failover. A standby forwards requests to the active one and can send interaction callbacks itself. `control` reaches Discord only through the active `rest` process too, including the token check of a joining bot, which it proves with a key derived from `TOKEN_KEY`.
 
 **Authentication**
 
