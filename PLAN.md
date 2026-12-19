@@ -149,7 +149,6 @@ The body is Discord’s `d` value, byte for byte. Everything else travels in AMQ
 | `x-dgw-v` | Protocol version, `1` |
 | `x-dgw-shard` | `<shard id>/<shard count>` |
 | `x-dgw-pos` | `<epoch>-<n>`. Later events for a guild always have a higher position, also after a shard moves. |
-| `x-dgw-received-ms` | When the worker received it, in Unix milliseconds. `timestamp` holds whole seconds only. (Added 2026-12-17.) |
 
 Delivery is at least once, so instances must tolerate duplicates.
 
