@@ -152,7 +152,7 @@ type ShardsChanged struct {
 }
 
 // announceShards publishes shards.changed on the bot's status exchange.
-func announceShards(ctx context.Context, pub *broker.Publisher, names broker.Names, c ShardsChanged, log *slog.Logger) {
+func announceShards(ctx context.Context, pub shard.Publisher, names broker.Names, c ShardsChanged, log *slog.Logger) {
 	body, _ := json.Marshal(map[string]any{"v": shard.ProtocolVersion, "type": "shards.changed",
 		"at": time.Now().UnixMilli(), "data": c})
 	err := pub.Publish(ctx, broker.Message{Exchange: names.Status(), RoutingKey: "shards.changed",

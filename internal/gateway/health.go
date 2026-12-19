@@ -21,7 +21,7 @@ type status struct {
 	app   string // the application ID, once known
 	proxy *rest.Proxy
 	state atomic.Pointer[cache.Cache] // set once the bot is known
-	pub   atomic.Pointer[broker.Publisher]
+	pub   atomic.Pointer[broker.Pool]
 	fleet atomic.Pointer[fleet]
 }
 

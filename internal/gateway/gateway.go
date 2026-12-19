@@ -296,7 +296,7 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	pub := broker.NewPublisher(broker.PublisherConfig{URL: bot.URL, Names: bot.Names, MaxPendingBytes: cfg.MaxPendingBytes, Logger: log})
+	pub := broker.NewPool(broker.PublisherConfig{URL: bot.URL, Names: bot.Names, MaxPendingBytes: cfg.MaxPendingBytes, Logger: log})
 	bh.status.pub.Store(pub)
 	limiter := NewIdentifyLimiter(gb.SessionStartLimit.MaxConcurrency, cfg.IdentifyInterval)
 	// The previous run may have logged in just before it stopped; which
@@ -322,7 +322,7 @@ func Run(ctx context.Context, cfg Config) error {
 	shardConfig := func(id, count int, saved *store.ShardState) shard.Config {
 		scfg := shard.Config{
 			ID: id, Count: count, Token: cfg.Token, GatewayURL: gb.URL, Intents: firstIntents,
-			Names: bot.Names, Publisher: countingPublisher{pub, app.ID}, WaitIdentify: waitIdentify,
+			Names: bot.Names, Publisher: countingPublisher{pub.For(id), app.ID}, WaitIdentify: waitIdentify,
 			Saved: saved, NextEpoch: st.NextEpoch, QueueBytes: cfg.QueueBytes,
 			SaveNew: func(ctx context.Context, s store.ShardState) error {
 				return st.SaveShards(ctx, []store.ShardState{s})

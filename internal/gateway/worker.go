@@ -94,7 +94,7 @@ type workerBot struct {
 	cache    cache.Cache
 	redis    *cache.Redis // nil with NoCache
 	memory   *cache.Memory
-	pub      *broker.Publisher
+	pub      *broker.Pool
 	endpoint broker.Endpoint
 	running  int // shards using it
 
@@ -381,7 +381,7 @@ func (w *worker) start(ctx context.Context, k shardKey) {
 func (w *worker) shardConfig(b *workerBot, k shardKey, lease *cluster.Lease, info cluster.BotInfo, log *slog.Logger) shard.Config {
 	scfg := shard.Config{
 		ID: k.id, Count: k.count, Token: b.token, GatewayURL: info.GatewayURL, Intents: info.Intents,
-		Names: b.endpoint.Names, Publisher: countingPublisher{b.pub, strconv.FormatUint(k.app, 10)},
+		Names: b.endpoint.Names, Publisher: countingPublisher{b.pub.For(k.id), strconv.FormatUint(k.app, 10)},
 		WaitIdentify: w.permit(k), NextEpoch: w.cfg.Store.NextEpoch, QueueBytes: w.cfg.QueueBytes,
 		SaveNew: func(ctx context.Context, s store.ShardState) error {
 			if !lease.Valid() {
@@ -631,7 +631,7 @@ func (w *worker) botLocked(ctx context.Context, app uint64) (*workerBot, error) 
 	default:
 		return nil, errors.New("the guild cache needs Redis in a cluster (REDIS_URL, or CACHE=off)")
 	}
-	b.pub = broker.NewPublisher(broker.PublisherConfig{URL: ep.URL, Names: ep.Names,
+	b.pub = broker.NewPool(broker.PublisherConfig{URL: ep.URL, Names: ep.Names,
 		MaxPendingBytes: w.cfg.MaxPendingBytes, Logger: log})
 	w.bots[app] = b
 	return b, nil
