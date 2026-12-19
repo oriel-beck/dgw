@@ -124,6 +124,10 @@ const (
 	intentMessageContent             = 1 << 15
 )
 
+// PrivilegedIntentMask is the intents that need an application flag:
+// GUILD_PRESENCES, GUILD_MEMBERS and MESSAGE_CONTENT.
+const PrivilegedIntentMask = intentGuildPresences | intentGuildMembers | intentMessageContent
+
 // PrivilegedIntents returns the privileged intents the application flags
 // enable.
 func (a Application) PrivilegedIntents() uint64 {

@@ -132,6 +132,7 @@ dgw intents status [--app ID]        Show active/desired intents and pending app
 dgw intents approve [--yes] [--app]  Approve a pending intent change
 dgw shards status [--app ID]         Show shards and guild counts
 dgw shards double [--yes] [--app]    Double the shard count without an event gap
+dgw doctor                           Check settings, RabbitMQ, state and each bot; explain problems
 dgw health                           Exit 0 if dgw on REST_LISTEN is ready
 dgw version                          Print the version
 ```
