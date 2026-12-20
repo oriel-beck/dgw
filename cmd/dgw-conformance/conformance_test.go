@@ -41,3 +41,25 @@ func TestConformanceTypeScript(t *testing.T) {
 		t.Fatalf("conformance suite failed: %v\nstderr:\n%s", err, errOut.String())
 	}
 }
+
+func TestConformanceGo(t *testing.T) {
+	testutil.NeedRabbit(t, rabbit)
+	bin := filepath.Join(t.TempDir(), "dgw-go-conformance")
+	build := exec.Command("go", "build", "-race", "-o", bin, "../../clients/go/cmd/conformance")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build go conformance adapter: %v\n%s", err, out)
+	}
+
+	var out, errOut bytes.Buffer
+	err := runSuite(context.Background(), config{
+		amqpURL:   rabbit.URL,
+		adminURL:  rabbit.AdminURL,
+		clientCmd: []string{bin},
+		stdout:    &out,
+		stderr:    &errOut,
+	})
+	t.Log("\n" + out.String())
+	if err != nil {
+		t.Fatalf("go conformance suite failed: %v\nstderr:\n%s", err, errOut.String())
+	}
+}
