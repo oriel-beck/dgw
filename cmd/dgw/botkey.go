@@ -12,8 +12,8 @@ import (
 	"github.com/oriel-beck/dgw/internal/joinkey"
 )
 
-// runBotKey prints a joined bot's key, which instances register with
-// instead of the Discord token. It needs TOKEN_KEY to open it.
+// runBotKey prints a joined bot's key, which instances may register with
+// instead of the Discord token and join key. It needs TOKEN_KEY to open it.
 func runBotKey(args []string, stdout, stderr io.Writer) int {
 	tk := strings.TrimSpace(os.Getenv("TOKEN_KEY"))
 	if tk == "" {
@@ -51,7 +51,7 @@ func runBotKey(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "dgw bot-key: the saved key does not open with this TOKEN_KEY: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "Bot %d's key. Instances register with it (bot.key, DGW_BOT_KEY in the\n"+
-		"examples) instead of the Discord token; keep it secret:\n\n  %s\n", app, key)
+	fmt.Fprintf(stdout, "Bot %d's key. Instances can register with it (bot.key, DGW_BOT_KEY in the\n"+
+		"examples) instead of the Discord token and join key; keep it secret:\n\n  %s\n", app, key)
 	return 0
 }

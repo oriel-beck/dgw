@@ -9,7 +9,7 @@ The same binary scales from a single-process standalone setup for a small bot to
 - **Dynamic intents:** Bot services register, change, and remove intents (including privileged intents) at runtime without restarting the gateway.
 - **Zero-downtime bot deploys:** Events buffer in durable RabbitMQ queues while bot instances restart or redeploy.
 - **Resumable sessions & zero-gap resharding:** Sessions resume across restarts, crashes, and worker moves; shard counts double without losing events.
-- **Multi-bot by default:** Bots join by registering with their token and a join key, receive their own isolated RabbitMQ vhost/user and bot key, and leave automatically after their last instance disconnects (`BOT_TTL`).
+- **Multi-bot by default:** Bots join by registering with their token and a join key, or later with the bot key. Each bot gets its own isolated RabbitMQ vhost/user, and leaves automatically after its last instance disconnects (`BOT_TTL`).
 - **Centralized REST proxy:** Enforces Discord's global and per-route rate limits across all bot instances and shards.
 - **Guild state cache:** Optional in-memory (SQLite-backed) or Redis/Valkey cache serving `GET /dgw/v1/guilds`, so bot instances don't need to handle initial `GUILD_CREATE` bursts. `GET /dgw/v1/ready` gives a framework its start-up state (READY and GUILD_CREATE payloads).
 - **Language-agnostic protocol:** Versioned JSON Schema & OpenAPI contract in [`spec/`](spec/README.md), with protocol cores for TypeScript, Go, Python and Rust in [`core/`](core/) and framework wrappers (discord.js, discord.py, discordgo, disgo) in [`wrappers/`](wrappers/).
@@ -42,9 +42,9 @@ Bots connect to the bootstrap vhost first. Print its address and password:
 docker compose -f deploy/compose.yaml exec dgw dgw join-info
 ```
 
-On the **first run**, a bot registers with its `DISCORD_TOKEN` and the `JOIN_KEY` printed by `keygen`. `dgw` seals the token with `TOKEN_KEY`, provisions an isolated RabbitMQ vhost and user for the bot, starts its Discord shards, and returns a `botKey`.
+A bot registers with its `DISCORD_TOKEN` and the `JOIN_KEY` printed by `keygen`, or with `DGW_BOT_KEY`. On a token register, `dgw` seals the token with `TOKEN_KEY`, provisions an isolated RabbitMQ vhost and user if needed, starts its Discord shards, and returns a `botKey`. The client uses that key for later requests in the same process, so you can keep starting instances with the token and join key.
 
-From then on, start bot instances with `DGW_BOT_KEY` instead of the Discord token (print it anytime with `docker compose -f deploy/compose.yaml exec dgw dgw bot-key`).
+To keep the Discord token off later instances, start them with `DGW_BOT_KEY` instead (print it anytime with `docker compose -f deploy/compose.yaml exec dgw dgw bot-key`).
 
 See [`examples/`](examples/) for minimal runnable bots using each framework wrapper (`discordjs/`, `discordpy/`, `discordgo/`, `disgo/`).
 
@@ -238,6 +238,8 @@ bot.on('MESSAGE_CREATE', async (message) => {
   }
 });
 ```
+
+Pass `token` and `joinKey` instead of `botKey` if you prefer to keep using the Discord token. The client uses the bot key from the register reply for later requests.
 
 ---
 

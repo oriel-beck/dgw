@@ -26,9 +26,9 @@ class Options:
     intents: list[str] = field(default_factory=list)
     events: list[str] = field(default_factory=list)
     partitions: int = 1
-    token: str = ""
+    token: str = ""  # with join_key: register with the Discord token on every connect
     join_key: str = ""
-    bot_key: str = ""
+    bot_key: str = ""  # or register with the bot key, without the token
     connect_timeout: float = 20.0
 
 

@@ -27,7 +27,7 @@ bot.on('MESSAGE_CREATE', async (message) => {
 bot.onError((err) => console.error('dgw:', err.message));
 ```
 
-On a bot's **first run** (before `dgw` has stored its token), pass `token` and `joinKey` instead of `botKey`. `dgw` seals the token, starts the bot's shards, and returns a `botKey` in `bot.botKey` (also printable with `dgw bot-key`). Use `botKey` for all subsequent runs.
+You can pass `token` and `joinKey` instead of `botKey` on every connect. `dgw` checks the token, joins the bot if needed, and returns a `botKey` in `bot.botKey`. The client uses that key for heartbeats and other requests in this process. Pass `botKey` when you want later instances to run without the Discord token (also printable with `dgw bot-key`).
 
 See [`examples/discordjs/`](../../examples/discordjs/) for a runnable bot using the discord.js wrapper.
 
@@ -39,7 +39,7 @@ Creates a `Bot`, awaits `bot.start()`, and returns it. Event deliveries are held
 | --- | --- | --- |
 | `amqpUrl` | *(required)* | Bootstrap URL (`dgw join-info`), or the operator's AMQP URL with `ISOLATION=prefix`. |
 | `botKey` | — | Bot key from a previous register reply or `dgw bot-key`. |
-| `token` + `joinKey` | — | Discord bot token and operator join key (first instance only, or after a token reset). |
+| `token` + `joinKey` | — | Discord bot token and operator join key. Works on every connect; the client then uses the returned bot key. |
 | `service` | *(required)* | Service name owning the queues and intent set. |
 | `intents` | *(required)* | Array of intent names or a bitfield. |
 | `events` | all allowed | Restrict delivery to specific event names. |

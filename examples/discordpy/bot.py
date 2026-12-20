@@ -5,8 +5,8 @@ Run with:
     AMQP_URL=amqp://dgw-bootstrap:<password>@localhost:5672/dgw-bootstrap \
     DGW_BOT_KEY=<bot key> python bot.py
 
-On the first run (before dgw has stored the bot's token), pass
-DISCORD_TOKEN and JOIN_KEY instead of DGW_BOT_KEY.
+Or pass DISCORD_TOKEN and JOIN_KEY on every run. The client uses the
+bot key from the register reply for later requests.
 """
 
 from __future__ import annotations

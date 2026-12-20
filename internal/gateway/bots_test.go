@@ -557,10 +557,10 @@ func TestRevokedTokenStopsOneBot(t *testing.T) {
 	waitFor(t, "bot A back", func() bool { return connected(a) == 1 })
 }
 
-// The token only joins: later instances register with the bot key alone,
-// the token is refused on other requests, rotate_credentials renews the
-// key (the old one works for RotateGrace), and a new token replaces the
-// key at once.
+// A token register works on every connect: later instances may register
+// with the token and join key, or with the bot key. The token is refused
+// on other requests, rotate_credentials renews the key (the old one works
+// for RotateGrace), and a new token replaces the key at once.
 func TestBotKey(t *testing.T) {
 	a := fakeBot(5061, 1<<22)
 	defer a.Close()
@@ -578,6 +578,15 @@ func TestBotKey(t *testing.T) {
 	r := cb.Register("svc", "i2", "GUILDS")
 	if r.Status == control.StatusRejected || r.ApplicationID != "5061" || r.BotKey != k1 || r.Broker == nil || r.RestSecret == "" {
 		t.Fatalf("register with the bot key: %+v", r)
+	}
+	// A later instance may register with the token and join key again.
+	ct := e.client(a.Token())
+	rt := ct.Register("svc", "i-token", "GUILDS")
+	if rt.Status == control.StatusRejected || rt.ApplicationID != "5061" || rt.BotKey != k1 {
+		t.Fatalf("register again with the token: %+v", rt)
+	}
+	if r := ct.Heartbeat("svc", "i-token"); r.Status == control.StatusRejected {
+		t.Fatalf("heartbeat after a token register: %+v", r)
 	}
 	if r := cb.DoUnchecked(map[string]any{"type": "heartbeat", "service": "svc", "instanceId": "i2", "bot": map[string]any{"token": a.Token()}}); r.Code != control.CodeBadRequest {
 		t.Fatalf("heartbeat with the token: %+v", r)

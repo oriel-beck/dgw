@@ -32,8 +32,8 @@ Clients must ignore unknown JSON fields, AMQP headers, and status types so minor
 
 Every control request includes `type`, `v: 1`, `service`, `instanceId` (unique per running process), and `bot`:
 
-- **First instance of a bot** (or after a token reset): send `bot: { token }` and `joinKey`.
-- **All subsequent instances:** send `bot: { key: botKey }`.
+- **Token register:** send `bot: { token }` and `joinKey`. This works on every connect, including after the bot has already joined. The reply includes `botKey`; send that as `bot.key` on later requests of this process.
+- **Bot-key register:** send `bot: { key: botKey }` so the instance needs neither the Discord token nor the join key.
 
 On a `register` request, also send `intents` (names or bitfield) and optionally `events`, `mode` (`shared` or `broadcast`), `ordering` (`guild` or `none`), `partitions` (1–64), and `queue` (`messageTtlSeconds`, `maxBytes`).
 

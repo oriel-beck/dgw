@@ -492,7 +492,7 @@ func waitFor(what string, d time.Duration, cond func() bool) error {
 	return fmt.Errorf("timed out waiting for %s", what)
 }
 
-// 1. join: bad join key rejected, first instance joins with token+joinKey, second uses botKey.
+// 1. join: bad join key rejected, first instance joins with token+joinKey, a later instance may use the token again or the bot key.
 func scenarioJoin(ctx context.Context, cfg config) error {
 	e, err := startEnv(ctx, cfg, fakediscord.Config{}, false, "GUILD_MESSAGES")
 	if err != nil {
@@ -538,6 +538,16 @@ func scenarioJoin(ctx context.Context, cfg config) error {
 	}
 	defer p2.stop()
 	if _, err := p2.waitLine("ready ", 15*time.Second); err != nil {
+		return err
+	}
+
+	p3, err := e.startClient(cfg, "DGW_SCENARIO=listen", "LABEL=i3", "SERVICE=s-join", "INTENTS=GUILD_MESSAGES",
+		"BOT_KEY=", "BOT_TOKEN="+e.srv.Token(), "JOIN_KEY="+e.key)
+	if err != nil {
+		return err
+	}
+	defer p3.stop()
+	if _, err := p3.waitLine("ready ", 15*time.Second); err != nil {
 		return err
 	}
 	return e.checkSpec()

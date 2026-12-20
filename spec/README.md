@@ -25,8 +25,11 @@ status types they do not know: minor additions do not change `v`.
 2. Consume `amq.rabbitmq.reply-to` (direct reply-to, no ack) on a channel,
    and publish requests on that channel with `reply_to` set to it and a
    `correlation_id` of your own.
-3. Send `register` with the intents and, optionally, events you need. The
-   reply's `status` is `active`, `pending` (consume now; `missingIntents`
+3. Send `register` with the intents and, optionally, events you need.
+   Identify the bot with `bot.token` and `joinKey`, or with `bot.key`.
+   A token register works on every connect: the reply includes `botKey`,
+   and later requests of that process send `bot.key`. The reply's
+   `status` is `active`, `pending` (consume now; `missingIntents`
    follow once `dgw` has turned them on), `approval_needed` (an operator
    must approve) or `rejected` (see `code`).
 4. Consume every queue in `queues`, and `interactionsQueue` if set.

@@ -50,7 +50,7 @@ func TestRequestSchema(t *testing.T) {
 		{`{"type":"register","v":2,"service":"bot","instanceId":"i1","bot":{"token":"t"},"joinKey":"k","intents":[]}`, false},
 		{`{"type":"heartbeat","v":1,"service":"bot","instanceId":"i1","bot":{"key":"dgwk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}`, true},
 		{`{"type":"heartbeat","v":1,"service":"bot","instanceId":"i1"}`, false},
-		{`{"type":"heartbeat","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"}}`, false},                                                          // the token only joins
+		{`{"type":"heartbeat","v":1,"service":"bot","instanceId":"i1","bot":{"token":"t"}}`, false},                                                          // heartbeat needs the bot key
 		{`{"type":"heartbeat","v":1,"service":"bot","instanceId":"i1","bot":{"key":"dgwk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","token":"t"}}`, false}, // both
 		{`{"type":"heartbeat","v":1,"service":"bot","instanceId":"i1","bot":{"key":"not-a-key"}}`, false},
 		{`{"type":"register","v":1,"service":"bot","instanceId":"i1","bot":{"key":"dgwk_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},"intents":["GUILDS"]}`, true}, // later instances

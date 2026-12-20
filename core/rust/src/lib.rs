@@ -31,8 +31,10 @@ pub struct Options {
     pub intents: Vec<String>,
     pub events: Vec<String>,
     pub partitions: u32,
+    /// With join_key: register with the Discord token on every connect.
     pub token: String,
     pub join_key: String,
+    /// Or register with the bot key, without the token.
     pub bot_key: String,
     pub connect_timeout: Duration,
 }

@@ -70,9 +70,9 @@ export interface ConnectOptions {
    */
   botKey?: string;
   /**
-   * The Discord bot token, with joinKey: only for a bot's first instance
-   * (or after the token was reset). dgw then runs the bot and replies with
-   * the bot key, which the client uses from then on (see `bot.botKey`).
+   * The Discord bot token, with joinKey. Works on every connect: dgw
+   * checks the token, joins the bot if needed, and replies with the bot
+   * key, which the client uses from then on (see `bot.botKey`).
    * Never logged.
    */
   token?: string;
@@ -231,7 +231,7 @@ export class Bot {
   private key: string | undefined;
   private appId: string | undefined;
 
-  /** The bot key: given, or from dgw's reply to the first register. Store it to start further instances with it. */
+  /** The bot key: given, or from dgw's reply to a token register. Store it to start further instances without the Discord token. */
   get botKey(): string | undefined {
     return this.key;
   }
@@ -262,7 +262,7 @@ export class Bot {
 
   constructor(options: ConnectOptions) {
     if (!options.botKey && !(options.token && options.joinKey)) {
-      throw new DgwError('BAD_REQUEST', 'pass botKey, or token and joinKey (a bot\'s first instance)');
+      throw new DgwError('BAD_REQUEST', 'pass botKey, or token and joinKey');
     }
     this.opts = options;
     this.key = options.botKey;

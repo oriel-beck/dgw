@@ -38,7 +38,7 @@
     "heartbeatSeconds": { "description": "How often to send heartbeat.", "type": "integer", "minimum": 1 },
     "restUrl": { "description": "The REST proxy's base URL, ending in /api/v10 (http.openapi.json).", "type": "string" },
     "restSecret": { "description": "The bot's REST proxy secret. Send \"Authorization: Bot <restSecret>\" to restUrl and the /dgw/v1 endpoints; it reaches only this bot.", "type": "string" },
-    "botKey": { "description": "register and rotate_credentials: the bot key. Send it as bot.key in every later request, and register further instances with it instead of the Discord token. Keep it secret: with it an instance can read the bot's events and use the REST proxy (not the token itself). The operator can print it with `dgw bot-key`.", "type": "string", "pattern": "^dgwk_[A-Za-z0-9_-]{43}$" },
+    "botKey": { "description": "register and rotate_credentials: the bot key. Send it as bot.key in every later request of this process. Further instances may register with this key, or again with the Discord token and join key. Keep it secret: with it an instance can read the bot's events and use the REST proxy (not the token itself). The operator can print it with `dgw bot-key`.", "type": "string", "pattern": "^dgwk_[A-Za-z0-9_-]{43}$" },
     "applicationId": { "description": "register and rotate_credentials: the bot's application ID.", "type": "string", "pattern": "^[0-9]{1,20}$" },
     "broker": {
       "description": "register and rotate_credentials: the bot's own RabbitMQ login. Connect to the same broker with it, in this vhost, and consume the queues there; keep the bootstrap connection for control requests. Absent with ISOLATION=prefix (keep using the current connection). The user may only consume (read ^{ns}\\.q\\..*).",

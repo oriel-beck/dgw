@@ -33,10 +33,10 @@ type Options struct {
 	InstanceID     string // random if empty
 	Intents        []string
 	Events         []string
-	Partitions     int // default 1
-	Token          string
+	Partitions     int    // default 1
+	Token          string // with JoinKey: register with the Discord token on every connect
 	JoinKey        string
-	BotKey         string
+	BotKey         string        // or register with the bot key, without the token
 	ConnectTimeout time.Duration // default 20s
 	HTTPClient     *http.Client
 }
@@ -276,7 +276,7 @@ func (c *Client) reportErr(err error) {
 	}
 }
 
-// BotKey returns the bot key (for subsequent instances to connect without the token).
+// BotKey returns the bot key from the register reply (for later instances to connect without the token).
 func (c *Client) BotKey() string { return c.botKey }
 
 // ApplicationID returns the bot's Discord application ID.

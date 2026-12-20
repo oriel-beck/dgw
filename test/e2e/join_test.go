@@ -13,9 +13,9 @@ import (
 
 // A TypeScript instance joins a bot dgw does not run yet: it registers
 // through the bootstrap vhost with the token and the join key, gets the
-// bot key and consumes with the bot's own login. A second instance starts
-// with only the bot key. A wrong join key fails at once with
-// JOIN_KEY_INVALID.
+// bot key and consumes with the bot's own login. A later instance can
+// register with the token and join key again, or with only the bot key.
+// A wrong join key fails at once with JOIN_KEY_INVALID.
 func TestClientJoins(t *testing.T) {
 	e := startBots(t, fakediscord.Config{}, false, "GUILD_MESSAGES")
 	if n := len(e.srv.Sessions()); n != 0 {
@@ -45,10 +45,14 @@ func TestClientJoins(t *testing.T) {
 	})
 	e.waitIDs("joined", []string{e.guildMessage(1, 0)})
 
+	// A later instance may register with the token and join key again.
+	e.start("j2", "tokenagain", "GUILD_MESSAGES")
+	e.waitIDs("tokenagain", []string{e.guildMessage(2, 1)})
+
 	// A second instance with only the bot key: no token, no join key.
 	e.botKey = key
-	e.start("j2", "keyonly", "GUILD_MESSAGES")
-	e.waitIDs("keyonly", []string{e.guildMessage(2, 1)})
+	e.start("j3", "keyonly", "GUILD_MESSAGES")
+	e.waitIDs("keyonly", []string{e.guildMessage(3, 2)})
 }
 
 // nextLine waits for an instance's next stdout line starting with prefix.

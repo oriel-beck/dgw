@@ -8,9 +8,10 @@
 # Bots join by registering: they connect to the bootstrap vhost
 #   amqp://dgw-bootstrap:<password>@rabbitmq:5672/dgw-bootstrap
 # (docker compose -f deploy/compose.yaml exec dgw dgw join-info prints it).
-# A bot's first instance sends its token and the join key: dgw runs the bot
-# and replies with the bot key, the bot's own RabbitMQ login and its REST
-# proxy secret. Further instances register with the bot key alone
+# An instance sends its token and the join key, or the bot key: dgw runs
+# the bot and replies with the bot key, the bot's own RabbitMQ login and
+# its REST proxy secret. Further instances may register with the token
+# and join key again, or with the bot key alone
 # (docker compose -f deploy/compose.yaml exec dgw dgw bot-key prints it).
 name: dgw
 
