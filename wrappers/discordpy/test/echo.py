@@ -1,4 +1,4 @@
-"""E2E echo bot using discord.py attached via dgw.discord_py."""
+"""E2E echo bot using discord.py attached via dgw_discord_py (test/e2e)."""
 
 from __future__ import annotations
 
@@ -6,13 +6,10 @@ import asyncio
 import os
 import signal
 import sys
-from pathlib import Path
 
 import discord
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dgw import Options
-from dgw.discord_py import attach_discord_py
+from dgw_discord_py import attach_discord_py
 
 
 async def main() -> None:

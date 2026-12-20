@@ -1,4 +1,4 @@
-//! Conformance adapter for dgw-client (Rust), driven by cmd/dgw-conformance.
+//! Conformance adapter for dgw-client (Rust), driven by test/conformance.
 
 use std::env;
 use std::sync::Arc;

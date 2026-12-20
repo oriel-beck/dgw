@@ -1,4 +1,4 @@
-// Command conformance adapts the Go dgw client core for cmd/dgw-conformance.
+// Command conformance adapts the Go dgw client core for test/conformance.
 package main
 
 import (
@@ -16,7 +16,7 @@ import (
 	"syscall"
 	"time"
 
-	dgw "github.com/oriel-beck/dgw/clients/go"
+	dgw "github.com/oriel-beck/dgw/core/go"
 )
 
 func main() {

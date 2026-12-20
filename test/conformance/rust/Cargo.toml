@@ -1,0 +1,12 @@
+[package]
+name = "dgw-conformance-rust"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Conformance adapter for the Rust dgw core, driven by test/conformance"
+
+[dependencies]
+dgw-client = { path = "../../../core/rust" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }

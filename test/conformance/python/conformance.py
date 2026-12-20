@@ -1,4 +1,4 @@
-"""Conformance adapter for dgw-client (Python), driven by cmd/dgw-conformance."""
+"""Conformance adapter for dgw-client (Python), driven by test/conformance."""
 
 from __future__ import annotations
 
@@ -7,11 +7,8 @@ import json
 import os
 import signal
 import sys
-from pathlib import Path
 
 import aiohttp
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dgw import DgwError, Options, connect
 
 

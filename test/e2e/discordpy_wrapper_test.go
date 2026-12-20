@@ -15,7 +15,7 @@ import (
 	"github.com/oriel-beck/dgw/test/fakediscord"
 )
 
-// TestDiscordPyWrapper attaches a real discord.py Client via dgw.discord_py,
+// TestDiscordPyWrapper attaches a real discord.py Client via dgw_discord_py,
 // verifies READY cache population, handles on_message, and sends a reply
 // through dgw's REST proxy.
 func TestDiscordPyWrapper(t *testing.T) {
@@ -26,17 +26,19 @@ func TestDiscordPyWrapper(t *testing.T) {
 	}
 	testutilNeedRabbit()
 
-	py, err := filepath.Abs("../../clients/python/.venv/bin/python")
+	py, err := filepath.Abs("../../wrappers/discordpy/.venv/bin/python")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(py); err != nil {
-		t.Skip("create clients/python/.venv with discord.py first")
+		t.Skip("create wrappers/discordpy/.venv with discord.py, aio-pika and aiohttp first")
 	}
-	script, err := filepath.Abs("../../clients/python/tests/discord_py_echo.py")
+	script, err := filepath.Abs("../../wrappers/discordpy/test/echo.py")
 	if err != nil {
 		t.Fatal(err)
 	}
+	core, _ := filepath.Abs("../../core/python")
+	wrapper, _ := filepath.Abs("../../wrappers/discordpy")
 
 	const guildID = uint64(1 << 22)
 	const channelID = guildID + 1
@@ -64,7 +66,8 @@ func TestDiscordPyWrapper(t *testing.T) {
 	})
 
 	cmd := exec.Command(py, script)
-	cmd.Env = append(append(os.Environ(), e.clientEnv()...), "SERVICE=dpy-echo")
+	cmd.Env = append(append(os.Environ(), e.clientEnv()...), "SERVICE=dpy-echo",
+		"PYTHONPATH="+core+string(os.PathListSeparator)+wrapper)
 	stdout, _ := cmd.StdoutPipe()
 	var stderr lockedBuffer
 	cmd.Stderr = &stderr
@@ -92,7 +95,7 @@ func TestDiscordPyWrapper(t *testing.T) {
 		select {
 		case l, ok := <-lines:
 			if !ok {
-				t.Fatalf("discord_py_echo.py exited before %q; stderr:\n%s", prefix, stderr.String())
+				t.Fatalf("echo.py exited before %q; stderr:\n%s", prefix, stderr.String())
 			}
 			if !strings.HasPrefix(l, prefix) {
 				t.Fatalf("got %q, want prefix %q", l, prefix)
