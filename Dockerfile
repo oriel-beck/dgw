@@ -1,6 +1,6 @@
 # dgw: one static binary on a distroless base.
 #   docker build -t dgw .
-FROM golang:1.27.5-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -8,7 +8,9 @@ COPY cmd ./cmd
 COPY internal ./internal
 COPY spec ./spec
 ARG VERSION=dev
-RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/dgw ./cmd/dgw \
+ARG TARGETOS
+ARG TARGETARCH
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/dgw ./cmd/dgw \
  && mkdir -p /out/data
 
 FROM gcr.io/distroless/static-debian12:nonroot
