@@ -91,3 +91,35 @@ func TestConformancePython(t *testing.T) {
 		t.Fatalf("python conformance suite failed: %v\nstderr:\n%s", err, errOut.String())
 	}
 }
+
+func TestConformanceRust(t *testing.T) {
+	testutil.NeedRabbit(t, rabbit)
+	cargo, err := exec.LookPath("cargo")
+	if err != nil {
+		t.Skip("needs cargo (Rust toolchain)")
+	}
+	rustDir, err := filepath.Abs("../../clients/rust")
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetDir := t.TempDir()
+	build := exec.Command(cargo, "build", "--example", "conformance", "--target-dir", targetDir)
+	build.Dir = rustDir
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build rust conformance adapter: %v\n%s", err, out)
+	}
+	bin := filepath.Join(targetDir, "debug", "examples", "conformance")
+
+	var out, errOut bytes.Buffer
+	err = runSuite(context.Background(), config{
+		amqpURL:   rabbit.URL,
+		adminURL:  rabbit.AdminURL,
+		clientCmd: []string{bin},
+		stdout:    &out,
+		stderr:    &errOut,
+	})
+	t.Log("\n" + out.String())
+	if err != nil {
+		t.Fatalf("rust conformance suite failed: %v\nstderr:\n%s", err, errOut.String())
+	}
+}
