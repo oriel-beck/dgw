@@ -1,0 +1,35 @@
+---
+description: Commit working, relevant code after a complete piece of work
+alwaysApply: true
+---
+
+# Commit when the work is ready
+
+After you finish a small, working piece of code, commit it. Do not wait for the user to ask.
+
+## When to commit
+
+- Commit only after the change works and its tests pass.
+- One logical change per commit, including the tests that cover it.
+- Run `gofmt`, `go vet`, and the relevant tests with `-race` first.
+- Use Conventional Commits, e.g. `feat(broker): publish events with confirms`.
+
+## What to include
+
+Stage only files that belong to that commit.
+
+```
+# GOOD: one feature + its tests + matching spec
+git add internal/broker/publish.go internal/broker/publish_test.go spec/amqp.md
+
+# BAD: unrelated leftover files
+git add internal/broker/publish.go docs/sizing.md clients/typescript/README.md
+```
+
+Leave out tokens, `.env` files, state files, and unrelated edits.
+
+## What not to do
+
+- Do not push, rewrite history, or skip hooks.
+- Do not add `Co-Authored-By`, `Claude-Session`, or any mention of Claude to the commit.
+- Before committing, confirm `git config user.name` / `user.email` are the owner's. If either is missing or belongs to Claude, ask the owner.

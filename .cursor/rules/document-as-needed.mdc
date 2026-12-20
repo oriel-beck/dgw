@@ -1,0 +1,39 @@
+---
+description: Keep project docs in sync with every code or behavior change
+alwaysApply: true
+---
+
+# Document as needed
+
+When you add, change, or remove behavior, update the matching docs in the same change. Create docs when a new surface has none.
+
+## What to update
+
+- Protocol (control messages, reply fields, error codes, routing keys, queues, exchanges, AMQP properties or headers, HTTP endpoints): `spec/` in the same commit. Keep `spec/spectest` passing.
+- User-facing setup, CLI, config, or features: `README.md`
+- Internal packages: the matching file under `docs/`, and `docs/README.md` if the index changes
+- Client usage: `docs/writing-a-client.md`, and `clients/typescript/README.md` when the TypeScript client changes
+- Tests, fake Discord, or e2e: `docs/testing.md`
+- Measured performance: `docs/sizing.md` (report hardware and what was measured)
+
+## How
+
+- Prefer editing the existing page that already covers the topic.
+- Add a new page only when no current doc fits; link it from `docs/README.md` or `README.md`.
+- Leave docs unchanged for internal refactors that do not change behavior, names, or operator/client-facing surfaces.
+
+## Examples
+
+```
+# GOOD: new control reply field
+spec/control/reply.schema.json
+spec/README.md                 # if the client flow changes
+docs/control-and-broker.md
+
+# GOOD: new env var
+README.md                      # configuration table
+docs/rest-cli-and-config.md
+
+# GOOD: rename of an internal helper, no API change
+# no doc update
+```
