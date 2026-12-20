@@ -1,0 +1,105 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dgw-rest
+  namespace: dgw
+  labels:
+    app.kubernetes.io/name: dgw
+    app.kubernetes.io/component: rest
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: dgw
+      app.kubernetes.io/component: rest
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: dgw
+        app.kubernetes.io/component: rest
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+      containers:
+        - name: rest
+          image: ghcr.io/oriel-beck/dgw:latest
+          args: ["rest"]
+          ports:
+            - name: http
+              containerPort: 8833
+          envFrom:
+            - configMapRef:
+                name: dgw-config
+            - secretRef:
+                name: dgw-secrets
+          env:
+            - name: DGW_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: REST_ADVERTISE_URL
+              value: "http://$(POD_IP):8833"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dgw-rest
+  namespace: dgw
+  labels:
+    app.kubernetes.io/name: dgw
+    app.kubernetes.io/component: rest
+spec:
+  selector:
+    app.kubernetes.io/name: dgw
+    app.kubernetes.io/component: rest
+  ports:
+    - name: http
+      port: 8833
+      targetPort: http
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: dgw-rest
+  namespace: dgw
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: dgw
+      app.kubernetes.io/component: rest

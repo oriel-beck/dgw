@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dgw-config
+  namespace: dgw
+data:
+  REST_LISTEN: "0.0.0.0:8833"
+  REST_URL: "http://dgw-rest.dgw.svc.cluster.local:8833/api/v10"
+  WORKER_CAPACITY: "32"
+  LOG_FORMAT: "json"
