@@ -118,9 +118,11 @@ type env struct {
 	key string // the join key
 	// botKey is set once the bot joined; clients then use it.
 	botKey string
-	srv    *fakediscord.Server
-	sink   *sink
-	next   atomic.Int64 // event IDs
+	// reg is the bot's register reply: its REST URL and secret.
+	reg  control.Reply
+	srv  *fakediscord.Server
+	sink *sink
+	next atomic.Int64 // event IDs
 }
 
 var nsCounter atomic.Int64
@@ -230,7 +232,7 @@ func startBots(t *testing.T, fc fakediscord.Config, join bool, intents ...string
 	if r.Status == control.StatusRejected || r.BotKey == "" {
 		t.Fatalf("joining the bot: %+v", r)
 	}
-	e.botKey = r.BotKey
+	e.botKey, e.reg = r.BotKey, r
 	if r := c.Do(map[string]any{"type": "unregister", "service": "e2e-join", "instanceId": "join", "removeService": true}); r.Status == control.StatusRejected {
 		t.Fatalf("unregister: %+v", r)
 	}

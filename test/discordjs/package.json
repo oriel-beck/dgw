@@ -1,0 +1,13 @@
+{
+  "name": "dgw-discordjs-check",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Checks that discord.js loads dgw's GET /dgw/v1/ready into its caches.",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "dependencies": {
+    "discord.js": "14.28.1"
+  }
+}

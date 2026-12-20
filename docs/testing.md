@@ -124,6 +124,7 @@ Runs `dgw` in-process with RabbitMQ (testcontainers via `testutil.RunWithRabbit`
 | `TestRESTFloodOneChannel` (`rest_test.go`) | Four concurrent `flood.ts` processes hit one channel with zero 429s at the fake |
 | `TestLateJoinerState` (`state_test.go`) | Two `state.ts` instances joining during churn converge to the fake's guild state |
 | `TestMembersToEachCaller` (`state_test.go`) | Concurrent `requestMembers` calls each receive only their own chunks |
+| `TestDiscordJSLoadsReady` (`discordjs_test.go`) | discord.js (pinned in `test/discordjs`, installed with `npm ci` there) loads `GET /dgw/v1/ready` through its own packet handlers (`ready.mjs`): every guild, channel and role is in its caches, and the guilds are available. The client never logs in |
 
 ---
 
