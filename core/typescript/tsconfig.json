@@ -13,5 +13,5 @@
     "types": ["node"],
     "noEmit": true
   },
-  "include": ["src", "test", "../../examples", "../../test/e2e/fixtures", "../../test/conformance/typescript"]
+  "include": ["src", "test", "../../test/e2e/fixtures", "../../test/conformance/typescript"]
 }

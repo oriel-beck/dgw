@@ -29,7 +29,7 @@ bot.onError((err) => console.error('dgw:', err.message));
 
 On a bot's **first run** (before `dgw` has stored its token), pass `token` and `joinKey` instead of `botKey`. `dgw` seals the token, starts the bot's shards, and returns a `botKey` in `bot.botKey` (also printable with `dgw bot-key`). Use `botKey` for all subsequent runs.
 
-See [`examples/echo/echo.ts`](../../examples/echo/echo.ts) for a complete runnable bot.
+See [`examples/discordjs/`](../../examples/discordjs/) for a runnable bot using the discord.js wrapper.
 
 ## `connect(options)`
 
@@ -82,7 +82,7 @@ Control errors throw `DgwError` with:
 
 ```sh
 npm ci
-npm run typecheck   # also checks examples/echo and the adapters in test/
+npm run typecheck   # also checks the adapters in test/
 npm test
 npm run build
 ```

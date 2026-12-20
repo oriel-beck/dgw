@@ -51,7 +51,7 @@ func runBotKey(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "dgw bot-key: the saved key does not open with this TOKEN_KEY: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "Bot %d's key. Instances register with it (bot.key, DGW_BOT_KEY for the\n"+
-		"echo example) instead of the Discord token; keep it secret:\n\n  %s\n", app, key)
+	fmt.Fprintf(stdout, "Bot %d's key. Instances register with it (bot.key, DGW_BOT_KEY in the\n"+
+		"examples) instead of the Discord token; keep it secret:\n\n  %s\n", app, key)
 	return 0
 }

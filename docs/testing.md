@@ -141,7 +141,6 @@ Runs `dgw` in-process with RabbitMQ (testcontainers via `testutil.RunWithRabbit`
 | `TestNoDirectMessages` | `GUILD_MESSAGES` never receives DMs; `DIRECT_MESSAGES` receives only DMs |
 | `TestNewIntentArrives` | Missing intent registers as `pending`, then events arrive once active |
 | `TestClientJoins` (`join_test.go`) | Bad join key fails with `JOIN_KEY_INVALID`; first instance joins with token + join key; second uses bot key (rotation is covered by `internal/gateway`'s `TestRotateCredentials`) |
-| `TestEchoBot` (`echo_test.go`) | `examples/echo/echo.ts` replies to `!echo` via the REST proxy |
 | `TestRESTFloodOneChannel` (`rest_test.go`) | Four concurrent `fixtures/flood.mts` processes hit one channel with zero 429s at the fake |
 | `TestServedStateFollowsChurn` (`state_test.go`) | While channels, roles, threads and names change, `GET /dgw/v1/guilds` per partition ends equal to the fake's state (member chunks to each caller are covered by `internal/gateway`'s `TestMemberRequestsGoToTheirCaller`) |
 | `TestDiscordJSWrapper` (`discordjs_wrapper_test.go`) | `wrappers/discordjs/test/echo.mjs`: discord.js attached with `@dgw/discord.js` fills its caches from the ready stream and answers a message through the REST proxy. Needs `npm run build` in `wrappers/discordjs` |

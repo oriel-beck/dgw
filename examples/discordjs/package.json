@@ -1,0 +1,21 @@
+{
+  "name": "dgw-discordjs-example",
+  "private": true,
+  "type": "module",
+  "description": "Minimal discord.js bot attached to dgw via @dgw/discord.js",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "start": "node index.ts",
+    "typecheck": "tsc"
+  },
+  "dependencies": {
+    "@dgw/discord.js": "file:../../wrappers/discordjs",
+    "discord.js": "^14.14.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.18.0",
+    "typescript": "^5.8.0"
+  }
+}

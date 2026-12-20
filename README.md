@@ -46,14 +46,7 @@ On the **first run**, a bot registers with its `DISCORD_TOKEN` and the `JOIN_KEY
 
 From then on, start bot instances with `DGW_BOT_KEY` instead of the Discord token (print it anytime with `docker compose -f deploy/compose.yaml exec dgw dgw bot-key`).
 
-To try the included echo bot (`!echo <text>`):
-
-```sh
-# Add BOOTSTRAP_PASSWORD, JOIN_KEY, and DISCORD_TOKEN (or DGW_BOT_KEY) to deploy/.env
-docker compose -f deploy/compose.yaml --profile echo up -d
-```
-
-See [`examples/echo/echo.ts`](examples/echo/echo.ts) for the full example.
+See [`examples/`](examples/) for minimal runnable bots using each framework wrapper (`discordjs/`, `discordpy/`, `discordgo/`, `disgo/`).
 
 ---
 
@@ -270,7 +263,7 @@ internal/
 spec/               Protocol contract (JSON Schemas, OpenAPI, intents map, tests)
 core/               Protocol cores: typescript/ (@dgw/client), go/, python/, rust/
 wrappers/           Framework wrappers: discordjs/, discordpy/, discordgo/, disgo/
-examples/echo/      Minimal echo bot example (TypeScript core)
+examples/           Minimal bot examples for each wrapper: discordjs/, discordpy/, discordgo/, disgo/
 deploy/             Docker Compose files (standalone and cluster)
 docs/               Code reference, testing and client guides, and sizing results
 test/
