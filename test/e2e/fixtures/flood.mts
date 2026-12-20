@@ -1,10 +1,7 @@
 // A bot instance for the REST tests in test/e2e (Go): it registers, then on
 // SIGUSR2 sends COUNT messages to CHANNEL through dgw's REST proxy with
-// bot.rest (@discordjs/rest), all at once, and prints "done <statuses as
-// JSON>".
-import { DiscordAPIError, HTTPError } from '@discordjs/rest';
-import { Routes } from 'discord-api-types/v10';
-import { connect } from '../../src/index.ts';
+// bot.rest, all at once, and prints "done <statuses as JSON>".
+import { connect } from '../../../core/typescript/src/index.ts';
 
 const env = process.env;
 const bot = await connect({
@@ -15,17 +12,12 @@ const bot = await connect({
   intents: [],
   connectTimeoutMs: 30_000,
 });
-const rest = bot.rest;
 process.on('SIGUSR2', () => {
   const count = Number(env.COUNT ?? '10');
   const sends = Array.from({ length: count }, async (_, i) => {
-    try {
-      await rest.post(Routes.channelMessages(env.CHANNEL ?? '1'), { body: { content: `${env.LABEL} ${i}` } });
-      return 200;
-    } catch (err) {
-      if (err instanceof DiscordAPIError || err instanceof HTTPError) return err.status;
-      throw err;
-    }
+    const res = await bot.rest('POST', `/channels/${env.CHANNEL ?? '1'}/messages`, { content: `${env.LABEL} ${i}` });
+    await res.body?.cancel();
+    return res.status;
   });
   void Promise.all(sends).then(async (statuses) => {
     console.log(`done ${JSON.stringify(statuses)}`);

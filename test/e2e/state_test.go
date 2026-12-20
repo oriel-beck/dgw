@@ -1,15 +1,10 @@
 package e2e
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
-	"io"
 	"maps"
 	"math/rand/v2"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,89 +12,17 @@ import (
 	"time"
 
 	"github.com/oriel-beck/dgw/internal/broker"
+	"github.com/oriel-beck/dgw/internal/cache"
+	"github.com/oriel-beck/dgw/internal/gateway"
 	"github.com/oriel-beck/dgw/test/fakediscord"
 )
 
-// proc is a state.ts instance driven over stdin.
-type proc struct {
-	label  string
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	lines  chan string
-	stderr *lockedBuffer
-}
-
-func (e *env) startState(label, service string, extra ...string) *proc {
-	e.t.Helper()
-	cmd := exec.Command("node", filepath.Join(filepath.Dir(fixture), "state.ts"))
-	cmd.Env = append(append(os.Environ(), e.clientEnv()...), "SERVICE="+service,
-		"INTENTS=GUILD_MESSAGES", "LABEL="+label)
-	cmd.Env = append(cmd.Env, extra...)
-	stdout, _ := cmd.StdoutPipe()
-	stdin, _ := cmd.StdinPipe()
-	p := &proc{label: label, cmd: cmd, stdin: stdin, lines: make(chan string, 16), stderr: &lockedBuffer{}}
-	cmd.Stderr = p.stderr
-	if err := cmd.Start(); err != nil {
-		e.t.Fatal(err)
-	}
-	e.t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
-	e.t.Cleanup(func() {
-		if e.t.Failed() {
-			e.t.Logf("%s stderr:\n%s", label, p.stderr.String())
-		}
-	})
-	go func() {
-		sc := bufio.NewScanner(stdout)
-		sc.Buffer(nil, 16<<20)
-		for sc.Scan() {
-			p.lines <- sc.Text()
-		}
-		close(p.lines)
-	}()
-	if line := p.next(e.t, 30*time.Second); !strings.HasPrefix(line, "ready ") {
-		e.t.Fatalf("%s: %q", label, line)
-	}
-	return p
-}
-
-func (p *proc) next(t *testing.T, wait time.Duration) string {
-	t.Helper()
-	select {
-	case l, ok := <-p.lines:
-		if !ok {
-			t.Fatalf("%s exited; stderr:\n%s", p.label, p.stderr.String())
-		}
-		return l
-	case <-time.After(wait):
-		t.Fatalf("%s: no answer; stderr:\n%s", p.label, p.stderr.String())
-	}
-	return ""
-}
-
-// ask sends a command and returns the answer's JSON.
-func (p *proc) ask(t *testing.T, cmd, prefix string) string {
-	t.Helper()
-	if _, err := io.WriteString(p.stdin, cmd+"\n"); err != nil {
-		t.Fatal(err)
-	}
-	line := p.next(t, 30*time.Second)
-	if !strings.HasPrefix(line, prefix+" ") {
-		t.Fatalf("%s %s: %q", p.label, cmd, line)
-	}
-	return strings.TrimPrefix(line, prefix+" ")
-}
-
-// guildView is a guild reduced to names, as state.ts dumps it.
+// guildView is a guild reduced to names.
 type guildView struct {
 	Name     string            `json:"name"`
 	Channels map[string]string `json:"channels"`
 	Roles    map[string]string `json:"roles"`
 	Threads  map[string]string `json:"threads"`
-}
-
-type stateDump struct {
-	Partitions []int                `json:"partitions"`
-	Guilds     map[string]guildView `json:"guilds"`
 }
 
 func viewOf(g fakediscord.GuildState) guildView {
@@ -112,6 +35,26 @@ func viewOf(g fakediscord.GuildState) guildView {
 	}
 	name, _ := g.Guild["name"].(string)
 	return guildView{Name: name, Channels: names(g.Channels), Roles: names(g.Roles), Threads: names(g.Threads)}
+}
+
+// servedView is a guild as GET /dgw/v1/guilds serves it, reduced to names.
+func servedView(g cache.Guild) guildView {
+	type named struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	names := func(es []cache.Entry) map[string]string {
+		out := map[string]string{}
+		for _, e := range es {
+			var o named
+			_ = json.Unmarshal(e.Data, &o)
+			out[o.ID] = o.Name
+		}
+		return out
+	}
+	var base named
+	_ = json.Unmarshal(g.Guild.Data, &base)
+	return guildView{Name: base.Name, Channels: names(g.Channels), Roles: names(g.Roles), Threads: names(g.Threads)}
 }
 
 func sameView(a, b guildView) bool {
@@ -160,9 +103,10 @@ func churn(srv *fakediscord.Server, guilds []uint64, stop <-chan struct{}, chang
 	}
 }
 
-// The milestone 9 check: instances that join while channels are being
-// changed end with the fake server's state, each for its own partitions.
-func TestLateJoinerState(t *testing.T) {
+// The milestone 9 check, on the server side: while channels, roles,
+// threads and names change, the guild state dgw serves per partition (what
+// a late-joining instance fetches) ends equal to the fake server's.
+func TestServedStateFollowsChurn(t *testing.T) {
 	var guilds []uint64
 	var fg []fakediscord.Guild
 	for i := uint64(1); i <= 12; i++ {
@@ -175,54 +119,53 @@ func TestLateJoinerState(t *testing.T) {
 		}})
 	}
 	e := startDGWWith(t, fakediscord.Config{Guilds: fg}, "GUILD_MESSAGES")
+	auth := "Bot " + e.reg.RestSecret
+	base := strings.TrimSuffix(e.reg.RestURL, "/api/v10") + gateway.StatePrefix
 
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	changes := 0
 	wg.Add(1)
 	go func() { defer wg.Done(); churn(e.srv, guilds, stop, &changes) }()
-	time.Sleep(time.Second)
-	// Late joiners: the first takes both partitions, then hands one over.
-	a := e.startState("a", "state", "PARTITIONS=2")
-	time.Sleep(500 * time.Millisecond)
-	b := e.startState("b", "state", "PARTITIONS=2")
 	time.Sleep(3 * time.Second)
 	close(stop)
 	wg.Wait()
-	t.Logf("%d changes while the instances joined", changes)
+	t.Logf("%d changes", changes)
 
 	want := map[string]guildView{}
 	for _, g := range guilds {
 		st, _ := e.srv.Guild(g)
 		want[strconv.FormatUint(g, 10)] = viewOf(st)
 	}
-	var last [2]stateDump
 	check := func() string {
-		owner := map[string]string{}
-		for i, p := range []*proc{a, b} {
-			var d stateDump
-			if err := json.Unmarshal([]byte(p.ask(t, "state", "state")), &d); err != nil {
-				t.Fatal(err)
+		got := map[string]guildView{}
+		for p := range 2 {
+			code, body := getAuthed(fmt.Sprintf("%s/guilds?partition=%d&partitions=2", base, p), auth)
+			if code != 200 {
+				return fmt.Sprintf("partition %d: %d %s", p, code, body)
 			}
-			last[i] = d
-			if len(d.Partitions) != 1 {
-				return fmt.Sprintf("%s has partitions %v", p.label, d.Partitions)
-			}
-			for id := range d.Guilds {
-				gid, _ := strconv.ParseUint(id, 10, 64)
-				if broker.Slot(gid)%2 != d.Partitions[0] {
-					return fmt.Sprintf("%s keeps guild %s of another partition", p.label, id)
+			for line := range strings.SplitSeq(strings.TrimSpace(body), "\n") {
+				if line == "" {
+					continue
 				}
-				owner[id] = p.label
+				var g cache.Guild
+				if err := json.Unmarshal([]byte(line), &g); err != nil {
+					t.Fatalf("line %q: %v", line, err)
+				}
+				gid, _ := strconv.ParseUint(g.ID, 10, 64)
+				if broker.Slot(gid)%2 != p {
+					return fmt.Sprintf("guild %s served in partition %d", g.ID, p)
+				}
+				got[g.ID] = servedView(g)
 			}
 		}
 		for id, w := range want {
-			p := map[string]int{"a": 0, "b": 1}[owner[id]]
-			if owner[id] == "" {
-				return "no instance has guild " + id
+			g, ok := got[id]
+			if !ok {
+				return "dgw does not serve guild " + id
 			}
-			if got := last[p].Guilds[id]; !sameView(got, w) {
-				return fmt.Sprintf("guild %s: %+v, want %+v\ndgw has %s", id, got, w, []*proc{a, b}[p].ask(t, "snapshot "+id, "snapshot"))
+			if !sameView(g, w) {
+				return fmt.Sprintf("guild %s: %+v, want %+v", id, g, w)
 			}
 		}
 		return ""
@@ -237,41 +180,5 @@ func TestLateJoinerState(t *testing.T) {
 			t.Fatal(msg)
 		}
 		time.Sleep(200 * time.Millisecond)
-	}
-	t.Logf("a: %d guilds, b: %d guilds, all equal to the fake server's", len(last[0].Guilds), len(last[1].Guilds))
-}
-
-// The milestone 9 check: two instances requesting members at once each get
-// only their own chunks.
-func TestMembersToEachCaller(t *testing.T) {
-	const guild = 7 << 22
-	e := startDGWWith(t, fakediscord.Config{Guilds: []fakediscord.Guild{{ID: guild, Members: 4500}}}, "GUILD_MESSAGES")
-	procs := []*proc{e.startState("a", "members"), e.startState("b", "members")}
-	type res struct{ Count, Unique int }
-	out := make([]res, len(procs))
-	var wg sync.WaitGroup
-	for i, p := range procs {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_ = json.Unmarshal([]byte(p.ask(t, "members "+strconv.Itoa(guild), "members")), &out[i])
-		}()
-	}
-	wg.Wait()
-	for i, r := range out {
-		// Five chunks each: a chunk of the other request would show up as
-		// duplicate members.
-		if r.Count != 4500 || r.Unique != 4500 {
-			t.Fatalf("instance %d got %+v, want 4500 members once each", i, r)
-		}
-	}
-	var requests int
-	for _, c := range e.srv.Commands() {
-		if c.Op == 8 {
-			requests++
-		}
-	}
-	if requests != 2 {
-		t.Fatalf("%d member requests reached Discord", requests)
 	}
 }

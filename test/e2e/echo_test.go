@@ -18,7 +18,7 @@ import (
 // messages get nothing.
 func TestEchoBot(t *testing.T) {
 	e := startDGWWith(t, fakediscord.Config{}, "GUILD_MESSAGES")
-	echo := filepath.Join(filepath.Dir(fixture), "../../../../examples/echo/echo.ts")
+	echo, _ := filepath.Abs("../../examples/echo/echo.ts")
 	cmd := exec.Command("node", echo)
 	cmd.Env = append(os.Environ(), e.clientEnv()...)
 	stdout, _ := cmd.StdoutPipe()

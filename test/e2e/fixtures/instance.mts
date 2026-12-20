@@ -2,7 +2,7 @@
 // event to SINK_URL and waits for the answer before acknowledging, so the
 // sink sees events in the order they were handled.
 import { setTimeout as sleep } from 'node:timers/promises';
-import { connect } from '../../src/index.ts';
+import { connect } from '../../../core/typescript/src/index.ts';
 
 const env = process.env;
 const label = env.LABEL ?? 'instance';
@@ -30,11 +30,4 @@ if (env.PRINT_BOT_KEY) console.log(`botkey ${bot.botKey}`);
 
 process.on('SIGTERM', () => {
   void bot.close().then(() => process.exit(0));
-});
-// SIGUSR2: rotate the bot's broker login and print "rotated <username>".
-process.on('SIGUSR2', () => {
-  bot.rotateCredentials().then(
-    () => console.log(`rotated ${bot.lastReply?.broker?.username ?? ''} ${bot.botKey}`),
-    (err: Error) => console.log(`rotate failed ${err.message}`),
-  );
 });

@@ -39,10 +39,10 @@ Package `spec` embeds `intents.json` and builds lookup tables at init:
 - `ErrorCodes(t)` reads `errors.json`; `ReadJSON(t, path, v)` decodes any spec file; `Dir()` returns the spec directory.
 
 Where it is enforced:
-- `spec/protocol_test.go`: compiles every schema, tests request acceptance/rejection tables, and runs `TestErrorCodes` to verify that `errors.json`, the reply schema `code` enum, non-test `internal/**/*.go` error codes, and `clients/typescript/src/protocol.ts` `RejectCode` all match.
+- `spec/protocol_test.go`: compiles every schema, tests request acceptance/rejection tables, and runs `TestErrorCodes` to verify that `errors.json`, the reply schema `code` enum, non-test `internal/**/*.go` error codes, and `core/typescript/src/protocol.ts` `RejectCode` all match.
 - Package tests in `internal/` validate control requests/replies, status announcements, HTTP bodies, and `amqp.json`.
 - `test/e2e` hooks `control.Config.Observe` to validate every live request and reply against the control schemas.
-- `spec/testdata/guild-state.json` is replayed by both `internal/cache/memory_test.go` and `clients/typescript/test/state.test.ts`.
+- `spec/testdata/guild-state.json` is replayed by `internal/cache/memory_test.go`.
 
 ---
 
@@ -100,15 +100,36 @@ An in-process fake Gateway and REST server built on `httptest`. Start it with `f
 
 ---
 
+## Client Conformance (`test/conformance`)
+
+`test/conformance` (package `main`, the `dgw-conformance` command) runs `dgw` in-process against `fakediscord` and RabbitMQ and drives a client adapter through eight scenarios: join, events, duplicates, partitions, resume, commands, rest-ratelimit and errors. It validates every control request and reply against `spec/`.
+
+```sh
+go run ./test/conformance --client "node test/conformance/typescript/conformance.mts"
+```
+
+An adapter is a program that reads `DGW_SCENARIO` (`listen`, `join-expect-error`, `commands`, `rest-ratelimit`) and `AMQP_URL`, `NAMESPACE`, `SERVICE`, `INTENTS`, `PARTITIONS`, `BOT_TOKEN`/`JOIN_KEY` or `BOT_KEY`, `LABEL`, `SINK_URL` and `PRINT_BOT_KEY`, and prints `ready <queues> <status>`, `botkey <key>` or `rejected <CODE>`. There is one per core:
+
+| Test | Adapter | Needs (skips without) |
+| --- | --- | --- |
+| `TestConformanceTypeScript` | `typescript/conformance.mts` | Node.js, `npm ci` in `core/typescript` |
+| `TestConformanceGo` | `go/` (its own module, built with `-race`) | — |
+| `TestConformancePython` | `python/conformance.py` (`PYTHONPATH=core/python`) | `core/python/.venv` with `aio-pika` and `aiohttp` |
+| `TestConformanceRust` | `rust/` (its own crate, path dependency on `core/rust`) | `cargo` |
+
+`test/conformance/Dockerfile` bundles the runner and the TypeScript adapter into an image that runs the suite against any broker.
+
+---
+
 ## End-to-End Tests (`test/e2e`)
 
-Runs `dgw` in-process with RabbitMQ (testcontainers via `testutil.RunWithRabbit`), `fakediscord`, and real client subprocesses (`clients/typescript/test/fixtures/`). Skips without Docker, `node`, or `clients/typescript/node_modules`.
+Runs `dgw` in-process with RabbitMQ (testcontainers via `testutil.RunWithRabbit`), `fakediscord`, and real client subprocesses: the TypeScript core's fixtures in `test/e2e/fixtures/` and the wrappers' test bots. Skips without Docker, `node`, or `core/typescript/node_modules`.
 
 ### Harness (`e2e_test.go`)
 
 - `startDGW` / `startDGWWith` / `startBots` generate a join key and token key, open a temp SQLite store, start `fakediscord` (500 ms heartbeat, 1 ms identify), and run `gateway.RunBots` in a fresh namespace (`e2e<N>`).
 - `control.Config.Observe` validates every live request and reply against `spec/`.
-- `env.start(...)` launches `instance.ts`, which posts each event to an HTTP `sink` and acks only after the sink responds so handling order is recorded. Set `DGW_TEST_LOG` to print `dgw` logs.
+- `env.start(...)` launches `fixtures/instance.mts`, which posts each event to an HTTP `sink` and acks only after the sink responds so handling order is recorded. Set `DGW_TEST_LOG` to print `dgw` logs.
 
 ### Scenarios
 
@@ -119,11 +140,12 @@ Runs `dgw` in-process with RabbitMQ (testcontainers via `testutil.RunWithRabbit`
 | `TestGuildOrderWithChurn` | Per-guild ordering holds across 8 partitions during instance churn |
 | `TestNoDirectMessages` | `GUILD_MESSAGES` never receives DMs; `DIRECT_MESSAGES` receives only DMs |
 | `TestNewIntentArrives` | Missing intent registers as `pending`, then events arrive once active |
-| `TestClientJoinsAndRotates` (`join_test.go`) | Bad join key fails with `JOIN_KEY_INVALID`; first instance joins with token + join key; second uses bot key; rotation moves login and events keep flowing |
+| `TestClientJoins` (`join_test.go`) | Bad join key fails with `JOIN_KEY_INVALID`; first instance joins with token + join key; second uses bot key (rotation is covered by `internal/gateway`'s `TestRotateCredentials`) |
 | `TestEchoBot` (`echo_test.go`) | `examples/echo/echo.ts` replies to `!echo` via the REST proxy |
-| `TestRESTFloodOneChannel` (`rest_test.go`) | Four concurrent `flood.ts` processes hit one channel with zero 429s at the fake |
-| `TestLateJoinerState` (`state_test.go`) | Two `state.ts` instances joining during churn converge to the fake's guild state |
-| `TestMembersToEachCaller` (`state_test.go`) | Concurrent `requestMembers` calls each receive only their own chunks |
+| `TestRESTFloodOneChannel` (`rest_test.go`) | Four concurrent `fixtures/flood.mts` processes hit one channel with zero 429s at the fake |
+| `TestServedStateFollowsChurn` (`state_test.go`) | While channels, roles, threads and names change, `GET /dgw/v1/guilds` per partition ends equal to the fake's state (member chunks to each caller are covered by `internal/gateway`'s `TestMemberRequestsGoToTheirCaller`) |
+| `TestDiscordJSWrapper` (`discordjs_wrapper_test.go`) | `wrappers/discordjs/test/echo.mjs`: discord.js attached with `@dgw/discord.js` fills its caches from the ready stream and answers a message through the REST proxy. Needs `npm run build` in `wrappers/discordjs` |
+| `TestDiscordPyWrapper` (`discordpy_wrapper_test.go`) | `wrappers/discordpy/test/echo.py`: the same with discord.py and `dgw_discord_py`. Needs `wrappers/discordpy/.venv` with `discord.py`, `aio-pika` and `aiohttp` |
 | `TestDiscordJSLoadsReady` (`discordjs_test.go`) | discord.js (pinned in `test/discordjs`, installed with `npm ci` there) loads `GET /dgw/v1/ready` through its own packet handlers (`ready.mjs`): every guild, channel and role is in its caches, and the guilds are available. The client never logs in |
 
 ---

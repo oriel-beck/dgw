@@ -1,7 +1,8 @@
 // Command dgw-conformance runs a dgw client through the protocol conformance
-// scenarios against a fake Discord server and a RabbitMQ broker.
+// scenarios against a fake Discord server and a RabbitMQ broker. The
+// adapters for the cores in core/ are in the subdirectories:
 //
-//	dgw-conformance --client "node clients/typescript/test/conformance.ts"
+//	go run ./test/conformance --client "node test/conformance/typescript/conformance.mts"
 //
 // Environment:
 //

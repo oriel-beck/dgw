@@ -5,7 +5,6 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -15,9 +14,9 @@ import (
 // A TypeScript instance joins a bot dgw does not run yet: it registers
 // through the bootstrap vhost with the token and the join key, gets the
 // bot key and consumes with the bot's own login. A second instance starts
-// with only the bot key. Rotating renews the login and the key, and events
-// keep arriving. A wrong join key fails at once with JOIN_KEY_INVALID.
-func TestClientJoinsAndRotates(t *testing.T) {
+// with only the bot key. A wrong join key fails at once with
+// JOIN_KEY_INVALID.
+func TestClientJoins(t *testing.T) {
 	e := startBots(t, fakediscord.Config{}, false, "GUILD_MESSAGES")
 	if n := len(e.srv.Sessions()); n != 0 {
 		t.Fatalf("%d sessions before any instance joined", n)
@@ -50,16 +49,6 @@ func TestClientJoinsAndRotates(t *testing.T) {
 	e.botKey = key
 	e.start("j2", "keyonly", "GUILD_MESSAGES")
 	e.waitIDs("keyonly", []string{e.guildMessage(2, 1)})
-
-	// Rotate: the first instance moves to the new login and key and still
-	// gets events.
-	_ = in.cmd.Process.Signal(syscall.SIGUSR2)
-	line := nextLine(t, in, "rotate")
-	f := strings.Fields(line)
-	if len(f) != 3 || f[0] != "rotated" || !strings.HasSuffix(f[1], "-r1") || f[2] == key {
-		t.Fatalf("rotation: %q", line)
-	}
-	e.waitIDs("joined", []string{e.guildMessage(3, 2)})
 }
 
 // nextLine waits for an instance's next stdout line starting with prefix.

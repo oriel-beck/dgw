@@ -25,23 +25,39 @@ test('DgwError says whether to retry', () => {
   assert.equal(new DgwError('BOT_TOKEN_INVALID', 'x').retryable, false);
 });
 
-test('rest uses the secret from the reply', () => {
+test('rest and ready need the proxy from the reply', async () => {
   const bot = new Bot({ amqpUrl: 'amqp://unused', token: 't', joinKey: 'k', service: 'svc', intents: [] });
-  assert.equal(bot.restTarget, undefined);
-  assert.throws(() => bot.rest, /no REST proxy/);
-  const reply = {
-    status: 'active' as const, queues: [], partitions: [], missingIntents: [], blockedIntents: [],
+  assert.equal(bot.restUrl, undefined);
+  await assert.rejects(bot.rest('GET', '/users/@me'), /no REST proxy/);
+  await assert.rejects(bot.ready(), /no REST proxy/);
+  bot.lastReply = {
+    status: 'active', queues: [], partitions: [], missingIntents: [], blockedIntents: [],
     restUrl: 'http://127.0.0.1:8833/api/v10', restSecret: 'generated',
   };
-  bot.lastReply = reply;
-  assert.deepEqual(bot.restTarget, { url: 'http://127.0.0.1:8833/api/v10', token: 'generated', headers: { 'X-Dgw-Service': 'svc' } });
-  const rest = bot.rest;
-  assert.equal(rest.options.api, 'http://127.0.0.1:8833/api');
-  assert.equal(rest.options.version, '10');
-  assert.equal(rest.options.timeout, 60_000);
-  assert.equal(rest.options.retries, 0);
-  assert.deepEqual(rest.options.headers, { 'X-Dgw-Service': 'svc' });
-  assert.equal(bot.rest, rest, 'one client while the target stays the same');
+  assert.equal(bot.restUrl, 'http://127.0.0.1:8833/api/v10');
+  assert.equal(bot.restSecret, 'generated');
+});
+
+test('rest sends the secret, the service label and JSON', async (t) => {
+  const calls: { url: string; init: RequestInit }[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    calls.push({ url, init });
+    return new Response('{}');
+  });
+  const bot = new Bot({ amqpUrl: 'amqp://unused', botKey: 'dgwk_x', service: 'svc', intents: [] });
+  bot.lastReply = {
+    status: 'active', queues: [], partitions: [], missingIntents: [], blockedIntents: [],
+    restUrl: 'http://127.0.0.1:8833/api/v10', restSecret: 'generated',
+  };
+  await bot.rest('POST', '/channels/1/messages', { content: 'hi' });
+  const [call] = calls;
+  assert.equal(call?.url, 'http://127.0.0.1:8833/api/v10/channels/1/messages');
+  assert.equal(call?.init.method, 'POST');
+  assert.equal(call?.init.body, '{"content":"hi"}');
+  const h = new Headers(call?.init.headers);
+  assert.equal(h.get('authorization'), 'Bot generated');
+  assert.equal(h.get('x-dgw-service'), 'svc');
+  assert.equal(h.get('content-type'), 'application/json');
 });
 
 test('needs a bot key, or a token with the join key', () => {
@@ -50,12 +66,4 @@ test('needs a bot key, or a token with the join key', () => {
   const k = new Bot({ amqpUrl: 'amqp://unused', botKey: 'dgwk_x', service: 'svc', intents: [] });
   assert.equal(k.botKey, 'dgwk_x');
   assert.equal(new Bot({ amqpUrl: 'amqp://unused', token: 't', joinKey: 'k', service: 'svc', intents: [] }).botKey, undefined);
-});
-
-test('cache refuses shared delivery without guild ordering', () => {
-  assert.throws(
-    () => new Bot({ amqpUrl: 'amqp://unused', token: 't', joinKey: 'k', service: 'svc', intents: [], cache: true, ordering: 'none' }),
-    /cache needs ordering 'guild'/,
-  );
-  new Bot({ amqpUrl: 'amqp://unused', token: 't', joinKey: 'k', service: 'svc', intents: [], cache: true, mode: 'broadcast', ordering: 'none' });
 });

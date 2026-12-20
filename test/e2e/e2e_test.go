@@ -1,6 +1,7 @@
-// Package e2e runs dgw with real TypeScript client processes, the fake
-// Discord and RabbitMQ. It needs Docker and Node.js (>= 22.18) with the
-// client's dependencies installed (npm ci in clients/typescript).
+// Package e2e runs dgw with real client processes (the TypeScript core's
+// fixtures in fixtures/, and the framework wrappers), the fake Discord and
+// RabbitMQ. It needs Docker and Node.js (>= 22.18) with the core's
+// dependencies installed (npm ci in core/typescript).
 package e2e
 
 import (
@@ -41,7 +42,7 @@ var rabbit *testutil.Rabbit
 func TestMain(m *testing.M) { testutil.RunWithRabbit(m, &rabbit) }
 
 var fixture = func() string {
-	p, _ := filepath.Abs("../../clients/typescript/test/fixtures/instance.ts")
+	p, _ := filepath.Abs("fixtures/instance.mts")
 	return p
 }()
 
@@ -51,8 +52,8 @@ func needNode(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("needs Node.js")
 	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(fixture), "../../node_modules/amqplib")); err != nil {
-		t.Skip("run npm ci in clients/typescript first")
+	if _, err := os.Stat("../../core/typescript/node_modules/amqplib"); err != nil {
+		t.Skip("run npm ci in core/typescript first")
 	}
 }
 

@@ -20,12 +20,12 @@ import (
 // reply through dgw's REST proxy.
 func TestDiscordJSWrapper(t *testing.T) {
 	needNode(t)
-	dir, err := filepath.Abs("../../clients/discordjs")
+	dir, err := filepath.Abs("../../wrappers/discordjs")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "dist", "index.js")); err != nil {
-		t.Skip("build clients/discordjs first (npm run build)")
+		t.Skip("build wrappers/discordjs first (npm run build)")
 	}
 
 	const guildID = uint64(1 << 22)

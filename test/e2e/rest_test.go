@@ -22,7 +22,7 @@ func TestRESTFloodOneChannel(t *testing.T) {
 	const processes, each = 4, 10
 	e := startDGWWith(t, fakediscord.Config{REST: fakediscord.RESTConfig{BucketLimit: 5, BucketWindow: 500 * time.Millisecond}},
 		"GUILD_MESSAGES")
-	flood := filepath.Join(filepath.Dir(fixture), "flood.ts")
+	flood := filepath.Join(filepath.Dir(fixture), "flood.mts")
 	type proc struct {
 		cmd    *exec.Cmd
 		done   chan []int

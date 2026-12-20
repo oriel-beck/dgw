@@ -1,6 +1,5 @@
-// Conformance adapter for @dgw/client, driven by cmd/dgw-conformance.
-import { PresenceUpdateStatus } from 'discord-api-types/v10';
-import { connect, DgwError } from '../src/index.ts';
+// Conformance adapter for @dgw/client, driven by test/conformance.
+import { connect, DgwError } from '../../../core/typescript/src/index.ts';
 
 const env = process.env;
 const scenario = env.DGW_SCENARIO ?? 'listen';
@@ -37,15 +36,16 @@ if (scenario === 'join-expect-error') {
 const bot = await connect(connectOpts());
 
 if (scenario === 'commands') {
-  await bot.setPresence({ status: PresenceUpdateStatus.Online, activities: [], since: null, afk: false });
+  await bot.setPresence({ status: 'online', activities: [], since: null, afk: false });
   await bot.close();
   process.exit(0);
 }
 
 if (scenario === 'rest-ratelimit') {
-  const reqs = Array.from({ length: 8 }, (_, i) =>
-    bot.rest.post('/channels/12345/messages', { body: { content: `burst-${i}` } }),
-  );
+  const reqs = Array.from({ length: 8 }, async (_, i) => {
+    const res = await bot.rest('POST', '/channels/12345/messages', { content: `burst-${i}` });
+    if (!res.ok) throw new Error(`burst-${i}: ${res.status} ${await res.text()}`);
+  });
   await Promise.all(reqs);
   await bot.close();
   process.exit(0);

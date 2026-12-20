@@ -131,7 +131,7 @@ func TestErrorCodes(t *testing.T) {
 		t.Errorf("reply.schema.json codes %v, errors.json control codes %v", enum, control)
 	}
 
-	ts, err := os.ReadFile(filepath.Join(spectest.Dir(), "..", "clients", "typescript", "src", "protocol.ts"))
+	ts, err := os.ReadFile(filepath.Join(spectest.Dir(), "..", "core", "typescript", "src", "protocol.ts"))
 	if err != nil {
 		t.Fatal(err)
 	}
