@@ -1,0 +1,31 @@
+{
+  "name": "@dgw/discord.js",
+  "version": "0.1.0",
+  "description": "Attach a discord.js Client to dgw without opening a Gateway WebSocket.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "dependencies": {
+    "@dgw/client": "file:../typescript"
+  },
+  "peerDependencies": {
+    "discord.js": "^14.14.0"
+  },
+  "devDependencies": {
+    "discord.js": "14.28.1",
+    "typescript": "^5.8.0"
+  }
+}
