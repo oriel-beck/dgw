@@ -63,3 +63,31 @@ func TestConformanceGo(t *testing.T) {
 		t.Fatalf("go conformance suite failed: %v\nstderr:\n%s", err, errOut.String())
 	}
 }
+
+func TestConformancePython(t *testing.T) {
+	testutil.NeedRabbit(t, rabbit)
+	py, err := filepath.Abs("../../clients/python/.venv/bin/python")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(py); err != nil {
+		t.Skip("create clients/python/.venv with aio-pika and aiohttp first")
+	}
+	adapter, err := filepath.Abs("../../clients/python/tests/conformance.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errOut bytes.Buffer
+	err = runSuite(context.Background(), config{
+		amqpURL:   rabbit.URL,
+		adminURL:  rabbit.AdminURL,
+		clientCmd: []string{py, adapter},
+		stdout:    &out,
+		stderr:    &errOut,
+	})
+	t.Log("\n" + out.String())
+	if err != nil {
+		t.Fatalf("python conformance suite failed: %v\nstderr:\n%s", err, errOut.String())
+	}
+}
