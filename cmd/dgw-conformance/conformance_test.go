@@ -1,0 +1,43 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+
+	"github.com/oriel-beck/dgw/internal/testutil"
+)
+
+var rabbit *testutil.Rabbit
+
+func TestMain(m *testing.M) { testutil.RunWithRabbit(m, &rabbit) }
+
+func TestConformanceTypeScript(t *testing.T) {
+	testutil.NeedRabbit(t, rabbit)
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("needs Node.js")
+	}
+	adapter, err := filepath.Abs("../../clients/typescript/test/conformance.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(adapter), "../node_modules/amqplib")); err != nil {
+		t.Skip("run npm ci in clients/typescript first")
+	}
+
+	var out, errOut bytes.Buffer
+	err = runSuite(context.Background(), config{
+		amqpURL:   rabbit.URL,
+		adminURL:  rabbit.AdminURL,
+		clientCmd: []string{"node", adapter},
+		stdout:    &out,
+		stderr:    &errOut,
+	})
+	t.Log("\n" + out.String())
+	if err != nil {
+		t.Fatalf("conformance suite failed: %v\nstderr:\n%s", err, errOut.String())
+	}
+}
