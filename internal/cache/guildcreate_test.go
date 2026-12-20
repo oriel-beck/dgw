@@ -30,6 +30,9 @@ func TestGuildCreate(t *testing.T) {
 	if string(d["name"]) != `"g"` || string(d["member_count"]) != "3" {
 		t.Fatalf("guild fields lost: %s", raw)
 	}
+	if string(d["unavailable"]) != "false" {
+		t.Fatalf("unavailable = %s, want false (discord.js needs it)", d["unavailable"])
+	}
 	if got := string(d["roles"]); got != "[]" {
 		t.Fatalf("roles = %s, want []", got)
 	}

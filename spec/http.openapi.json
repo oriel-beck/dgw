@@ -75,7 +75,7 @@
         "type": "object", "required": ["t", "d", "asOf"],
         "properties": {
           "t": { "const": "GUILD_CREATE" },
-          "d": { "type": "object", "required": ["id"], "description": "Discord's GUILD_CREATE payload; members, presences and voice_states are not cached and are absent." },
+          "d": { "type": "object", "required": ["id", "unavailable"], "properties": { "unavailable": { "const": false } }, "description": "Discord's GUILD_CREATE payload; members, presences and voice_states are not cached and are absent. unavailable is false, as Discord sends it when a guild listed unavailable in READY becomes available." },
           "asOf": { "$ref": "#/components/schemas/Position" }
         }
       },

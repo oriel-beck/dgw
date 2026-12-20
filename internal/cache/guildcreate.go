@@ -21,6 +21,10 @@ func GuildCreate(g Guild) (json.RawMessage, error) {
 		id, _ := json.Marshal(g.ID)
 		d["id"] = id
 	}
+	// Discord sends unavailable: false on the GUILD_CREATE that brings a
+	// guild listed unavailable in READY back. discord.js only marks it
+	// available when the field is there. Only available guilds are built.
+	d["unavailable"] = json.RawMessage("false")
 	for field, es := range map[string][]Entry{"channels": g.Channels, "roles": g.Roles, "threads": g.Threads} {
 		b, err := entryList(es)
 		if err != nil {
