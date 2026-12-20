@@ -44,7 +44,7 @@ var intentBits = []struct {
 	{discordgo.IntentsGuilds, "GUILDS"},
 	{discordgo.IntentsGuildMembers, "GUILD_MEMBERS"},
 	{discordgo.IntentsGuildBans, "GUILD_MODERATION"},
-	{discordgo.IntentsGuildEmojis, "GUILD_EMOJIS_AND_STICKERS"},
+	{discordgo.IntentsGuildEmojis, "GUILD_EXPRESSIONS"},
 	{discordgo.IntentsGuildIntegrations, "GUILD_INTEGRATIONS"},
 	{discordgo.IntentsGuildWebhooks, "GUILD_WEBHOOKS"},
 	{discordgo.IntentsGuildInvites, "GUILD_INVITES"},

@@ -44,7 +44,7 @@ var intentBits = []struct {
 	{gateway.IntentGuilds, "GUILDS"},
 	{gateway.IntentGuildMembers, "GUILD_MEMBERS"},
 	{gateway.IntentGuildModeration, "GUILD_MODERATION"},
-	{gateway.IntentGuildExpressions, "GUILD_EMOJIS_AND_STICKERS"},
+	{gateway.IntentGuildExpressions, "GUILD_EXPRESSIONS"},
 	{gateway.IntentGuildIntegrations, "GUILD_INTEGRATIONS"},
 	{gateway.IntentGuildWebhooks, "GUILD_WEBHOOKS"},
 	{gateway.IntentGuildInvites, "GUILD_INVITES"},

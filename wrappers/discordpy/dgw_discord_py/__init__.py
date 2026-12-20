@@ -16,7 +16,7 @@ _INTENT_BITS: list[tuple[int, str]] = [
     (1 << 0, "GUILDS"),
     (1 << 1, "GUILD_MEMBERS"),
     (1 << 2, "GUILD_MODERATION"),
-    (1 << 3, "GUILD_EMOJIS_AND_STICKERS"),
+    (1 << 3, "GUILD_EXPRESSIONS"),
     (1 << 4, "GUILD_INTEGRATIONS"),
     (1 << 5, "GUILD_WEBHOOKS"),
     (1 << 6, "GUILD_INVITES"),

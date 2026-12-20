@@ -21,7 +21,7 @@ const INTENT_NAMES: Array<[number, string]> = [
   [GatewayIntentBits.Guilds, 'GUILDS'],
   [GatewayIntentBits.GuildMembers, 'GUILD_MEMBERS'],
   [GatewayIntentBits.GuildModeration, 'GUILD_MODERATION'],
-  [GatewayIntentBits.GuildExpressions, 'GUILD_EMOJIS_AND_STICKERS'],
+  [GatewayIntentBits.GuildExpressions, 'GUILD_EXPRESSIONS'],
   [GatewayIntentBits.GuildIntegrations, 'GUILD_INTEGRATIONS'],
   [GatewayIntentBits.GuildWebhooks, 'GUILD_WEBHOOKS'],
   [GatewayIntentBits.GuildInvites, 'GUILD_INVITES'],
