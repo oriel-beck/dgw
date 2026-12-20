@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -75,5 +76,22 @@ func TestSQLiteMigratesToApplications(t *testing.T) {
 	}
 	if apps, _ := s.Apps(ctx); len(apps) != 0 {
 		t.Fatalf("apps %v", apps)
+	}
+}
+
+func TestSQLiteRefusesDowngrade(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "future.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("PRAGMA user_version = 999"); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	_, err = OpenSQLite(path)
+	if err == nil || !strings.Contains(err.Error(), "downgrade not supported") {
+		t.Fatalf("OpenSQLite on future schema: got %v, want downgrade error", err)
 	}
 }

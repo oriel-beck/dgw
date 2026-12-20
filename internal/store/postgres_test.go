@@ -3,8 +3,11 @@ package store_test
 import (
 	"context"
 	"os"
+	"strings"
 	"sync"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/oriel-beck/dgw/internal/store"
 	"github.com/oriel-beck/dgw/internal/store/storetest"
@@ -64,5 +67,27 @@ func TestPostgresShared(t *testing.T) {
 	}
 	if e3, _ := c.NextEpoch(ctx); e3 <= e2 {
 		t.Fatalf("epoch %d after %d", e3, e2)
+	}
+}
+
+func TestPostgresRefusesDowngrade(t *testing.T) {
+	db := testutil.NewPostgresDB(t)
+	ctx := context.Background()
+	s := db.Open(t)
+	s.Close()
+
+	pool, err := pgxpool.New(ctx, db.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE dgw_schema SET version = 999`); err != nil {
+		pool.Close()
+		t.Fatal(err)
+	}
+	pool.Close()
+
+	_, err = store.OpenPostgres(ctx, db.URL())
+	if err == nil || !strings.Contains(err.Error(), "downgrade not supported") {
+		t.Fatalf("OpenPostgres on future schema: got %v, want downgrade error", err)
 	}
 }
