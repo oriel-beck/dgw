@@ -13,7 +13,7 @@ import (
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/gateway"
 
-	dgw "github.com/oriel-beck/dgw/clients/go"
+	dgw "github.com/oriel-beck/dgw/core/go"
 )
 
 // Options configures Attach.

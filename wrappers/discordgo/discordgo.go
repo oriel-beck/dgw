@@ -11,7 +11,7 @@ import (
 
 	"github.com/bwmarrin/discordgo"
 
-	dgw "github.com/oriel-beck/dgw/clients/go"
+	dgw "github.com/oriel-beck/dgw/core/go"
 )
 
 // Options configures Attach.

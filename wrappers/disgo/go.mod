@@ -1,12 +1,12 @@
-module github.com/oriel-beck/dgw/clients/go/disgo
+module github.com/oriel-beck/dgw/wrappers/disgo
 
 go 1.27.5
 
-replace github.com/oriel-beck/dgw => ../../..
+replace github.com/oriel-beck/dgw/core/go => ../../core/go
 
 require (
 	github.com/disgoorg/disgo v0.18.15
-	github.com/oriel-beck/dgw v0.0.0
+	github.com/oriel-beck/dgw/core/go v0.0.0-00010101000000-000000000000
 )
 
 require (

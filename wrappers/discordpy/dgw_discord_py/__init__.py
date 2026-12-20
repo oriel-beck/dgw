@@ -10,7 +10,7 @@ import aiohttp
 import discord
 import discord.http
 
-from .client import Client as DgwClient, EventMeta, Options, connect
+from dgw import Client as DgwClient, EventMeta, Options, connect
 
 _INTENT_BITS: list[tuple[int, str]] = [
     (1 << 0, "GUILDS"),

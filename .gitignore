@@ -21,14 +21,14 @@ coverage.*
 # Claude Code local settings
 .claude/settings.local.json
 
-# Node (TypeScript client)
+# Node (TypeScript core and wrappers)
 node_modules/
 /dgw
 
-# Python (Python client)
+# Python (Python core and wrappers)
 .venv/
 __pycache__/
 *.pyc
 
-# Rust (Rust client)
-clients/rust/target/
+# Rust (Rust core and conformance adapter)
+target/
