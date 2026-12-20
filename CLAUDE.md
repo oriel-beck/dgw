@@ -63,6 +63,12 @@ Integration tests that need RabbitMQ/PostgreSQL use testcontainers (Docker).
 The `cmd/dgw` tests build the binary with `-tags dgwtest`, which adds a
 crash hook (`DGW_TEST_CRASH_AT=<handover step>`); release builds never use
 that tag.
-The end-to-end tests in `test/e2e` also run TypeScript client processes:
-they need Node.js >= 22.18 and `npm ci` in `clients/typescript` (they skip
-otherwise). Client checks: `npm run typecheck && npm test` there.
+Protocol cores live in `core/<lang>`, framework wrappers in
+`wrappers/<framework>`, and test-only code under `test/` (the conformance
+runner and one adapter per core in `test/conformance`, the e2e fixtures in
+`test/e2e/fixtures`). `core/go`, `wrappers/discordgo`, `wrappers/disgo` and
+`test/conformance/go` are separate Go modules: `go test ./...` at the root
+skips them, so test them in their own directories.
+The end-to-end tests in `test/e2e` also run TypeScript core processes:
+they need Node.js >= 22.18 and `npm ci` in `core/typescript` (they skip
+otherwise). Core checks: `npm run typecheck && npm test` there.

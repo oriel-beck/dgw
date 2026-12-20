@@ -84,7 +84,8 @@ internal/
   store/            Store interface, SQLite, PostgreSQL
   cache/            guild state: memory with SQLite snapshot, Redis
 spec/               JSON Schemas and intent-to-event map
-clients/typescript/ first client library
+core/               protocol cores (typescript/ first, then go/, python/, rust/)
+wrappers/           framework wrappers on top of the cores
 test/fakediscord/   fake Gateway and REST server
 test/load/          load generator
 deploy/             compose files and Kubernetes manifests

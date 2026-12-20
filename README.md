@@ -12,7 +12,7 @@ The same binary scales from a single-process standalone setup for a small bot to
 - **Multi-bot by default:** Bots join by registering with their token and a join key, receive their own isolated RabbitMQ vhost/user and bot key, and leave automatically after their last instance disconnects (`BOT_TTL`).
 - **Centralized REST proxy:** Enforces Discord's global and per-route rate limits across all bot instances and shards.
 - **Guild state cache:** Optional in-memory (SQLite-backed) or Redis/Valkey cache serving `GET /dgw/v1/guilds`, so bot instances don't need to handle initial `GUILD_CREATE` bursts. `GET /dgw/v1/ready` gives a framework its start-up state (READY and GUILD_CREATE payloads).
-- **Language-agnostic protocol:** Versioned JSON Schema & OpenAPI contract in [`spec/`](spec/README.md), with an official TypeScript client in [`clients/typescript/`](clients/typescript/).
+- **Language-agnostic protocol:** Versioned JSON Schema & OpenAPI contract in [`spec/`](spec/README.md), with protocol cores for TypeScript, Go, Python and Rust in [`core/`](core/) and framework wrappers (discord.js, discord.py, discordgo, disgo) in [`wrappers/`](wrappers/).
 
 ---
 
@@ -206,9 +206,27 @@ All settings are read from environment variables. Standalone mode requires only 
 
 ---
 
-## TypeScript Client
+## Clients
 
-The TypeScript client (`@dgw/client`) lives in [`clients/typescript/`](clients/typescript/) and requires Node.js >= 22.18.
+Each language has a **protocol core** in [`core/`](core/): it registers, heartbeats, consumes the assigned queues, skips duplicates, sends gateway commands, and reaches the REST proxy and `GET /dgw/v1/ready`. All four pass the same conformance suite ([`test/conformance`](test/conformance/)).
+
+| Core | Package | Path |
+| --- | --- | --- |
+| TypeScript | `@dgw/client` (Node.js >= 22.18) | [`core/typescript`](core/typescript/README.md) |
+| Go | `github.com/oriel-beck/dgw/core/go` | [`core/go`](core/go/) |
+| Python | `dgw-client` (Python >= 3.11) | [`core/python`](core/python/) |
+| Rust | `dgw-client` | [`core/rust`](core/rust/) |
+
+**Wrappers** in [`wrappers/`](wrappers/) attach an existing framework to a core, so a bot keeps its framework code and gets its events from dgw instead of a Gateway WebSocket:
+
+| Framework | Wrapper | Core |
+| --- | --- | --- |
+| discord.js | [`wrappers/discordjs`](wrappers/discordjs/) (`@dgw/discord.js`) | TypeScript |
+| discord.py | [`wrappers/discordpy`](wrappers/discordpy/) (`dgw-discord-py`) | Python |
+| discordgo | [`wrappers/discordgo`](wrappers/discordgo/) | Go |
+| disgo | [`wrappers/disgo`](wrappers/disgo/) | Go |
+
+With the TypeScript core directly:
 
 ```ts
 import { connect } from '@dgw/client';
@@ -223,9 +241,7 @@ const bot = await connect({
 
 bot.on('MESSAGE_CREATE', async (message) => {
   if (message.content === '!ping') {
-    await bot.rest.post(`/channels/${message.channel_id}/messages`, {
-      body: { content: 'pong' },
-    });
+    await bot.rest('POST', `/channels/${message.channel_id}/messages`, { content: 'pong' });
   }
 });
 ```
@@ -252,13 +268,16 @@ internal/
   store/            Store interface, SQLite and PostgreSQL implementations
   testutil/         Throwaway RabbitMQ, PostgreSQL and Valkey containers for tests
 spec/               Protocol contract (JSON Schemas, OpenAPI, intents map, tests)
-clients/typescript/ TypeScript client library (@dgw/client)
-examples/echo/      Minimal echo bot example
+core/               Protocol cores: typescript/ (@dgw/client), go/, python/, rust/
+wrappers/           Framework wrappers: discordjs/, discordpy/, discordgo/, disgo/
+examples/echo/      Minimal echo bot example (TypeScript core)
 deploy/             Docker Compose files (standalone and cluster)
 docs/               Code reference, testing and client guides, and sizing results
 test/
   fakediscord/      Fake Discord Gateway & REST server for tests
-  e2e/              End-to-end tests (Go + TypeScript client)
+  conformance/      Conformance runner and one adapter per core
+  e2e/              End-to-end tests (Go + TypeScript fixtures + wrappers)
+  discordjs/        discord.js loading GET /dgw/v1/ready
   load/             Load generator
 ```
 
@@ -266,7 +285,7 @@ test/
 
 ## Development
 
-Requirements: Go 1.27.5+, Docker (for testcontainers integration tests), and Node.js >= 22.18 (for TypeScript client and e2e tests).
+Requirements: Go 1.27.5+, Docker (for testcontainers integration tests), and Node.js >= 22.18 (for the TypeScript core and e2e tests). Python and Rust are only needed for their cores' conformance tests, which skip without them.
 
 ```sh
 # Format, vet, and run unit + fake-Discord + integration tests
@@ -274,11 +293,16 @@ gofmt -l .
 go vet ./...
 go test -race ./...
 
-# TypeScript client checks
-cd clients/typescript
+# TypeScript core checks
+cd core/typescript
 npm ci
 npm run typecheck
 npm test
+
+# Go core and wrappers (separate modules)
+(cd core/go && go vet ./...)
+(cd wrappers/discordgo && go test -race ./...)
+(cd wrappers/disgo && go test -race ./...)
 ```
 
 ## License

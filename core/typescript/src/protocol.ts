@@ -13,8 +13,8 @@ export interface QueueOptions {
 }
 
 /**
- * Which bot a request is for: its token (only to join: register and
- * rotate_credentials, with the join key) or the bot key dgw gave it.
+ * Which bot a request is for: its token (only to join, with the join key)
+ * or the bot key dgw gave it.
  */
 export type BotAuth = { token: string; key?: never } | { key: string; token?: never };
 
@@ -53,16 +53,6 @@ export interface UnregisterRequest {
   removeBot?: boolean;
 }
 
-/** A new broker login for the bot; the old one keeps working for 10 minutes. */
-export interface RotateCredentialsRequest {
-  type: 'rotate_credentials';
-  v: number;
-  bot: BotAuth;
-  joinKey: string;
-  service: string;
-  instanceId: string;
-}
-
 export interface CommandRequest {
   type: 'command';
   v: number;
@@ -74,22 +64,11 @@ export interface CommandRequest {
   d: unknown;
 }
 
-/** Asks dgw to double the bot's shard count now, without a gap. */
-export interface ReshardRequest {
-  type: 'reshard';
-  v: number;
-  bot: BotAuth;
-  service: string;
-  instanceId: string;
-}
-
 export type Request =
   | RegisterRequest
   | HeartbeatRequest
   | UnregisterRequest
-  | CommandRequest
-  | RotateCredentialsRequest
-  | ReshardRequest;
+  | CommandRequest;
 
 export type Status = 'active' | 'pending' | 'approval_needed' | 'rejected' | 'removed' | 'ok';
 
@@ -109,14 +88,6 @@ export type RejectCode =
   | 'SHARD_NOT_CONNECTED'
   | 'UNSUPPORTED_VERSION'
   | 'RESHARD_REFUSED';
-
-/** A reshard reply: the shard count doubles from `from` to `to`. */
-export interface ReshardResult {
-  from: number;
-  to: number;
-  /** It was doubling already; nothing new was asked. */
-  doubling: boolean;
-}
 
 /** The bot's own RabbitMQ login: consume the queues with it, in its vhost. */
 export interface BrokerLogin {
@@ -150,14 +121,12 @@ export interface Reply {
   retryAfterMs?: number;
   /** With UNSUPPORTED_VERSION: the protocol versions dgw accepts. */
   supportedVersions?: number[];
-  /** register and rotate_credentials: the bot's application ID. */
+  /** register: the bot's application ID. */
   applicationId?: string;
-  /** register and rotate_credentials: the bot's login (absent with ISOLATION=prefix). */
+  /** register: the bot's login (absent with ISOLATION=prefix). */
   broker?: BrokerLogin;
-  /** register and rotate_credentials: the bot key, for every later request instead of the token. */
+  /** register: the bot key, for every later request instead of the token. */
   botKey?: string;
-  /** reshard: what doubles. */
-  reshard?: ReshardResult;
 }
 
 /** Names under a namespace; mirrors broker.Names. */

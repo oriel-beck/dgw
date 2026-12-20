@@ -1,16 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { REST } from '@discordjs/rest';
 import amqp from 'amqplib';
 import type { Channel, ChannelModel, ConsumeMessage, Message } from 'amqplib';
 import type {
-  APIGuildMember,
   GatewayDispatchPayload,
-  GatewayGuildMembersChunkDispatchData,
   GatewayPresenceUpdateData,
+  GatewayRequestGuildMembersData,
+  PresenceUpdateStatus,
 } from 'discord-api-types/v10';
 import { RecentIds } from './dedupe.ts';
-import { EXTRA_STATE_EVENTS, GuildState, STATE_EVENTS, guildPartition, type CachedGuild, type GuildSnapshot } from './state.ts';
 import {
   PROTOCOL_VERSION,
   names,
@@ -21,7 +19,6 @@ import {
   type RejectCode,
   type Reply,
   type Request,
-  type ReshardResult,
 } from './protocol.ts';
 
 /** Event payloads by name, from discord-api-types. */
@@ -46,6 +43,13 @@ export interface EventMeta {
 }
 
 export type Handler<D> = (data: D, meta: EventMeta) => unknown;
+
+/** One line of GET /dgw/v1/ready: READY first, then one GUILD_CREATE per guild. */
+export interface ReadyLine {
+  t: string;
+  d: unknown;
+  asOf?: string;
+}
 
 export interface Logger {
   info(msg: string, fields?: Record<string, unknown>): void;
@@ -72,7 +76,7 @@ export interface ConnectOptions {
    * Never logged.
    */
   token?: string;
-  /** The operator's join key (from `dgw keygen`): with token, and for rotateCredentials(). */
+  /** The operator's join key (from `dgw keygen`), with token. */
   joinKey?: string;
   service: string;
   /** Intent names, or a bitfield. */
@@ -98,43 +102,7 @@ export interface ConnectOptions {
   requestTimeoutMs?: number;
   /** How long connect() waits for dgw to come up. Default 60 s. */
   connectTimeoutMs?: number;
-  /**
-   * Keep the state of the guilds this instance gets events for (bot.guilds):
-   * fetched from dgw when partitions are assigned, then updated by events.
-   * Adds GUILDS to the intents and the guild events to `events`. Needs dgw's
-   * cache (CACHE=on, the default).
-   */
-  cache?: boolean;
   logger?: Logger;
-}
-
-/** Options of {@link Bot.requestMembers}. */
-export interface RequestMembersOptions {
-  /** Members whose username starts with this; "" with limit 0 for all (needs GUILD_MEMBERS). */
-  query?: string;
-  /** Default 0: no limit (with query ""). */
-  limit?: number;
-  userIds?: string[];
-  presences?: boolean;
-  /** Default 60 s. */
-  timeoutMs?: number;
-}
-
-/** The answer to {@link Bot.requestMembers}: every chunk put together. */
-export interface MembersResult {
-  members: APIGuildMember[];
-  notFound: string[];
-  presences: NonNullable<GatewayGuildMembersChunkDispatchData['presences']>;
-}
-
-/** Where to send Discord REST calls: dgw's proxy, which holds the real token and the rate limits. */
-export interface RestTarget {
-  /** Base URL, e.g. http://127.0.0.1:8833/api/v10. */
-  url: string;
-  /** Use as the bot token: send "Authorization: Bot <token>". dgw swaps in the real one. */
-  token: string;
-  /** Extra headers: X-Dgw-Service labels this service's requests in dgw. */
-  headers: Record<string, string>;
 }
 
 /** dgw refused a request, or could not be reached. */
@@ -171,13 +139,6 @@ interface Pending {
   resolve(r: Reply): void;
   reject(e: Error): void;
   timer: NodeJS.Timeout;
-}
-
-interface ChunkCollector {
-  result: MembersResult;
-  seen: Set<number>;
-  count: number;
-  done(err?: Error): void;
 }
 
 /** One consumed queue on its own channel. */
@@ -261,21 +222,6 @@ export class Bot {
   private readonly errorHandlers: ((err: Error) => void)[] = [];
   private readonly recent: RecentIds;
   private readonly pending = new Map<string, Pending>();
-  private readonly chunks = new Map<string, ChunkCollector>();
-  private restClient: { rest: REST; url: string; token: string } | undefined;
-  /** Partitions (of `synced.of`) whose guild state was fetched. */
-  private synced = { of: 0, parts: new Set<number>() };
-  private syncing: Promise<void> = Promise.resolve();
-  /**
-   * Queues whose partition is fetched again at their first delivery. With
-   * one active consumer per partition, a new consumer waits until the
-   * previous owner lets go, and the previous owner may consume events
-   * after the first fetch: only a fetch once this consumer gets events is
-   * certain to include them.
-   */
-  private readonly refetch = new Map<string, number>();
-  /** The guilds' state, with the `cache` option. */
-  readonly guilds = new GuildState();
   private consumers = new Map<string, Consumer>();
   /** The control connection (bootstrap vhost). */
   private conn: ChannelModel | undefined;
@@ -283,11 +229,28 @@ export class Bot {
   private data: ChannelModel | undefined;
   private dataLogin = '';
   private key: string | undefined;
+  private appId: string | undefined;
 
   /** The bot key: given, or from dgw's reply to the first register. Store it to start further instances with it. */
   get botKey(): string | undefined {
     return this.key;
   }
+
+  /** The bot's Discord application ID, from the register reply. */
+  get applicationId(): string | undefined {
+    return this.appId;
+  }
+
+  /** dgw's REST proxy, ending in /api/v10: Discord's paths go below it. */
+  get restUrl(): string | undefined {
+    return this.lastReply?.restUrl;
+  }
+
+  /** The REST proxy secret: send "Authorization: Bot <restSecret>". dgw swaps in the real token. */
+  get restSecret(): string | undefined {
+    return this.lastReply?.restSecret;
+  }
+
   private rpc: Channel | undefined;
   private heartbeat: NodeJS.Timeout | undefined;
   private closed = false;
@@ -300,9 +263,6 @@ export class Bot {
   constructor(options: ConnectOptions) {
     if (!options.botKey && !(options.token && options.joinKey)) {
       throw new DgwError('BAD_REQUEST', 'pass botKey, or token and joinKey (a bot\'s first instance)');
-    }
-    if (options.cache && (options.mode ?? 'shared') === 'shared' && options.ordering === 'none') {
-      throw new DgwError('BAD_REQUEST', "cache needs ordering 'guild' or mode 'broadcast': with ordering 'none' instances split each guild's events");
     }
     this.opts = options;
     this.key = options.botKey;
@@ -332,190 +292,71 @@ export class Bot {
   }
 
   /**
-   * Discord's REST API through dgw's proxy, which holds the real token and
-   * keeps the rate limits: an `@discordjs/rest` client with a 60-second
-   * timeout and no retries (the proxy retries 429s itself).
+   * Sends a Discord REST request through dgw's proxy, which holds the real
+   * token and keeps the rate limits (it retries 429s itself). `path` is
+   * Discord's, like `/channels/1/messages`; a body that is not a string,
+   * FormData or Blob is sent as JSON.
    */
-  get rest(): REST {
-    const t = this.restTarget;
-    if (!t) {
-      throw new DgwError('NOT_REGISTERED', 'no REST proxy yet: dgw sent no restUrl or restSecret');
+  async rest(method: string, path: string, body?: unknown, init: RequestInit = {}): Promise<Response> {
+    const url = this.restUrl;
+    const secret = this.restSecret;
+    if (!url || !secret) throw new DgwError('NOT_REGISTERED', 'no REST proxy yet: dgw sent no restUrl or restSecret');
+    const headers = new Headers(init.headers);
+    headers.set('Authorization', `Bot ${secret}`);
+    headers.set('X-Dgw-Service', this.service);
+    let payload: BodyInit | undefined;
+    if (body === undefined || typeof body === 'string' || body instanceof FormData || body instanceof Blob) {
+      payload = body;
+    } else {
+      payload = JSON.stringify(body);
+      if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
     }
-    const c = this.restClient;
-    if (c && c.url === t.url && c.token === t.token) return c.rest;
-    const rest = new REST({
-      api: t.url.replace(/\/v\d+$/, ''),
-      version: t.url.match(/\/v(\d+)$/)?.[1] ?? '10',
-      timeout: 60_000,
-      retries: 0,
-      headers: t.headers,
-    }).setToken(t.token);
-    this.restClient = { rest, url: t.url, token: t.token };
-    return rest;
-  }
-
-  /** Where the REST proxy is, for other HTTP clients. */
-  get restTarget(): RestTarget | undefined {
-    const url = this.lastReply?.restUrl;
-    const token = this.lastReply?.restSecret;
-    if (!url || !token) return undefined;
-    return { url, token, headers: { 'X-Dgw-Service': this.service } };
+    return fetch(url.replace(/\/$/, '') + path, { ...init, method, headers, ...(payload !== undefined ? { body: payload } : {}) });
   }
 
   /**
-   * Fetches one guild's state from dgw and merges it into bot.guilds (also
-   * without the cache option).
+   * Fetches GET /dgw/v1/ready for virtual shard `shard` of `shards`: a
+   * READY line, then one GUILD_CREATE per guild, for a framework to fill
+   * its caches at start-up. Needs dgw's cache (CACHE=on, the default).
    */
-  async fetchGuild(id: string): Promise<CachedGuild | undefined> {
-    const res = await this.state(`/guilds/${encodeURIComponent(id)}`);
-    if (res.status === 404) {
-      const body = (await res.json().catch(() => ({}))) as { code?: string };
-      if (body.code === 'UNKNOWN_GUILD') return undefined;
-      throw new DgwError('BAD_REQUEST', `dgw: ${body.code ?? res.status}`);
-    }
-    if (!res.ok) throw new DgwError('UNAVAILABLE', `dgw answered ${res.status} for guild ${id}`);
-    this.guilds.applySnapshot((await res.json()) as GuildSnapshot);
-    return this.guilds.get(id);
-  }
-
-  /** The bot user and application, from dgw. */
-  async self(): Promise<{ user: unknown; application: unknown }> {
-    const res = await this.state('/self');
-    if (!res.ok) throw new DgwError('UNAVAILABLE', `dgw answered ${res.status} for /self`);
-    return (await res.json()) as { user: unknown; application: unknown };
-  }
-
-  /**
-   * Waits until the state of the guilds in the partitions assigned so far
-   * has been fetched (with the cache option).
-   */
-  async syncGuilds(): Promise<void> {
-    await this.syncing;
+  async ready(shard = 0, shards = 1): Promise<ReadyLine[]> {
+    const url = this.restUrl;
+    const secret = this.restSecret;
+    if (!url || !secret) throw new DgwError('NOT_REGISTERED', 'no REST proxy yet: dgw sent no restUrl or restSecret');
+    const base = url.replace(/\/api\/v\d+\/?$/, '');
+    const res = await fetch(`${base}/dgw/v1/ready?shard=${shard}&shards=${shards}`, {
+      headers: { Authorization: `Bot ${secret}` },
+    });
+    if (!res.ok) throw new DgwError('UNAVAILABLE', `dgw answered ${res.status} for the ready stream: ${(await res.text()).trim()}`);
+    return (await res.text())
+      .split('\n')
+      .filter((line) => line.trim())
+      .map((line) => JSON.parse(line) as ReadyLine);
   }
 
   /**
    * Sends a presence update to every shard. dgw keeps it for later logins.
    * dgw allows 60 commands a minute per shard; beyond, DgwError RATE_LIMITED.
    */
-  async setPresence(presence: GatewayPresenceUpdateData): Promise<void> {
+  async setPresence(presence: Omit<GatewayPresenceUpdateData, 'status'> & { status: `${PresenceUpdateStatus}` }): Promise<void> {
     await this.command(3, presence);
   }
 
   /**
-   * Requests guild members (gateway opcode 8). dgw sends the chunks to this
-   * instance only.
+   * Sends a request guild members command (gateway opcode 8) and returns
+   * the nonce dgw gave it. dgw sends the GUILD_MEMBERS_CHUNK replies to
+   * this instance only; this core does not collect them.
    */
-  async requestMembers(guildId: string, options: RequestMembersOptions = {}): Promise<MembersResult> {
-    const d: Record<string, unknown> = { guild_id: guildId };
-    if (options.userIds) d['user_ids'] = options.userIds;
-    else {
-      d['query'] = options.query ?? '';
-      d['limit'] = options.limit ?? 0;
-    }
-    if (options.presences) d['presences'] = true;
-    const id = randomUUID();
-    const result: MembersResult = { members: [], notFound: [], presences: [] };
-    const done = new Promise<MembersResult>((resolve, reject) => {
-      const timer = setTimeout(
-        () => finish(new DgwError('TIMEOUT', `members of guild ${guildId}: not every chunk arrived`)),
-        options.timeoutMs ?? 60_000,
-      );
-      const finish = (err?: Error) => {
-        clearTimeout(timer);
-        this.chunks.delete(id);
-        if (err) reject(err);
-        else resolve(result);
-      };
-      this.chunks.set(id, { result, seen: new Set(), count: 0, done: finish });
-    });
-    done.catch(() => {}); // rejected below if the command fails
-    try {
-      await this.command(8, d, id);
-    } catch (err) {
-      this.chunks.get(id)?.done(err as Error);
-      throw err;
-    }
-    return done;
+  async requestMembers(data: Omit<GatewayRequestGuildMembersData, 'nonce'>): Promise<string | undefined> {
+    return (await this.command(8, data)).nonce;
   }
 
-  /**
-   * Asks dgw to double the bot's shard count now, without a gap, whatever
-   * its AUTO_RESHARD and RESHARD_AT settings say. dgw starts within a
-   * minute; follow it with shards.changed on the status exchange. Throws
-   * DgwError RESHARD_REFUSED when the count cannot double (SHARDS is set,
-   * or Discord refused the doubled count), UNAVAILABLE right after dgw
-   * starts.
-   */
-  async reshard(): Promise<ReshardResult> {
-    const reply = await this.request(this.base('reshard'));
-    if (reply.status === 'rejected' || !reply.reshard) {
-      throw new DgwError(reply.code ?? 'BAD_REQUEST', `dgw rejected the reshard request: ${reply.code}: ${reply.message ?? ''}`, reply);
-    }
-    return reply.reshard;
-  }
-
-  private async command(op: 3 | 8, d: unknown, id?: string): Promise<Reply> {
-    const reply = await this.request({ ...this.base('command'), op, d }, id);
+  private async command(op: 3 | 8, d: unknown): Promise<Reply> {
+    const reply = await this.request({ ...this.base('command'), op, d });
     if (reply.status === 'rejected') {
       throw new DgwError(reply.code ?? 'BAD_REQUEST', `dgw rejected the command: ${reply.code}: ${reply.message ?? ''}`, reply);
     }
     return reply;
-  }
-
-  private state(path: string): Promise<Response> {
-    const t = this.restTarget;
-    if (!t) return Promise.reject(new DgwError('NOT_REGISTERED', 'no REST proxy URL or secret yet'));
-    const base = t.url.replace(/\/api\/v\d+$/, '');
-    return fetch(`${base}/dgw/v1${path}`, { headers: { Authorization: `Bot ${t.token}` } });
-  }
-
-  /** Fetches the state of newly assigned partitions and drops that of removed ones. */
-  private sync(reply: Reply) {
-    if (!this.opts.cache) return;
-    const ordered = (this.opts.mode ?? 'shared') === 'shared';
-    const of = ordered ? (this.opts.partitions ?? 1) : 1;
-    const want = new Set(ordered ? reply.partitions : [0]);
-    if (this.synced.of !== of) this.synced = { of, parts: new Set() };
-    const added = [...want].filter((p) => !this.synced.parts.has(p));
-    const removed = [...this.synced.parts].filter((p) => !want.has(p));
-    if (added.length === 0 && removed.length === 0) return;
-    this.synced.parts = want;
-    if (removed.length > 0) this.guilds.drop((id) => want.has(guildPartition(id, of)));
-    if (ordered) {
-      for (const [q, p] of this.refetch) if (!want.has(p)) this.refetch.delete(q);
-      reply.queues.forEach((q, i) => {
-        const p = reply.partitions[i];
-        if (p !== undefined && added.includes(p)) this.refetch.set(q, p);
-      });
-    }
-    const prev = this.syncing;
-    this.syncing = prev.then(async () => {
-      for (const p of added) {
-        try {
-          await this.fetchPartition(p, of);
-        } catch (err) {
-          this.synced.parts.delete(p); // fetched again at the next heartbeat
-          this.error(new Error(`fetching the guild state failed: ${String(err)}`));
-        }
-      }
-    });
-  }
-
-  private async fetchPartition(p: number, of: number) {
-    const res = await this.state(`/guilds?partition=${p}&partitions=${of}`);
-    if (!res.ok || !res.body) throw new DgwError('UNAVAILABLE', `dgw answered ${res.status} for the guild state`);
-    let buf = '';
-    const dec = new TextDecoder();
-    for await (const part of res.body) {
-      buf += dec.decode(part as Uint8Array, { stream: true });
-      let nl: number;
-      while ((nl = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, nl);
-        buf = buf.slice(nl + 1);
-        if (line.trim()) this.guilds.applySnapshot(JSON.parse(line) as GuildSnapshot);
-      }
-    }
-    if (buf.trim()) this.guilds.applySnapshot(JSON.parse(buf) as GuildSnapshot);
   }
 
   /** The queues consumed now. */
@@ -529,7 +370,6 @@ export class Bot {
     for (let attempt = 0; ; attempt++) {
       try {
         await this.open();
-        await this.syncing;
         setImmediate(this.openGate);
         return;
       } catch (err) {
@@ -652,25 +492,6 @@ export class Bot {
     if (old && old !== this.conn) await old.close().catch(() => {});
   }
 
-  /**
-   * Asks dgw for a new broker login for the bot (for example after a
-   * password leaked) and moves this instance's consumers to it. Other
-   * instances get it when they register again; the old login keeps
-   * working for 10 minutes.
-   */
-  async rotateCredentials(): Promise<void> {
-    if (!this.opts.joinKey) throw new DgwError('BAD_REQUEST', 'rotateCredentials needs the joinKey option');
-    const reply = await this.request({ ...this.base('rotate_credentials'), joinKey: this.opts.joinKey });
-    if (reply.status === 'rejected') {
-      throw new DgwError(reply.code ?? 'BAD_REQUEST', `dgw rejected rotate_credentials: ${reply.code}: ${reply.message ?? ''}`, reply);
-    }
-    if (reply.botKey) this.key = reply.botKey;
-    if (!reply.broker || !this.lastReply) return;
-    await this.useLogin(reply);
-    this.lastReply = { ...this.lastReply, broker: reply.broker };
-    await this.apply(this.lastReply);
-  }
-
   /** The fields every request has: the bot key once known, else the token. */
   private base<T extends Request['type']>(type: T) {
     const bot: BotAuth = this.key ? { key: this.key } : { token: this.opts.token ?? '' };
@@ -708,10 +529,8 @@ export class Bot {
     const reply = await this.request({
       ...base,
       ...(base.bot.token ? { joinKey: o.joinKey ?? '' } : {}),
-      intents: !o.cache
-        ? typeof o.intents === 'number' ? o.intents : [...o.intents]
-        : typeof o.intents === 'number' ? o.intents | 1 : [...new Set([...o.intents, 'GUILDS'])],
-      ...(o.events ? { events: o.cache ? [...new Set([...o.events, ...STATE_EVENTS])] : [...o.events] } : {}),
+      intents: typeof o.intents === 'number' ? o.intents : [...o.intents],
+      ...(o.events ? { events: [...o.events] } : {}),
       ...(o.mode ? { mode: o.mode } : {}),
       ...(o.ordering ? { ordering: o.ordering } : {}),
       ...(o.partitions ? { partitions: o.partitions } : {}),
@@ -721,6 +540,7 @@ export class Bot {
       throw new DgwError(reply.code ?? 'BAD_REQUEST', `dgw rejected the registration: ${reply.code}: ${reply.message ?? ''}`, reply);
     }
     if (reply.botKey) this.key = reply.botKey;
+    if (reply.applicationId) this.appId = reply.applicationId;
     return reply;
   }
 
@@ -788,36 +608,17 @@ export class Bot {
         if (msg) c.deliver(msg);
       });
     }
-    // Consume first, fetch second: events since the fetch are not lost.
-    this.sync(reply);
   }
 
   private async handle(c: Consumer, msg: ConsumeMessage) {
     await this.gate;
-    const part = this.refetch.get(c.queue);
-    if (part !== undefined) {
-      this.refetch.delete(c.queue);
-      try {
-        await this.syncing;
-        await this.fetchPartition(part, this.synced.of);
-      } catch (err) {
-        this.error(new Error(`fetching the guild state failed: ${String(err)}`));
-      }
-    }
     const p = msg.properties;
     const messageId = typeof p.messageId === 'string' ? p.messageId : '';
     if (!messageId || !this.recent.has(messageId)) {
       const name = typeof p.type === 'string' ? p.type : '';
       const list = [...(this.handlers.get(name) ?? []), ...(this.handlers.get('*') ?? [])];
-      const h = p.headers ?? {};
-      if (this.opts.cache && typeof h['x-dgw-pos'] === 'string' && isStateEvent(name)) {
-        try {
-          this.guilds.applyEvent(name, JSON.parse(msg.content.toString('utf8')), h['x-dgw-pos']);
-        } catch (err) {
-          this.error(err as Error);
-        }
-      }
       if (list.length > 0) {
+        const h = p.headers ?? {};
         const meta: EventMeta = {
           name,
           messageId,
@@ -846,9 +647,10 @@ export class Bot {
     }
   }
 
-  private request(req: Request, id: string = randomUUID()): Promise<Reply> {
+  private request(req: Request): Promise<Reply> {
     const rpc = this.rpc;
     if (!rpc) return Promise.reject(new DgwError('UNAVAILABLE', 'not connected'));
+    const id = randomUUID();
     const timeout = this.opts.requestTimeoutMs ?? 10_000;
     return new Promise<Reply>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -867,28 +669,12 @@ export class Bot {
 
   private onReply(msg: ConsumeMessage | null) {
     if (!msg) return;
-    const id = msg.properties.correlationId;
-    if (msg.properties.type === 'GUILD_MEMBERS_CHUNK') {
-      const c = this.chunks.get(id);
-      if (!c) return; // timed out
-      try {
-        const chunk = JSON.parse(msg.content.toString('utf8')) as GatewayGuildMembersChunkDispatchData;
-        if (c.seen.has(chunk.chunk_index)) return;
-        c.seen.add(chunk.chunk_index);
-        c.count = chunk.chunk_count;
-        c.result.members.push(...chunk.members);
-        c.result.notFound.push(...((chunk.not_found ?? []) as string[]));
-        c.result.presences.push(...(chunk.presences ?? []));
-        if (c.seen.size >= c.count) c.done();
-      } catch (err) {
-        c.done(err as Error);
-      }
-      return;
-    }
+    // Member chunks come with the correlation ID of the command that asked for them.
+    if (msg.properties.type === 'GUILD_MEMBERS_CHUNK') return;
     try {
-      this.settle(id, JSON.parse(msg.content.toString('utf8')) as Reply);
+      this.settle(msg.properties.correlationId, JSON.parse(msg.content.toString('utf8')) as Reply);
     } catch (err) {
-      this.settle(id, err as Error);
+      this.settle(msg.properties.correlationId, err as Error);
     }
   }
 
@@ -914,6 +700,3 @@ function backoff(attempt: number): number {
   const base = Math.min(15_000, 200 * 2 ** Math.min(attempt, 10));
   return base / 2 + Math.random() * (base / 2);
 }
-
-const stateEvents = new Set<string>([...STATE_EVENTS, ...EXTRA_STATE_EVENTS]);
-const isStateEvent = (name: string) => stateEvents.has(name);

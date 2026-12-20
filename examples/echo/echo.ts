@@ -13,7 +13,7 @@
 // Reading message content needs the Message Content intent, enabled for
 // the application in the Developer Portal (Bot > Privileged Gateway
 // Intents).
-import { connect } from '../../clients/typescript/src/index.ts';
+import { connect } from '../../core/typescript/src/index.ts';
 
 function required(name: string): string {
   const v = process.env[name];
@@ -47,13 +47,12 @@ bot.on('MESSAGE_CREATE', async (message) => {
   if (message.author.bot || !message.content.startsWith(prefix)) return;
   const text = message.content.slice(prefix.length).trim();
   if (!text) return;
-  await bot.rest.post(`/channels/${message.channel_id}/messages`, {
-    body: {
-      content: text.slice(0, 2000),
-      message_reference: { message_id: message.id, fail_if_not_exists: false },
-      allowed_mentions: { parse: [] },
-    },
+  const res = await bot.rest('POST', `/channels/${message.channel_id}/messages`, {
+    content: text.slice(0, 2000),
+    message_reference: { message_id: message.id, fail_if_not_exists: false },
+    allowed_mentions: { parse: [] },
   });
+  if (!res.ok) throw new Error(`reply failed: ${res.status} ${await res.text()}`);
 });
 bot.onError((err) => console.error('echo:', err.message));
 

@@ -64,8 +64,8 @@ export async function attachDgw(client: Client, opts: AttachOptions): Promise<At
   const bot = await connect({ ...restOpts, intents: derivedIntents });
 
   // Point discord.js REST at dgw's REST proxy with the per-bot secret.
-  const restUrl = bot.lastReply?.restUrl ?? '';
-  const restSecret = bot.lastReply?.restSecret ?? '';
+  const restUrl = bot.restUrl ?? '';
+  const restSecret = bot.restSecret ?? '';
   if (restUrl && restSecret) {
     client.rest.options.api = restUrl.replace(/\/v10\/?$/, '');
     client.rest.setToken(restSecret);
@@ -78,17 +78,7 @@ export async function attachDgw(client: Client, opts: AttachOptions): Promise<At
   const fakeShard = { id: shard, checkReady() {} };
 
   if (loadReady && restUrl && restSecret) {
-    const readyUrl = `${restUrl.replace(/\/api\/v10\/?$/, '')}/dgw/v1/ready?shard=${shard}&shards=${shards}`;
-    const res = await fetch(readyUrl, { headers: { Authorization: `Bot ${restSecret}` } });
-    if (res.ok) {
-      const text = await res.text();
-      for (const line of text.split('\n')) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        const pkt = JSON.parse(trimmed) as { t: string; d: unknown };
-        ws.handlePacket(pkt, fakeShard);
-      }
-    }
+    for (const line of await bot.ready(shard, shards)) ws.handlePacket(line, fakeShard);
   }
 
   ws.status = Status.Ready;

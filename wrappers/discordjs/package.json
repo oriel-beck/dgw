@@ -19,7 +19,7 @@
     "node": ">=22.18"
   },
   "dependencies": {
-    "@dgw/client": "file:../typescript"
+    "@dgw/client": "file:../../core/typescript"
   },
   "peerDependencies": {
     "discord.js": "^14.14.0"

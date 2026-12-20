@@ -94,4 +94,5 @@ Before publishing a client:
 - Validate all outgoing control requests against `spec/control/request.schema.json`.
 - Handle every `control` error code in `spec/errors.json`.
 - Pass `spec/testdata/guild-state.json` if implementing guild state.
-- Reference [`clients/typescript/`](../clients/typescript/README.md) as a working example.
+- Pass the conformance suite: add an adapter under [`test/conformance/`](../test/conformance/) that reads the scenario from the environment, like the four that exist, and run it with `go run ./test/conformance --client "<command>"`.
+- Reference the cores in [`core/`](../core/) (TypeScript, Go, Python, Rust) as working examples.

@@ -1,8 +1,8 @@
 # dgw protocol, version 1
 
 Everything a client needs to work with `dgw`, in any language. The
-TypeScript client in `clients/typescript` implements it, but it is not the
-contract: these files are.
+protocol cores in `core/` (TypeScript, Go, Python, Rust) implement it, but
+they are not the contract: these files are.
 
 | File | What |
 | --- | --- |

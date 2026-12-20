@@ -2,7 +2,7 @@
   "name": "dgw-echo-example",
   "private": true,
   "type": "module",
-  "description": "An echo bot on dgw, using the TypeScript client from clients/typescript",
+  "description": "An echo bot on dgw, using the TypeScript core from core/typescript",
   "scripts": {
     "start": "node echo.ts"
   }
