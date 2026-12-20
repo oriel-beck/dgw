@@ -24,3 +24,8 @@ coverage.*
 # Node (TypeScript client)
 node_modules/
 /dgw
+
+# Python (Python client)
+.venv/
+__pycache__/
+*.pyc
