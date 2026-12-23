@@ -1,0 +1,59 @@
+# dgw without RabbitMQ (TRANSPORT=gateway): the smallest setup, for small
+# bots. dgw keeps the queues in memory and bots connect to dgw itself.
+# After a restart Discord replays what was not handled, for the few minutes
+# it keeps a session; with RabbitMQ (compose.yaml) events wait longer, and
+# several dgw processes can share the work.
+#
+#   docker compose -f deploy/compose.memory.yaml build dgw
+#   docker run --rm dgw:local keygen        # prints the join key, JOIN_KEY_HASH and TOKEN_KEY
+#   cp deploy/.env.example deploy/.env      # then fill it in (see the comments there)
+#   docker compose -f deploy/compose.memory.yaml up -d
+#   docker compose -f deploy/compose.memory.yaml --profile echo up -d   # with the echo bot
+#
+# A bot's first instance connects to ws://dgw:8833 and registers with its
+# token and the join key; it gets the bot key, which is all later instances
+# need (docker compose -f deploy/compose.memory.yaml exec dgw dgw bot-key
+# prints it).
+name: dgw-memory
+
+services:
+  dgw:
+    build:
+      context: ..
+    image: dgw:local
+    restart: unless-stopped
+    environment:
+      TRANSPORT: gateway
+      JOIN_KEY_HASH: ${JOIN_KEY_HASH:?put JOIN_KEY_HASH in deploy/.env (docker run --rm dgw:local keygen)}
+      TOKEN_KEY: ${TOKEN_KEY:?put TOKEN_KEY in deploy/.env (docker run --rm dgw:local keygen)}
+      REST_URL: http://dgw:8833/api/v10
+      # Events held for bots that are away or slow, all bots together.
+      MEMORY_MAX_MB: ${MEMORY_MAX_MB:-256}
+      # off saves memory with many small bots and costs bandwidth.
+      COMPRESSION: ${COMPRESSION:-zstd}
+    volumes:
+      - dgw:/data
+    # Bots outside this compose network need the port. Tokens are accepted
+    # only over TLS (a reverse proxy) or from private addresses.
+    # ports:
+    #   - "127.0.0.1:8833:8833"
+
+  echo:
+    profiles: [echo]
+    build:
+      context: ..
+      dockerfile: examples/echo/Dockerfile
+    image: dgw-echo:local
+    restart: unless-stopped
+    depends_on:
+      dgw:
+        condition: service_started
+    environment:
+      DGW_URL: ws://dgw:8833
+      # The bot key, or (first run only) the token and the join key.
+      DGW_BOT_KEY: ${DGW_BOT_KEY:-}
+      JOIN_KEY: ${JOIN_KEY:-}
+      DISCORD_TOKEN: ${DISCORD_TOKEN:-}
+
+volumes:
+  dgw:
