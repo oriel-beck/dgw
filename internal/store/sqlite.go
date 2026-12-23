@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite" // database/sql driver "sqlite"
@@ -19,6 +20,8 @@ type SQLite struct {
 	db   *sql.DB
 	app  int64
 	root bool // closes the file
+	// saves is shared by every application's view.
+	saves *shardSaves
 }
 
 // migrations[i] moves the schema from version i to i+1.
@@ -132,7 +135,7 @@ func OpenSQLite(path string) (*SQLite, error) {
 	}
 	// One writer at a time; SQLite serialises writes anyway.
 	db.SetMaxOpenConns(1)
-	s := &SQLite{db: db, root: true}
+	s := &SQLite{db: db, root: true, saves: &shardSaves{}}
 	if err := s.migrate(context.Background()); err != nil {
 		db.Close()
 		return nil, err
@@ -169,7 +172,7 @@ func (s *SQLite) migrate(ctx context.Context) error {
 }
 
 // App implements Store.
-func (s *SQLite) App(appID uint64) Store { return &SQLite{db: s.db, app: int64(appID)} }
+func (s *SQLite) App(appID uint64) Store { return &SQLite{db: s.db, app: int64(appID), saves: s.saves} }
 
 // Apps implements Store.
 func (s *SQLite) Apps(ctx context.Context) ([]uint64, error) {
@@ -229,11 +232,68 @@ func (s *SQLite) LoadShards(ctx context.Context) ([]ShardState, error) {
 	return out, rows.Err()
 }
 
-// SaveShards implements Store.
+// SaveShards implements Store. Calls from different applications that come
+// while another is being written share one transaction.
 func (s *SQLite) SaveShards(ctx context.Context, states []ShardState) error {
 	if len(states) == 0 {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	sv := &shardSave{app: s.app, states: states, done: make(chan struct{})}
+	g := s.saves
+	g.mu.Lock()
+	g.waiting = append(g.waiting, sv)
+	if !g.writing {
+		g.writing = true
+		go s.writeShards()
+	}
+	g.mu.Unlock()
+	// Not until ctx ends: a save that could still happen after this
+	// returned might overwrite or bring back a later state.
+	<-sv.done
+	return sv.err
+}
+
+// shardSaves groups SaveShards calls.
+type shardSaves struct {
+	mu      sync.Mutex
+	waiting []*shardSave
+	writing bool
+}
+
+type shardSave struct {
+	app    int64
+	states []ShardState
+	done   chan struct{}
+	err    error
+}
+
+// writeShards writes the waiting saves, in order, until none are left.
+func (s *SQLite) writeShards() {
+	g := s.saves
+	for {
+		g.mu.Lock()
+		batch := g.waiting
+		g.waiting = nil
+		if len(batch) == 0 {
+			g.writing = false
+			g.mu.Unlock()
+			return
+		}
+		g.mu.Unlock()
+		err := s.saveShards(batch)
+		for _, sv := range batch {
+			sv.err = err
+			close(sv.done)
+		}
+	}
+}
+
+func (s *SQLite) saveShards(batch []*shardSave) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("sqlite: save shards: %w", err)
@@ -250,10 +310,12 @@ func (s *SQLite) SaveShards(ctx context.Context, states []ShardState) error {
 	}
 	defer stmt.Close()
 	now := time.Now().UnixMilli()
-	for _, st := range states {
-		if _, err := stmt.ExecContext(ctx, s.app, st.ShardID, st.ShardCount, st.SessionID, st.ResumeURL, st.Seq,
-			int64(st.Intents), st.Epoch, now); err != nil {
-			return fmt.Errorf("sqlite: save shard %d: %w", st.ShardID, err)
+	for _, sv := range batch {
+		for _, st := range sv.states {
+			if _, err := stmt.ExecContext(ctx, sv.app, st.ShardID, st.ShardCount, st.SessionID, st.ResumeURL, st.Seq,
+				int64(st.Intents), st.Epoch, now); err != nil {
+				return fmt.Errorf("sqlite: save shard %d: %w", st.ShardID, err)
+			}
 		}
 	}
 	return tx.Commit()
