@@ -56,6 +56,9 @@ func TestClientJoinsAndRotates(t *testing.T) {
 	_ = in.cmd.Process.Signal(syscall.SIGUSR2)
 	line := nextLine(t, in, "rotate")
 	f := strings.Fields(line)
+	if gatewayMode && len(f) == 2 {
+		f = []string{f[0], "no-login-r1", f[1]} // only the key is renewed
+	}
 	if len(f) != 3 || f[0] != "rotated" || !strings.HasSuffix(f[1], "-r1") || f[2] == key {
 		t.Fatalf("rotation: %q", line)
 	}

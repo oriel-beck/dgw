@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -26,11 +27,13 @@ import (
 	"github.com/oriel-beck/dgw/internal/control"
 	"github.com/oriel-beck/dgw/internal/gateway"
 	"github.com/oriel-beck/dgw/internal/joinkey"
+	"github.com/oriel-beck/dgw/internal/membroker"
 	"github.com/oriel-beck/dgw/internal/rabbitadmin"
 	"github.com/oriel-beck/dgw/internal/session"
 	"github.com/oriel-beck/dgw/internal/store"
 	"github.com/oriel-beck/dgw/internal/testutil"
 	inst "github.com/oriel-beck/dgw/internal/testutil/instance"
+	"github.com/oriel-beck/dgw/internal/testutil/linkclient"
 	"github.com/oriel-beck/dgw/spec"
 	"github.com/oriel-beck/dgw/spec/spectest"
 	"github.com/oriel-beck/dgw/test/fakediscord"
@@ -38,7 +41,17 @@ import (
 
 var rabbit *testutil.Rabbit
 
-func TestMain(m *testing.M) { testutil.RunWithRabbit(m, &rabbit) }
+// gatewayMode runs dgw with TRANSPORT=gateway. Every test runs in both
+// modes: the client library must behave the same.
+var gatewayMode bool
+
+func TestMain(m *testing.M) {
+	testutil.RunWithRabbit(m, &rabbit, func() int {
+		gatewayMode = true
+		fmt.Println("again with TRANSPORT=gateway:")
+		return m.Run()
+	})
+}
 
 var fixture = func() string {
 	p, _ := filepath.Abs("../../clients/typescript/test/fixtures/instance.ts")
@@ -47,7 +60,9 @@ var fixture = func() string {
 
 func needNode(t *testing.T) {
 	t.Helper()
-	testutil.NeedRabbit(t, rabbit)
+	if !gatewayMode {
+		testutil.NeedRabbit(t, rabbit)
+	}
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("needs Node.js")
 	}
@@ -121,6 +136,7 @@ type env struct {
 	srv    *fakediscord.Server
 	sink   *sink
 	next   atomic.Int64 // event IDs
+	addr   string       // dgw's address, in gatewayMode
 }
 
 var nsCounter atomic.Int64
@@ -132,7 +148,12 @@ const bootstrapPW = "e2e-bootstrap-password"
 // joined, else the bot token (as BOT_TOKEN and DISCORD_TOKEN) and the join
 // key.
 func (e *env) clientEnv() []string {
-	env := []string{"AMQP_URL=" + inst.BootstrapURL(rabbit.URL, e.ns, bootstrapPW), "NAMESPACE=" + e.ns}
+	var env []string
+	if gatewayMode {
+		env = []string{"DGW_URL=ws://" + e.addr}
+	} else {
+		env = []string{"AMQP_URL=" + inst.BootstrapURL(rabbit.URL, e.ns, bootstrapPW), "NAMESPACE=" + e.ns}
+	}
 	if e.botKey != "" {
 		return append(env, "BOT_KEY="+e.botKey, "DGW_BOT_KEY="+e.botKey)
 	}
@@ -168,10 +189,6 @@ func startBots(t *testing.T, fc fakediscord.Config, join bool, intents ...string
 	keys, _ := joinkey.Parse(hash)
 	tk, _ := joinkey.NewTokenKey()
 	box, _ := joinkey.NewBox(tk)
-	admin, err := rabbitadmin.New(rabbit.AdminURL)
-	if err != nil {
-		t.Fatal(err)
-	}
 	e := &env{t: t, ns: fmt.Sprintf("e2e%d", nsCounter.Add(1)), key: key, sink: newSink(t)}
 	fc.HeartbeatInterval, fc.IdentifyInterval = 500*time.Millisecond, time.Millisecond
 	e.srv = fakediscord.New(fc)
@@ -191,26 +208,41 @@ func startBots(t *testing.T, fc fakediscord.Config, join bool, intents ...string
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() {
-		done <- gateway.RunBots(ctx, gateway.BotsConfig{Bot: gateway.Config{
-			APIURL: e.srv.URL() + "/api/v10", AMQPURL: rabbit.URL, Namespace: e.ns,
-			Intents: mask, IdentifyInterval: 10 * time.Millisecond,
-			Session: func(c *session.Config) { c.MinBackoff = 20 * time.Millisecond },
-			Control: func(c *control.Config) {
-				c.HeartbeatInterval, c.InstanceTimeout = time.Second, 3*time.Second
-				// The TypeScript client's requests and dgw's replies match spec/.
-				c.Observe = func(req []byte, reply control.Reply) {
-					if err := spectest.Check("control/request.schema.json", req); err != nil {
-						t.Error(err)
-					}
-					b, _ := json.Marshal(reply)
-					if err := spectest.Check("control/reply.schema.json", b); err != nil {
-						t.Error(err)
-					}
+	cfg := gateway.BotsConfig{Bot: gateway.Config{
+		APIURL: e.srv.URL() + "/api/v10", Namespace: e.ns,
+		Intents: mask, IdentifyInterval: 10 * time.Millisecond,
+		Session: func(c *session.Config) { c.MinBackoff = 20 * time.Millisecond },
+		Control: func(c *control.Config) {
+			c.HeartbeatInterval, c.InstanceTimeout = time.Second, 3*time.Second
+			// The TypeScript client's requests and dgw's replies match spec/.
+			c.Observe = func(req []byte, reply control.Reply) {
+				if err := spectest.Check("control/request.schema.json", req); err != nil {
+					t.Error(err)
 				}
-			},
-		}, Store: st, JoinKeys: keys, Box: box, Admin: admin, BootstrapPassword: bootstrapPW, AllowTokens: true, Logger: log})
-	}()
+				b, _ := json.Marshal(reply)
+				if err := spectest.Check("control/reply.schema.json", b); err != nil {
+					t.Error(err)
+				}
+			}
+		},
+	}, Store: st, JoinKeys: keys, Box: box, AllowTokens: true, Logger: log}
+	if gatewayMode {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.addr = ln.Addr().String()
+		ln.Close()
+		cfg.Bot.RESTListen = e.addr
+		cfg.Memory = membroker.New(membroker.Config{Logger: log})
+	} else {
+		admin, err := rabbitadmin.New(rabbit.AdminURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Bot.AMQPURL, cfg.Admin, cfg.BootstrapPassword = rabbit.URL, admin, bootstrapPW
+	}
+	go func() { done <- gateway.RunBots(ctx, cfg) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -224,6 +256,10 @@ func startBots(t *testing.T, fc fakediscord.Config, join bool, intents ...string
 	}
 	// The bot joins with a first registration, as its first instance
 	// would; that service is removed again.
+	if gatewayMode {
+		e.joinGateway()
+		return e
+	}
 	c := inst.Dial(t, inst.BootstrapURL(rabbit.URL, e.ns, bootstrapPW), inst.VhostURL(rabbit.URL, gateway.BootstrapVhost(e.ns)),
 		e.ns, e.srv.Token(), key)
 	r := c.Register("e2e-join", "join")
@@ -239,6 +275,40 @@ func startBots(t *testing.T, fc fakediscord.Config, join bool, intents ...string
 		return len(ss) == 1 && ss[0].Connected
 	})
 	return e
+}
+
+// joinGateway joins the bot over dgw's gateway, as startBots does over
+// RabbitMQ.
+func (e *env) joinGateway() {
+	e.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var c *linkclient.Client
+	waitFor(e.t, "dgw's gateway", func() bool {
+		var err error
+		c, err = linkclient.Dial(ctx, "http://"+e.addr, linkclient.Options{})
+		return err == nil
+	})
+	defer c.Kill()
+	id := func(typ string, bot map[string]any) map[string]any {
+		return map[string]any{"type": typ, "service": "e2e-join", "instanceId": "join", "bot": bot}
+	}
+	reg := id("register", map[string]any{"token": e.srv.Token()})
+	reg["joinKey"], reg["intents"] = e.key, []string{}
+	r, err := c.Request(ctx, reg)
+	if err != nil || r.Status == control.StatusRejected || r.BotKey == "" {
+		e.t.Fatalf("joining the bot: %+v %v", r, err)
+	}
+	e.botKey = r.BotKey
+	un := id("unregister", map[string]any{"key": e.botKey})
+	un["removeService"] = true
+	if r, err := c.Request(ctx, un); err != nil || r.Status == control.StatusRejected {
+		e.t.Fatalf("unregister: %+v %v", r, err)
+	}
+	waitFor(e.t, "the shard", func() bool {
+		ss := e.srv.Sessions()
+		return len(ss) == 1 && ss[0].Connected
+	})
 }
 
 // instance is one client process.

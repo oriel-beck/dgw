@@ -59,3 +59,10 @@ test('cache refuses shared delivery without guild ordering', () => {
   );
   new Bot({ amqpUrl: 'amqp://unused', token: 't', joinKey: 'k', service: 'svc', intents: [], cache: true, mode: 'broadcast', ordering: 'none' });
 });
+
+test('one of url and amqpUrl', () => {
+  const rest = { botKey: 'dgwk_x', service: 'svc', intents: [] };
+  new Bot({ url: 'ws://unused', ...rest });
+  assert.throws(() => new Bot(rest), /url .* or amqpUrl/);
+  assert.throws(() => new Bot({ url: 'ws://unused', amqpUrl: 'amqp://unused', ...rest }), /not both/);
+});

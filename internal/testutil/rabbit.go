@@ -95,7 +95,7 @@ func (r *Rabbit) Restart(t testing.TB, down time.Duration) {
 
 // RunWithRabbit is a TestMain helper: it starts RabbitMQ, runs the tests and
 // stops it.
-func RunWithRabbit(m *testing.M, rabbit **Rabbit) {
+func RunWithRabbit(m *testing.M, rabbit **Rabbit, then ...func() int) {
 	flag.Parse()
 	r, err := StartRabbit()
 	if err != nil {
@@ -104,6 +104,9 @@ func RunWithRabbit(m *testing.M, rabbit **Rabbit) {
 	}
 	*rabbit = r
 	code := m.Run()
+	for _, f := range then {
+		code = max(code, f())
+	}
 	r.Stop()
 	StopServices()
 	os.Exit(code)

@@ -1,19 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { REST } from '@discordjs/rest';
-import amqp from 'amqplib';
-import type { Channel, ChannelModel, ConsumeMessage, Message } from 'amqplib';
 import type {
   APIGuildMember,
   GatewayDispatchPayload,
   GatewayGuildMembersChunkDispatchData,
   GatewayPresenceUpdateData,
 } from 'discord-api-types/v10';
+import { NotRunning, connectAmqp } from './amqp.ts';
 import { RecentIds } from './dedupe.ts';
+import { connectGateway } from './gateway.ts';
 import { EXTRA_STATE_EVENTS, GuildState, STATE_EVENTS, guildPartition, type CachedGuild, type GuildSnapshot } from './state.ts';
 import {
   PROTOCOL_VERSION,
-  names,
   type Mode,
   type Ordering,
   type BotAuth,
@@ -23,6 +22,7 @@ import {
   type Request,
   type ReshardResult,
 } from './protocol.ts';
+import type { Delivery, EventSource, Hooks, Subscription, Transport } from './transport.ts';
 
 /** Event payloads by name, from discord-api-types. */
 export type DispatchData = { [P in GatewayDispatchPayload as `${P['t']}`]: P['d'] };
@@ -40,7 +40,7 @@ export interface EventMeta {
   position?: string;
   /** When dgw received the event, in Unix milliseconds. */
   receivedAt?: number;
-  /** RabbitMQ delivered this message before (it may have been handled). */
+  /** This event was delivered before (it may have been handled). */
   redelivered: boolean;
   queue: string;
 }
@@ -54,12 +54,17 @@ export interface Logger {
 
 export interface ConnectOptions {
   /**
-   * Where to reach dgw: the bootstrap URL that `dgw join-info` prints
+   * dgw's own address, e.g. ws://dgw:8833, when it runs without RabbitMQ
+   * (TRANSPORT=gateway). Set either this or amqpUrl.
+   */
+  url?: string;
+  /**
+   * With RabbitMQ, where to reach dgw: the bootstrap URL that `dgw join-info` prints
    * (with ISOLATION=prefix, the operator's AMQP URL). Control requests use
    * it; events are consumed with the bot's own login from the register
    * reply, on the same host.
    */
-  amqpUrl: string;
+  amqpUrl?: string;
   /**
    * The bot key (from a register reply, or `dgw bot-key`). Instances that
    * have it need neither the Discord token nor the join key.
@@ -180,47 +185,42 @@ interface ChunkCollector {
   done(err?: Error): void;
 }
 
-/** One consumed queue on its own channel. */
+/** One consumed queue. */
 class Consumer {
   readonly queue: string;
-  readonly ch: Channel;
+  /** Set once consuming. */
+  sub: Subscription | undefined;
   private readonly ordered: boolean;
-  private readonly handle: (c: Consumer, msg: ConsumeMessage) => Promise<void>;
-  private buffer: ConsumeMessage[] = [];
+  private readonly handle: (c: Consumer, d: Delivery) => Promise<void>;
+  private buffer: Delivery[] = [];
   private running = 0;
   private stopping = false;
   private idle: (() => void) | undefined;
 
-  constructor(
-    queue: string,
-    ch: Channel,
-    ordered: boolean,
-    handle: (c: Consumer, msg: ConsumeMessage) => Promise<void>,
-  ) {
+  constructor(queue: string, ordered: boolean, handle: (c: Consumer, d: Delivery) => Promise<void>) {
     this.queue = queue;
-    this.ch = ch;
     this.ordered = ordered;
     this.handle = handle;
   }
 
-  deliver(msg: ConsumeMessage) {
-    if (this.stopping) return; // returned to the queue when the channel closes
+  deliver(d: Delivery) {
+    if (this.stopping) return; // returned to the queue when the subscription closes
     if (!this.ordered) {
-      this.run(msg);
+      this.run(d);
       return;
     }
-    this.buffer.push(msg);
+    this.buffer.push(d);
     if (this.running === 0) this.pump();
   }
 
   private pump() {
-    const msg = this.buffer.shift();
-    if (msg) this.run(msg);
+    const d = this.buffer.shift();
+    if (d) this.run(d);
   }
 
-  private run(msg: ConsumeMessage) {
+  private run(d: Delivery) {
     this.running++;
-    this.handle(this, msg).finally(() => {
+    this.handle(this, d).finally(() => {
       this.running--;
       if (this.stopping) {
         if (this.running === 0) this.idle?.();
@@ -231,15 +231,15 @@ class Consumer {
   }
 
   /**
-   * Stops after the handlers running now. Closing the channel (not just
-   * cancelling) returns the unhandled events to the head of the queue, so
-   * the next consumer gets them first and in order.
+   * Stops after the handlers running now. The unhandled events return to
+   * the head of the queue, so the next consumer gets them first and in
+   * order.
    */
   async stop() {
     this.stopping = true;
     this.buffer = [];
     if (this.running > 0) await new Promise<void>((r) => (this.idle = r));
-    await this.ch.close().catch(() => {});
+    await this.sub?.close();
   }
 }
 
@@ -256,7 +256,6 @@ export class Bot {
 
   private readonly opts: ConnectOptions;
   private readonly log: Logger;
-  private readonly n: ReturnType<typeof names>;
   private readonly handlers = new Map<string, Handler<any>[]>();
   private readonly errorHandlers: ((err: Error) => void)[] = [];
   private readonly recent: RecentIds;
@@ -277,10 +276,10 @@ export class Bot {
   /** The guilds' state, with the `cache` option. */
   readonly guilds = new GuildState();
   private consumers = new Map<string, Consumer>();
-  /** The control connection (bootstrap vhost). */
-  private conn: ChannelModel | undefined;
-  /** The connection events are consumed on: the bot's login, or conn with ISOLATION=prefix. */
-  private data: ChannelModel | undefined;
+  /** The connection to dgw, for control requests. */
+  private conn: Transport | undefined;
+  /** Where events are consumed: the bot's own RabbitMQ login, or conn when it has none. */
+  private data: EventSource | undefined;
   private dataLogin = '';
   private key: string | undefined;
 
@@ -288,7 +287,6 @@ export class Bot {
   get botKey(): string | undefined {
     return this.key;
   }
-  private rpc: Channel | undefined;
   private heartbeat: NodeJS.Timeout | undefined;
   private closed = false;
   private reconnecting = false;
@@ -298,6 +296,9 @@ export class Bot {
   private openGate!: () => void;
 
   constructor(options: ConnectOptions) {
+    if (!options.url === !options.amqpUrl) {
+      throw new DgwError('BAD_REQUEST', 'pass url (dgw with TRANSPORT=gateway) or amqpUrl (RabbitMQ), and not both');
+    }
     if (!options.botKey && !(options.token && options.joinKey)) {
       throw new DgwError('BAD_REQUEST', 'pass botKey, or token and joinKey (a bot\'s first instance)');
     }
@@ -309,7 +310,6 @@ export class Bot {
     this.service = options.service;
     this.instanceId = options.instanceId ?? randomUUID();
     this.log = options.logger ?? noopLogger;
-    this.n = names(options.namespace ?? 'dgw');
     this.recent = new RecentIds(options.dedupeSize ?? 10_000);
     this.gate = new Promise((r) => (this.openGate = r));
   }
@@ -567,31 +567,31 @@ export class Bot {
   }
 
   private async open() {
-    const conn = await amqp.connect(this.opts.amqpUrl, {
-      clientProperties: { connection_name: `dgw client ${this.service} ${this.instanceId}` },
-    });
-    this.conn = conn;
-    conn.on('error', () => {}); // 'close' follows
-    conn.on('close', () => {
-      if (this.conn === conn && !this.closed) void this.reconnect();
-    });
-    // Instances never declare dgw's exchanges; until dgw has, it is not running.
-    const probe = await conn.createChannel();
-    probe.on('error', () => {});
+    const hooks: Hooks = {
+      reply: (id, type, data) => this.onReply(id, type, data),
+      undelivered: (id) => this.settle(id, new DgwError('UNAVAILABLE', 'dgw control is not consuming requests')),
+      error: (err) => this.error(err),
+      close: () => {
+        if (this.conn === conn && !this.closed) void this.reconnect();
+      },
+    };
+    let conn: Transport;
     try {
-      await probe.checkExchange(this.n.control);
-    } catch {
-      throw new DgwError('UNAVAILABLE', `exchange ${this.n.control} not found: is dgw running with NAMESPACE=${this.opts.namespace ?? 'dgw'}?`);
+      conn = this.opts.url
+        ? await connectGateway(this.opts.url, hooks)
+        : await connectAmqp(
+            {
+              url: this.opts.amqpUrl!,
+              namespace: this.opts.namespace ?? 'dgw',
+              clientName: `dgw client ${this.service} ${this.instanceId}`,
+            },
+            hooks,
+          );
+    } catch (err) {
+      if (err instanceof NotRunning) throw new DgwError('UNAVAILABLE', err.message);
+      throw err;
     }
-    await probe.close().catch(() => {});
-
-    const rpc = await conn.createChannel();
-    rpc.on('error', () => {});
-    rpc.on('return', (msg: Message) => {
-      this.settle(msg.properties.correlationId, new DgwError('UNAVAILABLE', 'dgw control is not consuming requests'));
-    });
-    await rpc.consume('amq.rabbitmq.reply-to', (msg) => this.onReply(msg), { noAck: true });
-    this.rpc = rpc;
+    this.conn = conn;
 
     const reply = await this.register();
     await this.useLogin(reply);
@@ -611,36 +611,25 @@ export class Bot {
     this.conn = undefined;
     this.data = undefined;
     this.dataLogin = '';
-    this.rpc = undefined;
-    if (data && data !== conn) await data.close().catch(() => {});
-    await conn?.close().catch(() => {});
+    if (data && data !== conn) await data.close();
+    await conn?.close();
   }
 
   /**
    * Opens the connection events are consumed on, with the reply's broker
    * login (in the bot's vhost), or uses the control connection when there
-   * is none (ISOLATION=prefix). A new login moves the consumers to it.
+   * is none (TRANSPORT=gateway, ISOLATION=prefix). A new login moves the consumers to it.
    */
   private async useLogin(reply: Reply) {
     const login = reply.broker;
     const key = login ? `${login.vhost}\n${login.username}\n${login.password}` : '';
     if (this.data && key === this.dataLogin) return;
-    let next: ChannelModel;
-    if (!login) {
-      next = this.conn!;
-    } else {
-      const u = new URL(this.opts.amqpUrl);
-      u.username = encodeURIComponent(login.username);
-      u.password = encodeURIComponent(login.password);
-      u.pathname = '/' + encodeURIComponent(login.vhost);
-      next = await amqp.connect(u.toString(), {
-        clientProperties: { connection_name: `dgw client ${this.service} ${this.instanceId} events` },
-      });
-      next.on('error', () => {});
-      next.on('close', () => {
-        if (this.data === next && !this.closed) void this.reconnect();
-      });
-    }
+    const conn = this.conn!;
+    const next: EventSource = login
+      ? await conn.login(login, () => {
+          if (this.data === next && !this.closed) void this.reconnect();
+        })
+      : conn;
     const old = this.data;
     if (old) {
       // Unhandled events go back to their queues and come again on the new login.
@@ -649,7 +638,7 @@ export class Bot {
     }
     this.data = next;
     this.dataLogin = key;
-    if (old && old !== this.conn) await old.close().catch(() => {});
+    if (old && old !== this.conn) await old.close();
   }
 
   /**
@@ -686,7 +675,7 @@ export class Bot {
   private async reconnect() {
     if (this.reconnecting) return;
     this.reconnecting = true;
-    this.error(new Error('lost the connection to RabbitMQ; reconnecting'));
+    this.error(new Error(`lost the connection to ${this.opts.url ? 'dgw' : 'RabbitMQ'}; reconnecting`));
     await this.teardown();
     for (let attempt = 0; !this.closed; attempt++) {
       await sleep(backoff(attempt));
@@ -732,7 +721,7 @@ export class Bot {
   }
 
   private async beat() {
-    if (this.closed || !this.rpc) return;
+    if (this.closed || !this.conn) return;
     try {
       let reply = await this.request(this.base('heartbeat'));
       if (reply.code === 'UNKNOWN_INSTANCE') {
@@ -750,7 +739,7 @@ export class Bot {
     } catch (err) {
       if (!this.closed) this.error(err as Error);
     }
-    if (!this.closed && this.rpc) this.scheduleHeartbeat();
+    if (!this.closed && this.conn) this.scheduleHeartbeat();
   }
 
   /** Starts and stops consumers to match the reply. */
@@ -778,21 +767,15 @@ export class Bot {
     const ordered = (this.opts.ordering ?? 'guild') === 'guild';
     for (const q of want) {
       if (this.consumers.has(q)) continue;
-      const ch = await conn.createChannel();
-      ch.on('error', (err: Error) => this.error(err));
-      const isInteractions = q === reply.interactionsQueue;
-      await ch.prefetch(this.opts.prefetch ?? 32);
-      const c = new Consumer(q, ch, ordered && !isInteractions, (c, msg) => this.handle(c, msg));
+      const c = new Consumer(q, ordered && q !== reply.interactionsQueue, (c, d) => this.handle(c, d));
       this.consumers.set(q, c);
-      await ch.consume(q, (msg) => {
-        if (msg) c.deliver(msg);
-      });
+      c.sub = await conn.consume(q, this.opts.prefetch ?? 32, (d) => c.deliver(d), (err) => this.error(err));
     }
     // Consume first, fetch second: events since the fetch are not lost.
     this.sync(reply);
   }
 
-  private async handle(c: Consumer, msg: ConsumeMessage) {
+  private async handle(c: Consumer, d: Delivery) {
     await this.gate;
     const part = this.refetch.get(c.queue);
     if (part !== undefined) {
@@ -804,32 +787,24 @@ export class Bot {
         this.error(new Error(`fetching the guild state failed: ${String(err)}`));
       }
     }
-    const p = msg.properties;
-    const messageId = typeof p.messageId === 'string' ? p.messageId : '';
+    const { messageId, name } = d;
     if (!messageId || !this.recent.has(messageId)) {
-      const name = typeof p.type === 'string' ? p.type : '';
       const list = [...(this.handlers.get(name) ?? []), ...(this.handlers.get('*') ?? [])];
-      const h = p.headers ?? {};
-      if (this.opts.cache && typeof h['x-dgw-pos'] === 'string' && isStateEvent(name)) {
+      if (this.opts.cache && d.position !== undefined && isStateEvent(name)) {
         try {
-          this.guilds.applyEvent(name, JSON.parse(msg.content.toString('utf8')), h['x-dgw-pos']);
+          // A copy: handlers may change the data they get.
+          this.guilds.applyEvent(name, structuredClone(d.data()), d.position);
         } catch (err) {
           this.error(err as Error);
         }
       }
       if (list.length > 0) {
-        const meta: EventMeta = {
-          name,
-          messageId,
-          routingKey: msg.fields.routingKey,
-          redelivered: msg.fields.redelivered,
-          queue: c.queue,
-        };
-        if (typeof h['x-dgw-shard'] === 'string') meta.shard = h['x-dgw-shard'];
-        if (typeof h['x-dgw-pos'] === 'string') meta.position = h['x-dgw-pos'];
-        if (h['x-dgw-received-ms'] !== undefined) meta.receivedAt = Number(h['x-dgw-received-ms']);
+        const meta: EventMeta = { name, messageId, routingKey: d.routingKey, redelivered: d.redelivered, queue: c.queue };
+        if (d.shard !== undefined) meta.shard = d.shard;
+        if (d.position !== undefined) meta.position = d.position;
+        if (d.receivedAt !== undefined) meta.receivedAt = d.receivedAt;
         try {
-          const data: unknown = JSON.parse(msg.content.toString('utf8'));
+          const data = d.data();
           for (const handler of list) await handler(data, meta);
         } catch (err) {
           // Acknowledged anyway: retrying would block the guild's events
@@ -839,40 +814,32 @@ export class Bot {
       }
       if (messageId) this.recent.add(messageId);
     }
-    try {
-      c.ch.ack(msg);
-    } catch {
-      // The channel is gone; RabbitMQ delivers the event again.
-    }
+    d.ack();
   }
 
   private request(req: Request, id: string = randomUUID()): Promise<Reply> {
-    const rpc = this.rpc;
-    if (!rpc) return Promise.reject(new DgwError('UNAVAILABLE', 'not connected'));
+    const conn = this.conn;
+    if (!conn) return Promise.reject(new DgwError('UNAVAILABLE', 'not connected'));
     const timeout = this.opts.requestTimeoutMs ?? 10_000;
     return new Promise<Reply>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.settle(id, new DgwError('TIMEOUT', `dgw did not answer the ${req.type} request`));
       }, timeout);
       this.pending.set(id, { resolve, reject, timer });
-      rpc.publish(this.n.control, this.n.controlKey, Buffer.from(JSON.stringify(req)), {
-        replyTo: 'amq.rabbitmq.reply-to',
-        correlationId: id,
-        contentType: 'application/json',
-        expiration: String(timeout),
-        mandatory: true,
-      });
+      try {
+        conn.request(id, req, timeout);
+      } catch (err) {
+        this.settle(id, new DgwError('UNAVAILABLE', String(err)));
+      }
     });
   }
 
-  private onReply(msg: ConsumeMessage | null) {
-    if (!msg) return;
-    const id = msg.properties.correlationId;
-    if (msg.properties.type === 'GUILD_MEMBERS_CHUNK') {
+  private onReply(id: string, type: string | undefined, data: () => unknown) {
+    if (type === 'GUILD_MEMBERS_CHUNK') {
       const c = this.chunks.get(id);
       if (!c) return; // timed out
       try {
-        const chunk = JSON.parse(msg.content.toString('utf8')) as GatewayGuildMembersChunkDispatchData;
+        const chunk = data() as GatewayGuildMembersChunkDispatchData;
         if (c.seen.has(chunk.chunk_index)) return;
         c.seen.add(chunk.chunk_index);
         c.count = chunk.chunk_count;
@@ -886,7 +853,7 @@ export class Bot {
       return;
     }
     try {
-      this.settle(id, JSON.parse(msg.content.toString('utf8')) as Reply);
+      this.settle(id, data() as Reply);
     } catch (err) {
       this.settle(id, err as Error);
     }

@@ -5,6 +5,9 @@
 //   AMQP_URL=amqp://dgw-bootstrap:<password>@localhost:5672/dgw-bootstrap \
 //   DGW_BOT_KEY=<bot key> node examples/echo/echo.ts
 //
+// If dgw runs without RabbitMQ (TRANSPORT=gateway), use its own address
+// instead of AMQP_URL: DGW_URL=ws://localhost:8833
+//
 // The first time, before dgw runs the bot, give it the bot token and the
 // join key instead (DISCORD_TOKEN=... JOIN_KEY=...): dgw starts the bot and
 // keeps the token. Then `dgw bot-key` prints the key; use DGW_BOT_KEY from
@@ -31,7 +34,8 @@ const auth = process.env.DGW_BOT_KEY
   : { token: required('DISCORD_TOKEN'), joinKey: required('JOIN_KEY') };
 
 const bot = await connect({
-  amqpUrl: required('AMQP_URL'),
+  // dgw's own address (TRANSPORT=gateway), or RabbitMQ's.
+  ...(process.env.DGW_URL ? { url: process.env.DGW_URL } : { amqpUrl: required('AMQP_URL') }),
   ...auth,
   namespace: process.env.NAMESPACE ?? 'dgw',
   service: process.env.SERVICE ?? 'echo',
