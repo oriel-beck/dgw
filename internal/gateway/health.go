@@ -74,14 +74,16 @@ func (s *status) readiness() Readiness {
 	return r
 }
 
-// eventsPublished counts events handed to RabbitMQ, by type.
+// eventsPublished counts events handed to RabbitMQ (or, with
+// TRANSPORT=gateway, to the queues in memory), by type.
 var eventsPublished = prometheus.NewCounterVec(prometheus.CounterOpts{
 	Name: "dgw_events_published_total", Help: "Events handed to RabbitMQ, by type (confirmed or not).",
 }, []string{"app", "type"})
 
 // eventLatency measures how long dgw holds an event: from reading it off
 // the WebSocket to handing it to the publisher (queued) and to RabbitMQ's
-// confirm (confirmed).
+// confirm (confirmed). With TRANSPORT=gateway an event is confirmed once
+// the instances have handled it.
 var eventLatency = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 	Name:    "dgw_event_latency_seconds",
 	Help:    "Time from reading an event off the Gateway to handing it to the publisher (stage queued) and to RabbitMQ's confirm (stage confirmed).",
@@ -120,11 +122,24 @@ var (
 	descREST           = prometheus.NewDesc("dgw_rest_requests_total", "REST proxy requests by service (X-Dgw-Service) and result.", []string{"app", "service", "result"}, nil)
 )
 
-// collector reads every bot's gauges when scraped.
-type collector struct{ bots func() []*botHTTP }
+// With TRANSPORT=gateway only.
+var (
+	descMemory      = prometheus.NewDesc("dgw_memory_held_bytes", "Event bodies held in memory for every bot (MEMORY_MAX_MB bounds it).", nil, nil)
+	descConnections = prometheus.NewDesc("dgw_instance_connections", "Instances connected to GET /dgw/v1/gateway.", nil, nil)
+	descWaiting     = prometheus.NewDesc("dgw_memory_waiting_events", "Events in the bot's queues, not delivered yet.", []string{"app"}, nil)
+	descUnacked     = prometheus.NewDesc("dgw_memory_unacked_events", "Events delivered and not acknowledged yet.", []string{"app"}, nil)
+	descDropped     = prometheus.NewDesc("dgw_memory_dropped_events_total", "Events lost to a size limit (queue or MEMORY_MAX_MB).", []string{"app"}, nil)
+)
+
+// collector reads every bot's gauges when scraped. front is nil in tests.
+type collector struct {
+	bots  func() []*botHTTP
+	front *front
+}
 
 func (c *collector) Describe(ch chan<- *prometheus.Desc) {
-	for _, d := range []*prometheus.Desc{descShardConnected, descShardConfirmed, descBroker, descPending, descToken, descGuilds, descREST} {
+	for _, d := range []*prometheus.Desc{descShardConnected, descShardConfirmed, descBroker, descPending, descToken, descGuilds, descREST,
+		descMemory, descConnections, descWaiting, descUnacked, descDropped} {
 		ch <- d
 	}
 }
@@ -137,6 +152,12 @@ func boolValue(b bool) float64 {
 }
 
 func (c *collector) Collect(ch chan<- prometheus.Metric) {
+	if c.front != nil {
+		if m, l := c.front.memory.Load(), c.front.link.Load(); m != nil && l != nil {
+			ch <- prometheus.MustNewConstMetric(descMemory, prometheus.GaugeValue, float64(m.Bytes()))
+			ch <- prometheus.MustNewConstMetric(descConnections, prometheus.GaugeValue, float64(l.Connections()))
+		}
+	}
 	for _, b := range c.bots() {
 		c.collect(ch, b.status)
 	}
@@ -157,6 +178,12 @@ func (c *collector) collect(ch chan<- prometheus.Metric, s *status) {
 	if p := s.pub.Load(); p != nil {
 		ch <- prometheus.MustNewConstMetric(descBroker, prometheus.GaugeValue, boolValue((*p).Connected()), app)
 		ch <- prometheus.MustNewConstMetric(descPending, prometheus.GaugeValue, float64((*p).PendingBytes()), app)
+		if m, ok := (*p).(memBus); ok {
+			st := m.Stats()
+			ch <- prometheus.MustNewConstMetric(descWaiting, prometheus.GaugeValue, float64(st.Ready), app)
+			ch <- prometheus.MustNewConstMetric(descUnacked, prometheus.GaugeValue, float64(st.Unacked), app)
+			ch <- prometheus.MustNewConstMetric(descDropped, prometheus.CounterValue, float64(st.Dropped), app)
+		}
 	}
 	ch <- prometheus.MustNewConstMetric(descToken, prometheus.GaugeValue, boolValue(s.proxy.Healthy()), app)
 	if c := s.cache(); c != nil && c.Enabled() {

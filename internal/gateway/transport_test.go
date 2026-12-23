@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -242,6 +244,19 @@ func TestGatewayTransport(t *testing.T) {
 	slices.Sort(ids)
 	if !slices.Equal(ids, []int{1, 2}) || got[0].Type != "MESSAGE_CREATE" || got[0].Pos == "" || got[0].At == 0 {
 		t.Fatalf("events %+v", got)
+	}
+
+	resp, err := http.Get(e.base + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	metrics, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	for _, want := range []string{"dgw_instance_connections 1", "dgw_memory_held_bytes ", `dgw_memory_waiting_events{app="101"} 0`,
+		`dgw_memory_dropped_events_total{app="102"} 0`} {
+		if !strings.Contains(string(metrics), want) {
+			t.Errorf("/metrics has no %q", want)
+		}
 	}
 
 	other := e.client(true)

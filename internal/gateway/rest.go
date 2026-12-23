@@ -25,6 +25,7 @@ import (
 	"github.com/oriel-beck/dgw/internal/cache"
 	"github.com/oriel-beck/dgw/internal/joinkey"
 	"github.com/oriel-beck/dgw/internal/link"
+	"github.com/oriel-beck/dgw/internal/membroker"
 	"github.com/oriel-beck/dgw/internal/rest"
 	"github.com/oriel-beck/dgw/internal/store"
 )
@@ -45,7 +46,9 @@ type front struct {
 	forward atomic.Pointer[func(w http.ResponseWriter, r *http.Request) bool]
 	// link, if set, serves GET /dgw/v1/gateway (TRANSPORT=gateway).
 	link atomic.Pointer[link.Server]
-	done chan struct{}
+	// memory, if set, holds the queues (TRANSPORT=gateway), for metrics.
+	memory atomic.Pointer[membroker.Broker]
+	done   chan struct{}
 	// base reports whether the parts outside the bots are ready (the bot
 	// manager's control connection).
 	base func() bool
@@ -268,7 +271,7 @@ func (f *front) health(mux *http.ServeMux) {
 	})
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
-		&collector{bots: f.list}, eventsPublished, eventLatency, tokenChecks)
+		&collector{bots: f.list, front: f}, eventsPublished, eventLatency, tokenChecks)
 	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 }
 

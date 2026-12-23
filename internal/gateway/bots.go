@@ -335,6 +335,7 @@ func RunBots(ctx context.Context, cfg BotsConfig) error {
 		// Only now: a request answered before the saved bots are loaded
 		// would find none.
 		front.link.Store(m.link)
+		front.memory.Store(cfg.Memory)
 		memCtx, memCancel := context.WithCancel(context.Background())
 		memDone := make(chan struct{})
 		go func() {
