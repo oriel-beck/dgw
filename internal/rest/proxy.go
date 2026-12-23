@@ -42,12 +42,19 @@ type Config struct {
 	// in 10 minutes; Discord's limit is 10,000).
 	InvalidLimit  int
 	InvalidWindow time.Duration
+	// IPBudget, if set, is shared by every bot's proxy in this process.
+	IPBudget *IPBudget
 	// UpstreamTimeout bounds one request to Discord. Default 30s.
 	UpstreamTimeout time.Duration
 	// Transport sends requests to Discord. Default http.DefaultTransport.
 	Transport http.RoundTripper
 	Logger    *slog.Logger
 }
+
+const (
+	defaultInvalidLimit  = 8000
+	defaultInvalidWindow = 10 * time.Minute
+)
 
 // Proxy forwards Discord REST calls within Discord's rate limits.
 type Proxy struct {
@@ -104,10 +111,10 @@ func New(cfg Config) (*Proxy, error) {
 		cfg.QueueTimeout = 30 * time.Second
 	}
 	if cfg.InvalidLimit <= 0 {
-		cfg.InvalidLimit = 8000
+		cfg.InvalidLimit = defaultInvalidLimit
 	}
 	if cfg.InvalidWindow <= 0 {
-		cfg.InvalidWindow = 10 * time.Minute
+		cfg.InvalidWindow = defaultInvalidWindow
 	}
 	if cfg.UpstreamTimeout <= 0 {
 		cfg.UpstreamTimeout = 30 * time.Second
@@ -206,7 +213,7 @@ var errDropped = errors.New("rest: caller gone before sending")
 func (p *Proxy) do(ctx context.Context, c *call) (*http.Response, error) {
 	r := c.route
 	now := time.Now()
-	if p.invalid.count(now) >= p.cfg.InvalidLimit {
+	if own := p.invalid.count(now); own >= p.cfg.InvalidLimit || p.cfg.IPBudget != nil && !p.cfg.IPBudget.Allow(own) {
 		p.count(c.service, func(s *ServiceStats) { s.Rejected++ })
 		return local(503, map[string]any{"message": "dgw: too many invalid requests (401, 403, 429) in the last 10 minutes; " +
 			"answering locally until the count drops", "code": "INVALID_REQUEST_BUDGET"}, 0), nil
@@ -283,7 +290,7 @@ func (p *Proxy) do(ctx context.Context, c *call) (*http.Response, error) {
 			}
 			global := h.global || b.Global
 			if h.scope != "shared" {
-				p.invalid.add(now)
+				p.countInvalid(now)
 			}
 			until := now.Add(retry)
 			if global {
@@ -303,12 +310,12 @@ func (p *Proxy) do(ctx context.Context, c *call) (*http.Response, error) {
 			}
 			continue
 		case http.StatusUnauthorized:
-			p.invalid.add(now)
+			p.countInvalid(now)
 			if !r.ownToken && !p.badToken.Swap(true) {
 				p.log.Error("Discord rejected the bot token: bot-token requests are refused until it is accepted again")
 			}
 		case http.StatusForbidden:
-			p.invalid.add(now)
+			p.countInvalid(now)
 		}
 		if resp.StatusCode/100 == 2 && !r.ownToken && p.badToken.Swap(false) {
 			p.log.Info("Discord accepted the bot token again")
@@ -318,6 +325,14 @@ func (p *Proxy) do(ctx context.Context, c *call) (*http.Response, error) {
 		}
 		p.count(c.service, func(s *ServiceStats) { s.Requests++ })
 		return resp, nil
+	}
+}
+
+// countInvalid counts a 401, 403 or 429 from Discord.
+func (p *Proxy) countInvalid(now time.Time) {
+	p.invalid.add(now)
+	if p.cfg.IPBudget != nil {
+		p.cfg.IPBudget.Add()
 	}
 }
 

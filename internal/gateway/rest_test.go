@@ -3,9 +3,12 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/oriel-beck/dgw/internal/joinkey"
 	"github.com/oriel-beck/dgw/test/fakediscord"
@@ -85,5 +88,45 @@ func TestGeneratedSecretKept(t *testing.T) {
 	}
 	if s, ok, err := loadRESTSecret(ctx, old, box, 1); err != nil || !ok || s != plain {
 		t.Fatalf("after sealing: %q %v %v", s, ok, err)
+	}
+}
+
+// The front finds each bot by its secret, follows a changed secret, and
+// forgets a bot that left.
+func TestFrontPick(t *testing.T) {
+	f, err := startFront("", "", func() bool { return true }, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.stop(time.Second)
+	pick := func(secret, path string) *botHTTP {
+		r := httptest.NewRequest("POST", path, nil)
+		if secret != "" {
+			r.Header.Set("Authorization", "Bot "+secret)
+		}
+		return f.pick(r)
+	}
+	const channel, webhook = "/api/v10/channels/1/messages", "/api/v10/webhooks/2/token/messages/@original"
+	a, b := &botHTTP{}, &botHTTP{}
+	f.add(a)
+	removeB := f.add(b)
+	if pick("", channel) != nil || pick("x", channel) != nil {
+		t.Fatal("picked a bot before any secret was known")
+	}
+	a.set(1, "secret-a")
+	b.set(2, "secret-b")
+	if pick("secret-a", channel) != a || pick("secret-b", channel) != b || pick("", channel) != nil || pick("wrong", channel) != nil {
+		t.Fatal("wrong bot for a secret")
+	}
+	if pick("", webhook) != b {
+		t.Fatal("wrong bot for an interaction's webhook")
+	}
+	b.set(2, "secret-c")
+	if pick("secret-b", channel) != nil || pick("secret-c", channel) != b {
+		t.Fatal("a changed secret was not followed")
+	}
+	removeB()
+	if pick("secret-c", channel) != nil || pick("", webhook) != a {
+		t.Fatal("a bot that left is still picked")
 	}
 }

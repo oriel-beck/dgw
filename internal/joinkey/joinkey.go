@@ -7,12 +7,14 @@ package joinkey
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"golang.org/x/crypto/argon2"
 )
@@ -82,6 +84,10 @@ type hash struct {
 // removed).
 type Verifier struct {
 	hashes []hash
+	// known is the SHA-256 of the last key that matched, so a service
+	// that makes thousands of bots join pays for Argon2id once. Join keys
+	// are random and never leave memory in the clear here.
+	known atomic.Pointer[[32]byte]
 }
 
 // Parse reads a comma-separated list of hashes. It refuses an empty list,
@@ -174,12 +180,19 @@ func (v *Verifier) Verify(key string) bool {
 	if CheckLength(key) != nil {
 		return false
 	}
+	id := sha256.Sum256([]byte(key))
+	if k := v.known.Load(); k != nil && subtle.ConstantTimeCompare(k[:], id[:]) == 1 {
+		return true
+	}
 	ok := false
 	for _, h := range v.hashes {
 		sum := argon2.IDKey([]byte(key), h.salt, h.passes, h.memory, h.lanes, uint32(len(h.sum)))
 		if subtle.ConstantTimeCompare(sum, h.sum) == 1 {
 			ok = true
 		}
+	}
+	if ok {
+		v.known.Store(&id)
 	}
 	return ok
 }

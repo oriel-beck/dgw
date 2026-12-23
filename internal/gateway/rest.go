@@ -3,7 +3,7 @@ package gateway
 import (
 	"context"
 	"crypto/rand"
-	"crypto/subtle"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -51,23 +51,34 @@ type front struct {
 	base func() bool
 	log  *slog.Logger
 
-	mu   sync.RWMutex
-	bots []*botHTTP
+	mu       sync.RWMutex
+	bots     []*botHTTP
+	bySecret map[[32]byte]*botHTTP // by the secret's SHA-256
+	byApp    map[uint64]*botHTTP
 }
 
 // botHTTP is one bot's part of the front.
 type botHTTP struct {
 	status  *status
 	handler http.Handler
+	front   *front // once added
 	mu      sync.Mutex
 	app     uint64 // 0 until known
 	secret  string // "" until known
 }
 
 func (b *botHTTP) set(app uint64, secret string) {
+	if b.front != nil {
+		b.front.mu.Lock()
+		defer b.front.mu.Unlock()
+		b.front.unindex(b)
+	}
 	b.mu.Lock()
 	b.app, b.secret = app, secret
 	b.mu.Unlock()
+	if b.front != nil {
+		b.front.index(b)
+	}
 }
 
 func (b *botHTTP) get() (uint64, string) {
@@ -89,7 +100,8 @@ func startFront(listen, url string, base func() bool, log *slog.Logger) (*front,
 	if url == "" {
 		url = defaultURL(ln.Addr().(*net.TCPAddr))
 	}
-	f := &front{url: url, addr: ln.Addr().String(), done: make(chan struct{}), base: base, log: log}
+	f := &front{url: url, addr: ln.Addr().String(), done: make(chan struct{}), base: base, log: log,
+		bySecret: map[[32]byte]*botHTTP{}, byApp: map[uint64]*botHTTP{}}
 	mux := http.NewServeMux()
 	mux.Handle(rest.Prefix+"/", http.HandlerFunc(f.serveBot))
 	mux.Handle(StatePrefix+"/", http.HandlerFunc(f.serveBot))
@@ -124,16 +136,36 @@ func (f *front) stop(timeout time.Duration) {
 func (f *front) add(b *botHTTP) (remove func()) {
 	f.mu.Lock()
 	f.bots = append(f.bots, b)
+	b.front = f
+	f.index(b)
 	f.mu.Unlock()
 	return func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		f.unindex(b)
 		for i, x := range f.bots {
 			if x == b {
 				f.bots = append(f.bots[:i], f.bots[i+1:]...)
 				return
 			}
 		}
+	}
+}
+
+// index and unindex keep the lookups of pick; f.mu is held.
+func (f *front) index(b *botHTTP) {
+	if app, secret := b.get(); secret != "" {
+		f.bySecret[sha256.Sum256([]byte(secret))], f.byApp[app] = b, b
+	}
+}
+
+func (f *front) unindex(b *botHTTP) {
+	app, secret := b.get()
+	if h := sha256.Sum256([]byte(secret)); f.bySecret[h] == b {
+		delete(f.bySecret, h)
+	}
+	if f.byApp[app] == b {
+		delete(f.byApp, app)
 	}
 }
 
@@ -148,32 +180,28 @@ func (f *front) list() []*botHTTP {
 // (such routes have no per-bot limits).
 func (f *front) pick(r *http.Request) *botHTTP {
 	auth, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bot ")
-	bots := f.list()
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 	if auth != "" {
-		for _, b := range bots {
-			if _, secret := b.get(); secret != "" && subtle.ConstantTimeCompare([]byte(secret), []byte(auth)) == 1 {
-				return b
-			}
+		// Looked up by hash, so the time taken says nothing about the
+		// secrets.
+		if b := f.bySecret[sha256.Sum256([]byte(auth))]; b != nil {
+			return b
 		}
 	}
 	own, webhook := rest.OwnToken(r.Method, r.URL.EscapedPath())
 	if !own {
 		return nil
 	}
-	var any *botHTTP
-	for _, b := range bots {
-		app, secret := b.get()
-		if secret == "" {
-			continue
-		}
-		if webhook != 0 && app == webhook {
+	if b := f.byApp[webhook]; webhook != 0 && b != nil {
+		return b
+	}
+	for _, b := range f.bots {
+		if _, secret := b.get(); secret != "" {
 			return b
 		}
-		if any == nil {
-			any = b
-		}
 	}
-	return any
+	return nil
 }
 
 func (f *front) serveBot(w http.ResponseWriter, r *http.Request) {
@@ -248,7 +276,8 @@ func (f *front) health(mux *http.ServeMux) {
 // refuses its requests until set gives it the application and secret.
 func newBotHTTP(ctx context.Context, cfg Config, log *slog.Logger) (*botHTTP, error) {
 	rcfg := rest.Config{Token: cfg.Token, APIURL: cfg.APIURL,
-		GlobalPerSecond: cfg.RESTGlobalPerSecond, MaxBody: cfg.RESTMaxBody, MaxTotalBody: cfg.RESTMaxTotalBody, Logger: log}
+		GlobalPerSecond: cfg.RESTGlobalPerSecond, MaxBody: cfg.RESTMaxBody, MaxTotalBody: cfg.RESTMaxTotalBody,
+		IPBudget: cfg.ipBudget, Logger: log}
 	if cfg.REST != nil {
 		cfg.REST(&rcfg)
 	}

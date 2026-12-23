@@ -400,6 +400,34 @@ func TestInvalidRequestBudget(t *testing.T) {
 	}
 }
 
+// Discord bans an IP, not a bot: the budget is shared, and the bots that
+// spend it are refused before the others.
+func TestInvalidRequestBudgetShared(t *testing.T) {
+	shared := NewIPBudget(1000, 0)
+	set := func(c *Config) { c.IPBudget = shared }
+	bad, good := newEnv(t, fakediscord.Config{}, set), newEnv(t, fakediscord.Config{}, set)
+	status := func(e *env) int {
+		resp, _ := e.call(t, "GET", "/channels/1", bot, nil)
+		return resp.StatusCode
+	}
+	bad.srv.FailNextREST("", 403)
+	if got := status(bad); got != 403 || shared.Count() != 1 {
+		t.Fatalf("%d, count %d", got, shared.Count())
+	}
+	for range 499 {
+		bad.proxy.countInvalid(time.Now())
+	}
+	if b, g := status(bad), status(good); b != 503 || g != 200 {
+		t.Fatalf("half spent: the bot that spent it got %d, the other %d", b, g)
+	}
+	for range 500 {
+		shared.Add()
+	}
+	if g := status(good); g != 503 {
+		t.Fatalf("spent: %d", g)
+	}
+}
+
 func TestBodyLimits(t *testing.T) {
 	e := newEnv(t, fakediscord.Config{}, func(c *Config) { c.MaxBody = 1000 })
 	if resp, _ := e.call(t, "POST", "/channels/1/messages", bot, make([]byte, 1001)); resp.StatusCode != 413 {

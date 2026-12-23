@@ -19,6 +19,7 @@ import (
 	"github.com/oriel-beck/dgw/internal/cache"
 	"github.com/oriel-beck/dgw/internal/cluster"
 	"github.com/oriel-beck/dgw/internal/joinkey"
+	"github.com/oriel-beck/dgw/internal/rest"
 	"github.com/oriel-beck/dgw/internal/store"
 )
 
@@ -70,6 +71,8 @@ func RunREST(ctx context.Context, cfg RESTRoleConfig) error {
 	}
 	defer f.stop(10 * time.Second)
 	checker := newTokenChecker(cfg.Box, cfg.APIURL, log)
+	budget := rest.NewIPBudget(0, 0)
+	checker.invalid = budget
 	forward := func(w http.ResponseWriter, r *http.Request) bool {
 		if active.Load() {
 			return checker.serve(w, r)
@@ -128,7 +131,7 @@ func RunREST(ctx context.Context, cfg RESTRoleConfig) error {
 		func(ctx context.Context) error {
 			active.Store(true)
 			defer active.Store(false)
-			return serveBots(ctx, cfg, f, log)
+			return serveBots(ctx, cfg, f, budget, log)
 		})
 }
 
@@ -141,7 +144,7 @@ type restBot struct {
 }
 
 // serveBots keeps a proxy for every joined bot until ctx ends.
-func serveBots(ctx context.Context, cfg RESTRoleConfig, f *front, log *slog.Logger) error {
+func serveBots(ctx context.Context, cfg RESTRoleConfig, f *front, budget *rest.IPBudget, log *slog.Logger) error {
 	bots := map[uint64]*restBot{}
 	defer func() {
 		for _, b := range bots {
@@ -185,7 +188,7 @@ func serveBots(ctx context.Context, cfg RESTRoleConfig, f *front, log *slog.Logg
 				blog := log.With("app", app)
 				bh, err := newBotHTTP(bctx, Config{Token: string(token), APIURL: cfg.APIURL,
 					RESTGlobalPerSecond: cfg.RESTGlobalPerSecond, RESTMaxBody: cfg.RESTMaxBody,
-					RESTMaxTotalBody: cfg.RESTMaxTotalBody}, blog)
+					RESTMaxTotalBody: cfg.RESTMaxTotalBody, ipBudget: budget}, blog)
 				if err != nil {
 					cancel()
 					log.Error("cannot start a bot's REST proxy", "app", app, "err", err)

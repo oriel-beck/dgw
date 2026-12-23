@@ -120,7 +120,9 @@ type Config struct {
 	// return errTokenRejected once Discord rejects the token (401 or
 	// 4004) instead of waiting for it to work again. leave, once closed,
 	// ends the sessions with code 1000 and makes Run return nil.
-	front               *front
+	front *front
+	// ipBudget is every bot's shared invalid request budget.
+	ipBudget            *rest.IPBudget
 	stopOnRejectedToken bool
 	leave               <-chan struct{}
 	// box seals the bot's REST secret (TOKEN_KEY); the bot manager sets

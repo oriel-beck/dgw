@@ -34,6 +34,30 @@ func TestHashAndVerify(t *testing.T) {
 	}
 }
 
+// A key that matched is remembered; other keys still fail.
+func TestVerifyRemembersTheKey(t *testing.T) {
+	key, _ := Generate()
+	other, _ := Generate()
+	h, err := Hash(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := Parse(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Verify(other) || v.known.Load() != nil {
+		t.Fatal("a wrong key matched or was remembered")
+	}
+	if !v.Verify(key) || v.known.Load() == nil {
+		t.Fatal("the key did not match or was not remembered")
+	}
+	v.hashes = nil // from here only the remembered key can match
+	if !v.Verify(key) || v.Verify(other) {
+		t.Fatal("wrong answer from the remembered key")
+	}
+}
+
 func TestShortKeys(t *testing.T) {
 	if _, err := Hash(strings.Repeat("a", 31)); err == nil {
 		t.Fatal("hashed a 31-character key")

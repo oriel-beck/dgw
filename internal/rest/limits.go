@@ -243,6 +243,43 @@ func (v *invalids) expire(now time.Time) {
 	}
 }
 
+// invalidShare is how many invalid responses one bot may cause while the
+// shared budget is more than half spent.
+const invalidShare = 200
+
+// IPBudget counts the invalid responses of every bot behind this IP:
+// Discord's ban is per IP, so one bot with a missing permission must not
+// take the others down. Once half of the limit is spent, bots over
+// invalidShare are refused; at the limit, every bot is.
+type IPBudget struct {
+	all   *invalids
+	limit int
+}
+
+// NewIPBudget makes a budget of limit responses in window (0: the defaults
+// of Config).
+func NewIPBudget(limit int, window time.Duration) *IPBudget {
+	if limit <= 0 {
+		limit = defaultInvalidLimit
+	}
+	if window <= 0 {
+		window = defaultInvalidWindow
+	}
+	return &IPBudget{all: newInvalids(window), limit: limit}
+}
+
+// Add counts one 401, 403 or 429.
+func (b *IPBudget) Add() { b.all.add(time.Now()) }
+
+// Count is the number of invalid responses in the window.
+func (b *IPBudget) Count() int { return b.all.count(time.Now()) }
+
+// Allow reports whether a bot that caused own of them may send a request.
+func (b *IPBudget) Allow(own int) bool {
+	n := b.Count()
+	return n < b.limit && (n < b.limit/2 || own <= invalidShare)
+}
+
 // sleep waits for d or ctx; it reports whether d passed.
 func sleep(ctx context.Context, d time.Duration) bool {
 	if d <= 0 {

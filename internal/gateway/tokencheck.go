@@ -48,6 +48,8 @@ type tokenChecker struct {
 	apiURL string
 	http   *http.Client
 	log    *slog.Logger
+	// invalid, if set, counts the tokens Discord refused.
+	invalid *rest.IPBudget
 
 	mu   sync.Mutex
 	next time.Time
@@ -98,6 +100,9 @@ func (c *tokenChecker) serve(w http.ResponseWriter, r *http.Request) bool {
 		tokenChecks.WithLabelValues("ok").Inc()
 	case resp.StatusCode == http.StatusUnauthorized:
 		tokenChecks.WithLabelValues("rejected").Inc()
+		if c.invalid != nil {
+			c.invalid.Add()
+		}
 	default:
 		tokenChecks.WithLabelValues("error").Inc()
 	}
