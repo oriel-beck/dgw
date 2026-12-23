@@ -64,7 +64,7 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 		ws:       ws,
 		zstd:     compress == "zstd-stream",
 		onResume: strings.HasPrefix(r.URL.Path, "/resume"),
-		out:      make(chan outItem, 1<<16),
+		out:      make(chan outItem, s.cfg.QueueSize),
 		done:     make(chan struct{}),
 	}
 	c.lastBeat.Store(time.Now().UnixNano())
@@ -124,12 +124,36 @@ func (c *conn) closeAfterQueue(code int, reason string) {
 	}
 }
 
+// rawZstd writes a zstd stream without compressing: one frame of raw
+// blocks (RFC 8878, section 3.1.1). It declares Discord's 256 KiB window,
+// so the client's decoder needs its usual buffers.
+type rawZstd struct{ started bool }
+
+func (z *rawZstd) append(b, payload []byte) []byte {
+	if !z.started {
+		z.started = true
+		// Magic number, no frame options, window log 18.
+		b = append(b, 0x28, 0xb5, 0x2f, 0xfd, 0, (18-10)<<3)
+	}
+	for len(payload) > 0 {
+		n := min(len(payload), 128<<10)
+		h := uint32(n) << 3 // not the last block, type 0 (raw)
+		b = append(b, byte(h), byte(h>>8), byte(h>>16))
+		b = append(b, payload[:n]...)
+		payload = payload[n:]
+	}
+	return b
+}
+
 func (c *conn) writer() {
 	var (
 		buf bytes.Buffer
 		enc *zstd.Encoder
+		raw *rawZstd
 	)
-	if c.zstd {
+	if c.zstd && c.s.cfg.RawZstd {
+		raw = &rawZstd{}
+	} else if c.zstd {
 		// Discord's settings: level 6, window log 18 (256 KiB), from
 		// https://discord.com/blog/how-discord-reduced-websocket-traffic-by-40-percent.
 		// The window decides what each session costs the client.
@@ -164,6 +188,9 @@ func (c *conn) writer() {
 			}
 		}
 		typ, data := websocket.MessageText, it.payload
+		if raw != nil {
+			typ, data = websocket.MessageBinary, raw.append(nil, it.payload)
+		}
 		if enc != nil {
 			buf.Reset()
 			if _, err := enc.Write(it.payload); err != nil {

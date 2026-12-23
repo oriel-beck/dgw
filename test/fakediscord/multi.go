@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -17,11 +18,13 @@ type Multi struct {
 	srv     *httptest.Server
 	mu      sync.Mutex
 	servers []*Server
+	hosted  map[string]*Server // by application ID
+	tokens  map[string]*Server
 }
 
 // NewMulti starts a front for the servers; Add adds more later.
 func NewMulti(servers ...*Server) *Multi {
-	m := &Multi{}
+	m := &Multi{hosted: map[string]*Server{}, tokens: map[string]*Server{}}
 	for _, s := range servers {
 		m.Add(s)
 	}
@@ -36,6 +39,18 @@ func (m *Multi) Add(s *Server) {
 	m.mu.Unlock()
 }
 
+// Host makes a server without an address of its own: its gateway is on the
+// Multi's, below /bots/<application ID>. For thousands of bots.
+func (m *Multi) Host(cfg Config) *Server {
+	s := newServer(cfg)
+	app := strconv.FormatUint(s.cfg.ApplicationID, 10)
+	s.url = m.srv.URL + "/bots/" + app
+	m.mu.Lock()
+	m.hosted[app], m.tokens[s.cfg.Token] = s, s
+	m.mu.Unlock()
+	return s
+}
+
 // URL is the base URL (use URL()+"/api/v10" as the API base).
 func (m *Multi) URL() string { return m.srv.URL }
 
@@ -43,9 +58,27 @@ func (m *Multi) URL() string { return m.srv.URL }
 func (m *Multi) Close() { m.srv.Close() }
 
 func (m *Multi) serve(w http.ResponseWriter, r *http.Request) {
+	if rest, ok := strings.CutPrefix(r.URL.Path, "/bots/"); ok {
+		app, path, _ := strings.Cut(rest, "/")
+		m.mu.Lock()
+		s := m.hosted[app]
+		m.mu.Unlock()
+		if s == nil {
+			http.NotFound(w, r)
+			return
+		}
+		r.URL.Path = "/" + path
+		s.serveHTTP(w, r)
+		return
+	}
 	token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bot ")
 	var s *Server
 	m.mu.Lock()
+	if h := m.tokens[token]; h != nil && h.Token() == token {
+		m.mu.Unlock()
+		h.serveHTTP(w, r)
+		return
+	}
 	for _, c := range m.servers {
 		if c.Token() == token {
 			s = c

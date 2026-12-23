@@ -48,7 +48,13 @@ var (
 
 var rabbit *testutil.Rabbit
 
-func TestMain(m *testing.M) { testutil.RunWithRabbit(m, &rabbit) }
+func TestMain(m *testing.M) {
+	flag.Parse()
+	if strings.HasPrefix(flag.Lookup("test.run").Value.String(), "TestPlatform") {
+		os.Exit(m.Run()) // no RabbitMQ, no Docker
+	}
+	testutil.RunWithRabbit(m, &rabbit)
+}
 
 const (
 	token       = "load-test-bot-token-value"

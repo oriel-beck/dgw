@@ -70,6 +70,13 @@ type Config struct {
 	// Guilds the bot is in. Each is sent as GUILD_CREATE after READY to the
 	// shard that owns it.
 	Guilds []Guild
+	// QueueSize is how many payloads may wait for a slow client. Default
+	// 65536; tests with thousands of bots need less.
+	QueueSize int
+	// RawZstd sends valid zstd-stream data without compressing it, which
+	// saves this server an encoder per connection (0.7 MB); the client's
+	// decoder needs as much memory as with Discord.
+	RawZstd bool
 	// REST sets the REST API's rate limits.
 	REST RESTConfig
 }
@@ -124,6 +131,9 @@ func (c *Config) defaults() {
 	if c.Privileged == 0 && !c.NoPrivileged {
 		c.Privileged = spec.Privileged()
 	}
+	if c.QueueSize <= 0 {
+		c.QueueSize = 1 << 16
+	}
 	if c.ApplicationID == 0 {
 		c.ApplicationID = 1000
 	}
@@ -156,7 +166,8 @@ type Command struct {
 // Server is a running fake Discord.
 type Server struct {
 	cfg Config
-	hs  *httptest.Server
+	hs  *httptest.Server // nil when a Multi hosts it
+	url string
 
 	mu       sync.Mutex
 	sessions map[string]*session
@@ -197,6 +208,13 @@ type dispatch struct {
 
 // New starts a fake server. Close it when done.
 func New(cfg Config) *Server {
+	s := newServer(cfg)
+	s.hs = httptest.NewServer(http.HandlerFunc(s.serveHTTP))
+	s.url = s.hs.URL
+	return s
+}
+
+func newServer(cfg Config) *Server {
 	cfg.defaults()
 	s := &Server{
 		cfg:          cfg,
@@ -213,8 +231,20 @@ func New(cfg Config) *Server {
 	for _, g := range cfg.Guilds {
 		s.gs.guilds[g.ID] = newGuildState(g)
 	}
-	s.hs = httptest.NewServer(http.HandlerFunc(s.serveHTTP))
 	return s
+}
+
+// TrimReplay forgets all but the newest keep events of every session, as
+// Discord does with events a client has had for a while. A client that has
+// not saved a newer resume point then cannot resume.
+func (s *Server) TrimReplay(keep int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, ss := range s.sessions {
+		if over := len(ss.buf) - keep; over > 0 {
+			ss.buf = append(ss.buf[:0:0], ss.buf[over:]...)
+		}
+	}
 }
 
 // Close stops the server and drops every connection.
@@ -224,16 +254,18 @@ func (s *Server) Close() {
 		c.ws.CloseNow()
 	}
 	s.mu.Unlock()
-	s.hs.CloseClientConnections()
-	s.hs.Close()
+	if s.hs != nil {
+		s.hs.CloseClientConnections()
+		s.hs.Close()
+	}
 }
 
 // URL is the REST base, such as http://127.0.0.1:1234. The API lives under
 // /api/v10.
-func (s *Server) URL() string { return s.hs.URL }
+func (s *Server) URL() string { return s.url }
 
 // GatewayURL is the URL returned by GET /gateway/bot.
-func (s *Server) GatewayURL() string { return "ws" + strings.TrimPrefix(s.hs.URL, "http") }
+func (s *Server) GatewayURL() string { return "ws" + strings.TrimPrefix(s.url, "http") }
 
 // ResumeURL is the resume_gateway_url sent in READY.
 func (s *Server) ResumeURL() string { return s.GatewayURL() + "/resume" }
