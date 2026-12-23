@@ -46,6 +46,21 @@ There is one program, `dgw`, with three roles. A small bot runs all of them in o
 
 Both modes use the same code behind one `Store` interface. Standalone is the default and must start with only a join key hash, a token encryption key and a RabbitMQ address.
 
+**Without RabbitMQ**
+
+`TRANSPORT` chooses how events reach instances. It is a mode of `dgw all` and of the client packages, for bots that do not want to run a broker, and for services that host many small bots.
+
+|  | `rabbitmq` (default) | `gateway` |
+| --- | --- | --- |
+| Queues | In RabbitMQ | In dgw’s memory, with the same rules |
+| Instances connect to | RabbitMQ | dgw: one WebSocket, `GET /dgw/v1/gateway`, for any number of bots |
+| An event is confirmed when | RabbitMQ stored it | Every queue is done with it: handled, expired or dropped |
+| dgw restarts | Events wait in RabbitMQ | Discord replays what was not handled, while the session lasts |
+| Limits | RabbitMQ’s | 32 MB per queue and `MEMORY_MAX_MB` (256) in all; the largest backlogs lose their oldest events first |
+| Cluster | Yes | No |
+
+The control messages, services, partitions, ordering and REST proxy are the same, so an instance changes only its address. `COMPRESSION=off` drops Discord’s compression, which about halves the memory of small bots.
+
 **Terms**
 
 | Term | Meaning |
@@ -400,7 +415,7 @@ Every call to Discord’s REST API goes through the proxy, so all instances and 
 | Per route and per channel, guild or webhook | One queue per bucket, grouped by `X-RateLimit-Bucket` and the main ID. Until the bucket is known, send one request at a time. |
 | Global: 50 requests per second per bot | One token bucket. Set `REST_GLOBAL_PER_SECOND` if Discord has granted more. |
 | Interaction callbacks | Exempt from the global limit. Send immediately. |
-| 10,000 invalid requests per 10 minutes (401, 403 or 429, except shared 429s) | Above 8,000, answer locally with 503 `INVALID_REQUEST_BUDGET` until the window resets. |
+| 10,000 invalid requests per 10 minutes (401, 403 or 429, except shared 429s) | Above 8,000, answer locally with 503 `INVALID_REQUEST_BUDGET` until the window resets. Discord bans the IP, so all bots share the count. Above 4,000, bots with more than 200 of their own are refused first. |
 | A 401 on the bot token | Stop all bot-token requests and report unhealthy. |
 
 **One active proxy**
@@ -410,7 +425,7 @@ Only one `rest` process tracks limits, because splitting the count risks going o
 **Authentication**
 
 - Only `dgw` holds the bot token. Instances send `Authorization: Bot <REST_PROXY_SECRET>`, and the proxy swaps in the real token.
-- Compare the secret in constant time. Reject a wrong one locally.
+- Look a secret up by its SHA-256, so timing reveals nothing and many bots cost no more than one. Reject a wrong one locally.
 - `/interactions/:id/:token/callback` and `/webhooks/:id/:token` carry their own token, so they need no secret and get no bot token.
 - Never log authorization headers or the tokens in those paths. Bind to a private address by default.
 
@@ -655,7 +670,18 @@ Measure both modes with the load generator, including presence-heavy traffic. Th
 - **Done when** `spec/` fully describes the protocol, and the conformance test image runs the TypeScript client through every scenario.
 - **Done when** `GET /dgw/v1/ready` output loads into discord.js’s cache without errors.
 
+### 14. Without RabbitMQ
+
+Add `TRANSPORT=gateway` to `dgw all` and to the TypeScript client, and make one process carry thousands of small bots.
+
+- **Done when** the end-to-end tests pass on both transports.
+- **Done when** killing an instance, or dgw, under traffic loses nothing.
+- **Done when** a compose file runs dgw and a bot with no other service.
+- **Target:** one process carries 1,000 bots and more, at most 1 MB of memory each and under 10 ms at the 99th percentile.
+
 ## Assumptions to confirm
+
+- **Many bots behind one IP:** the plan assumes Discord accepts the connections and logins of thousands of bots from one address. Only the fake server has been tested.
 
 - **Interactions during a handover:** the plan assumes both sessions receive each interaction. Check with the real bot in milestone 9. If only one does, publish interactions from both during the overlap.
 - **Resuming from a second worker:** the plan assumes a resume elsewhere ends the old connection. Check in milestone 9, because it protects against two workers publishing the same shard.

@@ -59,10 +59,10 @@ commands:
 
 Settings come from the environment. Required: JOIN_KEY_HASH and TOKEN_KEY
 (both from dgw keygen) and AMQP_URL, or TRANSPORT=gateway to run without
-RabbitMQ: instances then connect to dgw's own address (REST_LISTEN). A bot joins when an instance registers
-with the join key and the bot's token; dgw keeps the token sealed with
-TOKEN_KEY and gives the bot a key, which its other instances register with
-instead of the token. Sessions are saved in SQLITE_PATH (default dgw.db),
+RabbitMQ: instances then connect to dgw's own address (REST_LISTEN).
+A bot joins when an instance registers with the join key and the bot's
+token; dgw keeps the token sealed with TOKEN_KEY and gives the bot a key,
+which its other instances register with instead of the token. Sessions are saved in SQLITE_PATH (default dgw.db),
 or in PostgreSQL when DATABASE_URL is set.
 
 A cluster runs dgw control, dgw gateway and dgw rest processes (two of

@@ -1,7 +1,7 @@
 {
   "name": "@dgw/client",
   "version": "0.1.0",
-  "description": "Client for dgw, a self-hosted Discord gateway that publishes events to RabbitMQ",
+  "description": "Client for dgw, a self-hosted Discord gateway; connects through RabbitMQ or straight to dgw",
   "private": true,
   "license": "UNLICENSED",
   "type": "module",

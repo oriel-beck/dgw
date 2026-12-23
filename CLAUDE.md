@@ -3,7 +3,8 @@
 Guidance for Claude Code sessions working in this repository.
 
 `dgw` is an open-source, self-hosted Discord gateway service in Go: it holds the
-Gateway sessions, publishes events to RabbitMQ, lets bot instances register
+Gateway sessions, publishes events to RabbitMQ (or, with `TRANSPORT=gateway`,
+serves them itself from memory over a WebSocket), lets bot instances register
 intents at runtime and proxies REST calls within Discord's rate limits.
 **`PLAN.md` is the build plan** (copied from the owner's plan doc); build its
 milestones in order.
@@ -25,7 +26,7 @@ The repo owner (Oriel Beck) is the only author.
 - Run `gofmt`, `go vet` and the relevant tests with `-race` first.
 - Conventional Commits, e.g. `feat(broker): publish events with confirms`.
 - Never commit tokens, `.env` files or state files.
-- Tag each finished milestone `m1` to `m13` (after the owner's go-ahead).
+- Tag each finished milestone `m1` to `m14` (after the owner's go-ahead).
 - Do not push, publish, rewrite history or skip hooks unless the owner asks.
 
 ## Working rules
@@ -39,7 +40,8 @@ The repo owner (Oriel Beck) is the only author.
   or commit it.
 - Keep the small setup simple: features for large bots must not add required
   settings or services to standalone mode (JOIN_KEY_HASH, TOKEN_KEY and the
-  RabbitMQ address only; bots join by registering with their token).
+  RabbitMQ address, or `TRANSPORT=gateway`, only; bots join by registering
+  with their token).
 - Performance numbers are targets. Report what was measured, on what hardware.
 - If the plan is wrong or a library behaves differently, tell the owner and
   propose a change before working around it.
@@ -64,5 +66,5 @@ The `cmd/dgw` tests build the binary with `-tags dgwtest`, which adds a
 crash hook (`DGW_TEST_CRASH_AT=<handover step>`); release builds never use
 that tag.
 The end-to-end tests in `test/e2e` also run TypeScript client processes:
-they need Node.js >= 22.18 and `npm ci` in `clients/typescript` (they skip
-otherwise). Client checks: `npm run typecheck && npm test` there.
+each test runs on both transports. They need Node.js >= 22.18 and `npm ci`
+in `clients/typescript` (they skip otherwise). Client checks: `npm run typecheck && npm test` there.

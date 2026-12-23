@@ -75,7 +75,47 @@ its own cores, or its own machine, for more.
 
 Pending.
 
+## Many small bots without RabbitMQ
+
+`TRANSPORT=gateway`, one shard per bot, on the same laptop on 2026-12-23.
+A few client connections stand for a bot host's processes, each with 250
+bots. Every bot first gets 768 KB of messages, so its zstd buffers are as
+full as after days of running; the guilds have 30 channels and 20 roles.
+Latency is from the fake Discord to the client, on one machine.
+
+| Bots | Guilds per bot | Compression | Events/s | CPU (cores) | p50 / p99 | Memory (RSS) | Per bot |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 10 | zstd | 1,000 | 0.89 | 0.7 / 3.5 ms | 677 MB | 0.68 MB |
+| 1,000 | 10 | off | 1,000 | 0.91 | 0.7 / 2.9 ms | 380 MB | 0.38 MB |
+| 5,000 | 3 | zstd | 2,000 | 1.74 | 0.6 / 16.4 ms | 2,516 MB (3,399 MB while idle, before a garbage collection) | 0.50 to 0.68 MB |
+
+With 5,000 bots the fake server sent uncompressed zstd blocks, to have
+room on the same machine; the decoder's buffers are the same size.
+
+In the 5,000-bot run a client connection was killed for two seconds, and
+later dgw itself (`SIGKILL`), both under traffic. Nothing was lost. The
+client's 250 bots were back in 0.2 seconds. After dgw's kill all sessions
+had resumed after 18 seconds, with no new logins, and 93 events came twice
+(with the same id).
+
+**Not measured yet:** the p99 with 5,000 bots missed the 10 ms target. The
+session savers all woke at once in that run; they have been spread out
+since, and at most 64 bots now start at once, but the run has not been
+repeated. Nor has `COMPRESSION=off` with 5,000 bots.
+
 ## Rerunning
+
+For many small bots (no Docker needed; start small, the fake server runs
+on the same machine and needs about as much memory as dgw):
+
+```sh
+go test -tags load -run TestPlatform -v ./test/load -args \
+  -load.bots 1000 -load.runners 4 -load.rate 1000 -load.duration 30s
+```
+
+`-load.nozstd` sets `COMPRESSION=off`, `-load.rawzstd` saves the fake
+server's memory, `-load.kill=false` skips the two kills. For the rest:
+
 
 ```sh
 go test -tags load -run TestLoad -v ./test/load -args \
