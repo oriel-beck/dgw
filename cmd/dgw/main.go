@@ -26,6 +26,7 @@ import (
 	"github.com/oriel-beck/dgw/internal/config"
 	"github.com/oriel-beck/dgw/internal/control"
 	"github.com/oriel-beck/dgw/internal/gateway"
+	"github.com/oriel-beck/dgw/internal/membroker"
 	"github.com/oriel-beck/dgw/internal/rabbitadmin"
 	"github.com/oriel-beck/dgw/internal/store"
 	"github.com/valkey-io/valkey-go"
@@ -56,7 +57,8 @@ commands:
   version                 print the version
 
 Settings come from the environment. Required: JOIN_KEY_HASH and TOKEN_KEY
-(both from dgw keygen) and AMQP_URL. A bot joins when an instance registers
+(both from dgw keygen) and AMQP_URL, or TRANSPORT=gateway to run without
+RabbitMQ: instances then connect to dgw's own address (REST_LISTEN). A bot joins when an instance registers
 with the join key and the bot's token; dgw keeps the token sealed with
 TOKEN_KEY and gives the bot a key, which its other instances register with
 instead of the token. Sessions are saved in SQLITE_PATH (default dgw.db),
@@ -197,6 +199,10 @@ func botsConfig(cfg config.Config, st store.Store, log *slog.Logger) (gateway.Bo
 		BootstrapPassword: cfg.BootstrapPassword, AllowTokens: cfg.AllowTokens, BotTTL: cfg.BotTTL,
 		Limits: gateway.BotLimits{MaxConnections: cfg.BotMaxConnections, MaxChannels: cfg.BotMaxChannels, MaxQueues: cfg.BotMaxQueues},
 		Logger: log,
+	}
+	if cfg.Transport == gateway.TransportGateway {
+		bcfg.Memory = membroker.New(membroker.Config{MaxBytes: cfg.MemoryMax, Logger: log})
+		return bcfg, 0
 	}
 	if cfg.Isolation == gateway.IsolationVhost {
 		admin, err := rabbitadmin.New(cfg.AdminURL)

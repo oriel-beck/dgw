@@ -97,6 +97,15 @@
         }
       }
     },
+    "/dgw/v1/gateway": {
+      "get": {
+        "description": "TRANSPORT=gateway: a WebSocket for control requests and events (gateway.schema.json).",
+        "responses": {
+          "101": { "description": "The WebSocket; dgw sends a hello frame first." },
+          "404": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
     "/dgw/v1/self": {
       "get": {
         "security": [{ "restSecret": [] }],

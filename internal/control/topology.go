@@ -20,19 +20,30 @@ const instanceQueueExpiryMs = 5 * 60 * 1000
 // Every operation is idempotent, so the whole topology is declared again
 // after each reconnect.
 type topology struct {
-	conn      *amqp.Connection
-	ch        *amqp.Channel
+	open      func() (broker.Channel, error)
+	ch        broker.Channel
 	names     broker.Names
 	queueType string
+}
+
+// amqpChannels opens channels on a RabbitMQ connection.
+func amqpChannels(conn *amqp.Connection) func() (broker.Channel, error) {
+	return func() (broker.Channel, error) {
+		ch, err := conn.Channel()
+		if err != nil {
+			return nil, err // not a nil *amqp.Channel in an interface
+		}
+		return ch, nil
+	}
 }
 
 // errConflict wraps RabbitMQ's PRECONDITION_FAILED: a queue or exchange
 // exists with other settings.
 var errConflict = errors.New("exists with other settings")
 
-func (t *topology) do(f func(ch *amqp.Channel) error) error {
+func (t *topology) do(f func(ch broker.Channel) error) error {
 	if t.ch == nil || t.ch.IsClosed() {
-		ch, err := t.conn.Channel()
+		ch, err := t.open()
 		if err != nil {
 			return err
 		}
@@ -57,7 +68,7 @@ func (t *topology) queueArgs(s *service, ttlMs int64) amqp.Table {
 
 // ensure declares everything the service has, including bindings in Bound.
 func (t *topology) ensure(s *service) error {
-	return t.do(func(ch *amqp.Channel) error {
+	return t.do(func(ch broker.Channel) error {
 		ex := t.names.ServiceExchange(s.Name)
 		if err := ch.ExchangeDeclare(ex, amqp.ExchangeTopic, true, false, false, false, nil); err != nil {
 			return err
@@ -97,7 +108,7 @@ func (t *topology) ensure(s *service) error {
 	})
 }
 
-func (t *topology) declareInstanceQueue(ch *amqp.Channel, s *service, id string) error {
+func (t *topology) declareInstanceQueue(ch broker.Channel, s *service, id string) error {
 	args := t.queueArgs(s, s.TTLMs)
 	args["x-queue-type"] = "classic"
 	args["x-expires"] = int64(instanceQueueExpiryMs)
@@ -108,7 +119,7 @@ func (t *topology) declareInstanceQueue(ch *amqp.Channel, s *service, id string)
 	return ch.QueueBind(q, "#", t.names.ServiceExchange(s.Name), false, nil)
 }
 
-func (t *topology) bindInteractions(ch *amqp.Channel, s *service) error {
+func (t *topology) bindInteractions(ch broker.Channel, s *service) error {
 	q := t.names.InteractionsQueue(s.Name)
 	if _, err := ch.QueueDeclare(q, true, false, false, false, t.queueArgs(s, interactionTTLMs)); err != nil {
 		return err
@@ -118,12 +129,12 @@ func (t *topology) bindInteractions(ch *amqp.Channel, s *service) error {
 
 // instance declares a broadcast instance's queue.
 func (t *topology) instance(s *service, id string) error {
-	return t.do(func(ch *amqp.Channel) error { return t.declareInstanceQueue(ch, s, id) })
+	return t.do(func(ch broker.Channel) error { return t.declareInstanceQueue(ch, s, id) })
 }
 
 // removeInstance deletes a broadcast instance's queue.
 func (t *topology) removeInstance(s *service, id string) error {
-	return t.do(func(ch *amqp.Channel) error {
+	return t.do(func(ch broker.Channel) error {
 		_, err := ch.QueueDelete(t.names.InstanceQueue(s.Name, id), false, false, false)
 		return err
 	})
@@ -132,7 +143,7 @@ func (t *topology) removeInstance(s *service, id string) error {
 // bind changes the service's bindings from the events exchange to keys
 // and interactions, and records them in s.
 func (t *topology) bind(s *service, keys []string, interactions bool) error {
-	return t.do(func(ch *amqp.Channel) error {
+	return t.do(func(ch broker.Channel) error {
 		ex := t.names.ServiceExchange(s.Name)
 		for _, k := range keys {
 			if !slices.Contains(s.Bound, k) {
@@ -167,7 +178,7 @@ func (t *topology) bind(s *service, keys []string, interactions bool) error {
 // remove deletes the service's exchange (and with it every binding) and
 // queues.
 func (t *topology) remove(s *service) error {
-	return t.do(func(ch *amqp.Channel) error {
+	return t.do(func(ch broker.Channel) error {
 		if err := ch.ExchangeDelete(t.names.ServiceExchange(s.Name), false, false); err != nil {
 			return err
 		}

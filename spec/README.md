@@ -10,6 +10,7 @@ contract: these files are.
 | `control/request.schema.json` | Control requests: `register`, `heartbeat`, `unregister`, `command` |
 | `control/reply.schema.json` | Replies to control requests |
 | `status.schema.json` | Announcements on the status exchange |
+| `gateway.schema.json` | The WebSocket frames that replace RabbitMQ with `TRANSPORT=gateway` |
 | `errors.json` | Every error code, where it appears and what to do |
 | `http.openapi.json` | The REST proxy, the guild state endpoints and the health endpoints |
 | `intents.json` | Gateway intents and the events each one delivers, per scope |
@@ -37,6 +38,33 @@ status types they do not know: minor additions do not change `v`.
    (partitions move when instances come and go). On `UNKNOWN_INSTANCE`,
    register again. After any reconnect, register again.
 6. On shutdown, send `unregister`, so your partitions move at once.
+
+## Without RabbitMQ
+
+With `TRANSPORT=gateway` dgw keeps the queues in its own memory, and
+instances connect to dgw with one WebSocket, `GET /dgw/v1/gateway` on the
+address the REST proxy listens on. Everything else in this file holds:
+requests, replies, services, partitions, ordering and REST are the same.
+The frames (`gateway.schema.json`) stand for the AMQP operations:
+
+1. Connect and wait for `hello`. Answer every `ping` with `pong`.
+2. Send control requests in `request` frames; `reply` carries the same `id`.
+3. `consume` each queue a reply lists; `cancel` those no longer listed.
+4. `ack` each `event` once it is handled. After a lost connection, events
+   not acknowledged are delivered again (`redelivered`), first and in order.
+5. After a reconnect, register and consume again.
+
+One connection may register any number of bots: requests carry the bot, and
+queue names are unique across bots. It can consume the queues of the bots
+it registered and no others. Announcements (`status.schema.json`) about
+those bots arrive as `status` frames.
+
+Differences from RabbitMQ: dgw confirms an event to itself only once it is
+acknowledged, so after a restart Discord replays what was not (with the
+same `id`); a queue holds at most 32 MB, all queues together
+`MEMORY_MAX_MB`, and beyond that the largest lose their oldest events;
+there is no `broker` login in replies, and `rotate_credentials` replaces the
+bot key only.
 
 ## Events
 

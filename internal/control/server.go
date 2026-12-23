@@ -94,6 +94,9 @@ type Config struct {
 	// publishes the GUILD_MEMBERS_CHUNK messages that follow a command.
 	Requests <-chan Inbound
 	Send     func(ctx context.Context, replyTo, correlationID, typ string, body []byte) error
+	// Memory, if set, is where the bot's exchanges and queues are, instead
+	// of RabbitMQ (TRANSPORT=gateway). Needs Requests.
+	Memory broker.Channel
 	// Live, if set, is called with the number of live instances (every
 	// service) when control starts and whenever it changes.
 	Live func(n int)
@@ -135,7 +138,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if cfg.QueueType != "classic" && cfg.QueueType != "quorum" {
 		return nil, fmt.Errorf("control: queue type %q: want classic or quorum", cfg.QueueType)
 	}
-	if cfg.Bot.URL == "" {
+	if cfg.Bot.URL == "" && cfg.Memory == nil {
 		cfg.Bot = broker.Endpoint{URL: cfg.AMQPURL, Names: cfg.Names}
 	}
 	if cfg.HeartbeatInterval <= 0 {
@@ -173,6 +176,9 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	}
 	if cfg.Requests != nil && cfg.Send == nil {
 		return nil, errors.New("control: Requests needs Send")
+	}
+	if cfg.Memory != nil && cfg.Requests == nil {
+		return nil, errors.New("control: Memory needs Requests")
 	}
 	if cfg.Fleet != nil && cfg.Budget == nil {
 		return nil, errors.New("control: a Fleet needs a Budget")
@@ -248,14 +254,22 @@ func (s *Server) Run(ctx context.Context) error {
 // consuming requests.
 func (s *Server) serve(ctx context.Context) (healthy bool, err error) {
 	// The bot's own connection: its topology and status messages.
-	botConn, err := amqp.DialConfig(s.cfg.Bot.URL, amqp.Config{
-		Properties: amqp.Table{"connection_name": s.cfg.ConnectionName + " (bot)"},
-	})
-	if err != nil {
-		return false, err
+	var (
+		botClosed chan *amqp.Error
+		openCh    = func() (broker.Channel, error) { return s.cfg.Memory, nil }
+	)
+	if s.cfg.Memory == nil {
+		botConn, err := amqp.DialConfig(s.cfg.Bot.URL, amqp.Config{
+			Properties: amqp.Table{"connection_name": s.cfg.ConnectionName + " (bot)"},
+		})
+		if err != nil {
+			return false, err
+		}
+		defer botConn.Close()
+		openCh = amqpChannels(botConn)
+		botClosed = botConn.NotifyClose(make(chan *amqp.Error, 1))
 	}
-	defer botConn.Close()
-	bch, err := botConn.Channel()
+	bch, err := openCh()
 	if err != nil {
 		return false, err
 	}
@@ -299,7 +313,7 @@ func (s *Server) serve(ctx context.Context) (healthy bool, err error) {
 		}
 		closed = conn.NotifyClose(make(chan *amqp.Error, 1))
 	}
-	s.topo = &topology{conn: botConn, names: s.cfg.Bot.Names, queueType: s.cfg.QueueType}
+	s.topo = &topology{open: openCh, names: s.cfg.Bot.Names, queueType: s.cfg.QueueType}
 	now := s.now()
 	for _, sv := range s.services {
 		// Heartbeats could not arrive while control was disconnected.
@@ -317,7 +331,6 @@ func (s *Server) serve(ctx context.Context) (healthy bool, err error) {
 	s.log.Info("control ready", "services", len(s.services))
 	tick := time.NewTicker(s.cfg.ExpiryInterval)
 	defer tick.Stop()
-	botClosed := botConn.NotifyClose(make(chan *amqp.Error, 1))
 	send := func(replyTo, corr, typ string, body []byte) error {
 		pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()

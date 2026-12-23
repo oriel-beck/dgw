@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/oriel-beck/dgw/spec/gateway.schema.json",
+  "title": "Gateway frames",
+  "description": "TRANSPORT=gateway: the frames on the WebSocket at GET /dgw/v1/gateway, one JSON object per text message. See README.md, \"Without RabbitMQ\". Both sides ignore fields and ops they do not know.",
+  "oneOf": [
+    { "$ref": "#/$defs/fromDgw" },
+    { "$ref": "#/$defs/toDgw" }
+  ],
+  "$defs": {
+    "queue": { "description": "A queue name from a control reply (queues, interactionsQueue).", "type": "string", "minLength": 1 },
+    "fromDgw": {
+      "description": "Frames dgw sends.",
+      "type": "object",
+      "required": ["op"],
+      "oneOf": [
+        {
+          "description": "The first frame.",
+          "required": ["v", "pingSeconds"],
+          "properties": {
+            "op": { "const": "hello" },
+            "v": { "description": "Protocol version.", "const": 1 },
+            "pingSeconds": { "description": "dgw sends a ping this often when it has nothing else to send. After 3 times that without any frame the connection is dead: reconnect.", "type": "integer", "minimum": 1 }
+          }
+        },
+        {
+          "description": "Answer with a pong. dgw closes a connection that is silent for 3 pings.",
+          "properties": { "op": { "const": "ping" } }
+        },
+        {
+          "description": "The answer to the request with this id (control/reply.schema.json), or with t GUILD_MEMBERS_CHUNK, a chunk that follows an opcode 8 command.",
+          "required": ["id", "d"],
+          "properties": {
+            "op": { "const": "reply" },
+            "id": { "type": "string" },
+            "t": { "const": "GUILD_MEMBERS_CHUNK" },
+            "d": { "type": "object" }
+          },
+          "if": { "not": { "required": ["t"] } },
+          "then": { "properties": { "d": { "$ref": "control/reply.schema.json" } } }
+        },
+        {
+          "description": "One Discord dispatch from a consumed queue. Acknowledge it with its q and tag once handled.",
+          "required": ["q", "tag", "id", "t", "key", "shard", "pos", "at", "d"],
+          "properties": {
+            "op": { "const": "event" },
+            "q": { "$ref": "#/$defs/queue" },
+            "tag": { "description": "Unique in the queue; a redelivery may repeat it.", "type": "integer", "minimum": 1 },
+            "id": { "description": "{sessionId}:{seq}: the key for skipping duplicates (amqp.json message_id).", "type": "string", "pattern": "^[^:]+:[0-9]+$" },
+            "t": { "description": "The event name.", "type": "string" },
+            "key": { "description": "The routing key (amqp.json routingKeys.event).", "type": "string" },
+            "shard": { "description": "amqp.json x-dgw-shard.", "type": "string", "pattern": "^[0-9]+/[0-9]+$" },
+            "pos": { "description": "amqp.json x-dgw-pos.", "type": "string", "pattern": "^[0-9]+-[0-9]+$" },
+            "at": { "description": "When dgw received it, in Unix milliseconds (amqp.json x-dgw-received-ms).", "type": "integer" },
+            "redelivered": { "description": "It was delivered before and not acknowledged.", "const": true },
+            "d": { "description": "Discord's d, unchanged." }
+          }
+        },
+        {
+          "description": "An announcement (status.schema.json) about a bot registered on this connection.",
+          "required": ["app", "t", "d"],
+          "properties": {
+            "op": { "const": "status" },
+            "app": { "description": "The bot's application ID.", "type": "string", "pattern": "^[0-9]+$" },
+            "t": { "description": "The announcement type.", "type": "string" },
+            "d": { "$ref": "status.schema.json" }
+          }
+        },
+        {
+          "description": "A frame could not be served. code is in errors.json.",
+          "required": ["code", "message"],
+          "properties": {
+            "op": { "const": "error" },
+            "code": { "enum": ["BAD_REQUEST", "QUEUE_NOT_ALLOWED"] },
+            "q": { "$ref": "#/$defs/queue" },
+            "message": { "type": "string" }
+          }
+        }
+      ]
+    },
+    "toDgw": {
+      "description": "Frames clients send, at most 1 MB each.",
+      "type": "object",
+      "required": ["op"],
+      "oneOf": [
+        { "properties": { "op": { "const": "pong" } } },
+        {
+          "description": "A control request.",
+          "required": ["id", "d"],
+          "properties": {
+            "op": { "const": "request" },
+            "id": { "description": "Chosen by the client; the reply carries it.", "type": "string", "minLength": 1 },
+            "d": { "$ref": "control/request.schema.json" }
+          }
+        },
+        {
+          "description": "Start consuming a queue of a bot registered on this connection.",
+          "required": ["q"],
+          "properties": {
+            "op": { "const": "consume" },
+            "q": { "$ref": "#/$defs/queue" },
+            "prefetch": { "description": "Events in flight without an ack. Default 32.", "type": "integer", "minimum": 1, "maximum": 1000 }
+          }
+        },
+        {
+          "description": "Stop consuming. Events not acknowledged go back to the front of the queue: finish and acknowledge the running ones first.",
+          "required": ["q"],
+          "properties": { "op": { "const": "cancel" }, "q": { "$ref": "#/$defs/queue" } }
+        },
+        {
+          "description": "These events are handled.",
+          "required": ["q", "tags"],
+          "properties": {
+            "op": { "const": "ack" },
+            "q": { "$ref": "#/$defs/queue" },
+            "tags": { "type": "array", "items": { "type": "integer", "minimum": 1 } }
+          }
+        }
+      ]
+    }
+  }
+}

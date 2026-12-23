@@ -13,6 +13,7 @@ import (
 	"github.com/oriel-beck/dgw/internal/broker"
 	"github.com/oriel-beck/dgw/internal/cache"
 	"github.com/oriel-beck/dgw/internal/rest"
+	"github.com/oriel-beck/dgw/internal/shard"
 )
 
 // status is what health checks and metrics read. The parts are set as Run
@@ -22,7 +23,7 @@ type status struct {
 	app   string // the application ID, once known
 	proxy *rest.Proxy
 	state atomic.Pointer[cache.Cache] // set once the bot is known
-	pub   atomic.Pointer[broker.Pool]
+	pub   atomic.Pointer[eventBus]
 	fleet atomic.Pointer[fleet]
 }
 
@@ -62,7 +63,7 @@ type Readiness struct {
 func (s *status) readiness() Readiness {
 	r := Readiness{Token: s.proxy.Healthy(), ShardsReady: "0/0"}
 	if p := s.pub.Load(); p != nil {
-		r.Broker = p.Connected()
+		r.Broker = (*p).Connected()
 	}
 	ready, total := 0, 0
 	if f := s.fleet.Load(); f != nil {
@@ -89,7 +90,7 @@ var eventLatency = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 
 // countingPublisher counts and times what the shards publish.
 type countingPublisher struct {
-	*broker.Publisher
+	shard.Publisher
 	app string
 }
 
@@ -154,8 +155,8 @@ func (c *collector) collect(ch chan<- prometheus.Metric, s *status) {
 		}
 	}
 	if p := s.pub.Load(); p != nil {
-		ch <- prometheus.MustNewConstMetric(descBroker, prometheus.GaugeValue, boolValue(p.Connected()), app)
-		ch <- prometheus.MustNewConstMetric(descPending, prometheus.GaugeValue, float64(p.PendingBytes()), app)
+		ch <- prometheus.MustNewConstMetric(descBroker, prometheus.GaugeValue, boolValue((*p).Connected()), app)
+		ch <- prometheus.MustNewConstMetric(descPending, prometheus.GaugeValue, float64((*p).PendingBytes()), app)
 	}
 	ch <- prometheus.MustNewConstMetric(descToken, prometheus.GaugeValue, boolValue(s.proxy.Healthy()), app)
 	if c := s.cache(); c != nil && c.Enabled() {

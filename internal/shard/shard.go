@@ -54,6 +54,13 @@ type Config struct {
 	// SaveNew, if set, saves a new session before any of its events is
 	// published, so a crash right after a login can still resume it.
 	SaveNew func(ctx context.Context, st store.ShardState) error
+	// ResumeReceived makes a reconnect resume after the last event
+	// received, not the last confirmed one. For a publisher that keeps
+	// events in this process and confirms them only once they are handled
+	// (TRANSPORT=gateway): they are still here after a reconnect, and
+	// replaying them all could reach further back than Discord keeps. A
+	// restarted process always resumes from the confirmed sequence.
+	ResumeReceived bool
 	// QueueBytes bounds the events waiting to be published before the
 	// session pauses (see session.Config.MaxQueueBytes). Default 8 MB.
 	QueueBytes int
@@ -302,7 +309,9 @@ func (sh *Shard) newLine(intents uint64, resume *session.ResumeState) *line {
 	scfg.Intents, scfg.Resume = intents, resume
 	scfg.Handler = func(ev session.Event) { sh.handle(l, ev) }
 	scfg.OnState = func(st session.State) { sh.onState(l, st) }
-	scfg.ResumeSeq = func() int64 { return sh.tracker(l).Confirmed() }
+	if !sh.cfg.ResumeReceived {
+		scfg.ResumeSeq = func() int64 { return sh.tracker(l).Confirmed() }
+	}
 	l.sess = session.New(scfg)
 	return l
 }

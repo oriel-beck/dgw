@@ -256,3 +256,26 @@ func TestRoles(t *testing.T) {
 		t.Fatalf("DATABASE_URL password logged: %s", out.String())
 	}
 }
+
+// TRANSPORT=gateway needs no RabbitMQ settings, and only runs in one
+// process.
+func TestGatewayTransport(t *testing.T) {
+	m := base(t, map[string]string{"TRANSPORT": "gateway", "MEMORY_MAX_MB": "64"})
+	delete(m, "AMQP_URL")
+	c, err := Load(env(m))
+	if err != nil || c.Transport != "gateway" || c.MemoryMax != 64<<20 || c.AllowTokens {
+		t.Fatalf("%+v %v", c, err)
+	}
+	if c, err := Load(env(base(t, nil))); err != nil || c.Transport != "rabbitmq" {
+		t.Fatalf("default: %q %v", c.Transport, err)
+	}
+	for _, bad := range []map[string]string{{"TRANSPORT": "gateway"} /* AMQP_URL too */, {"TRANSPORT": "pigeon"}} {
+		if _, err := Load(env(base(t, bad))); err == nil || !strings.Contains(err.Error(), "TRANSPORT") {
+			t.Errorf("%v: %v", bad, err)
+		}
+	}
+	m["DATABASE_URL"], m["REST_URL"], m["CACHE"] = "postgres://x/y", "http://r", "off"
+	if _, err := LoadRole(RoleControl, env(m)); err == nil || !strings.Contains(err.Error(), "TRANSPORT") {
+		t.Errorf("cluster: %v", err)
+	}
+}

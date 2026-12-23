@@ -26,7 +26,7 @@ func Remove(ctx context.Context, bot broker.Endpoint, st store.Store) error {
 		return err
 	}
 	defer conn.Close()
-	t := &topology{conn: conn, names: bot.Names}
+	t := &topology{open: amqpChannels(conn), names: bot.Names}
 	for _, r := range saved {
 		sv, err := unmarshalService(r.Data, time.Now())
 		if err != nil {
@@ -36,7 +36,7 @@ func Remove(ctx context.Context, bot broker.Endpoint, st store.Store) error {
 			return fmt.Errorf("delete service %s: %w", sv.Name, err)
 		}
 	}
-	return t.do(func(ch *amqp.Channel) error {
+	return t.do(func(ch broker.Channel) error {
 		for _, ex := range broker.BotExchanges(bot.Names) {
 			if err := ch.ExchangeDelete(ex.Name, false, false); err != nil {
 				return fmt.Errorf("delete exchange %s: %w", ex.Name, err)

@@ -23,6 +23,13 @@ import (
 
 // Config is every setting.
 type Config struct {
+	// Transport is how events reach instances (TRANSPORT): rabbitmq
+	// (default), or gateway: dgw keeps the queues in memory and instances
+	// connect to it with a WebSocket. No RabbitMQ is needed then.
+	Transport string
+	// MemoryMax bounds the events held with TRANSPORT=gateway, for every
+	// bot together (MEMORY_MAX_MB, default 256).
+	MemoryMax int64
 	AMQPURL   string
 	Namespace string
 	APIURL    string
@@ -112,6 +119,8 @@ type Config struct {
 // LogValue keeps passwords and keys out of logs.
 func (c Config) LogValue() slog.Value {
 	return slog.GroupValue(
+		slog.String("transport", c.Transport),
+		slog.Int64("memory_max", c.MemoryMax),
 		slog.String("amqp_url", RedactURL(c.AMQPURL)),
 		slog.String("namespace", c.Namespace),
 		slog.String("api_url", c.APIURL),
@@ -181,6 +190,7 @@ func LoadRole(role string, lookup func(string) (string, bool)) (Config, error) {
 	}
 	var errs []error
 	c := Config{
+		Transport:  get("TRANSPORT", "rabbitmq"),
 		AMQPURL:    get("AMQP_URL", ""),
 		Namespace:  get("NAMESPACE", "dgw"),
 		APIURL:     get("DISCORD_API_URL", discord.DefaultAPIURL),
@@ -235,8 +245,21 @@ func LoadRole(role string, lookup func(string) (string, bool)) (Config, error) {
 	} else {
 		c.Box = b
 	}
-	if c.AMQPURL == "" {
-		errs = append(errs, errors.New("AMQP_URL is required, e.g. amqp://guest:guest@rabbitmq:5672/"))
+	c.MemoryMax = positive("MEMORY_MAX_MB", 256) << 20
+	switch c.Transport {
+	case "rabbitmq":
+		if c.AMQPURL == "" {
+			errs = append(errs, errors.New("AMQP_URL is required, e.g. amqp://guest:guest@rabbitmq:5672/ (or set TRANSPORT=gateway to run without RabbitMQ)"))
+		}
+	case "gateway":
+		if cluster {
+			errs = append(errs, fmt.Errorf("TRANSPORT=gateway runs in one process (dgw all); dgw %s needs RabbitMQ", role))
+		}
+		if c.AMQPURL != "" {
+			errs = append(errs, errors.New("AMQP_URL is set, but TRANSPORT=gateway does not use RabbitMQ: remove one of them"))
+		}
+	default:
+		errs = append(errs, fmt.Errorf("TRANSPORT %q: want rabbitmq or gateway", c.Transport))
 	}
 	switch c.Isolation {
 	case "vhost":
@@ -264,7 +287,7 @@ func LoadRole(role string, lookup func(string) (string, bool)) (Config, error) {
 		return false
 	}
 	brokerPrivate, plaintext := flag("BROKER_PRIVATE"), flag("ALLOW_PLAINTEXT_TOKENS")
-	c.AllowTokens = brokerPrivate || plaintext || PrivateBroker(c.AMQPURL)
+	c.AllowTokens = brokerPrivate || plaintext || c.Transport == "rabbitmq" && PrivateBroker(c.AMQPURL)
 	botTTL, err := time.ParseDuration(get("BOT_TTL", "24h"))
 	if err != nil || botTTL <= 0 {
 		errs = append(errs, fmt.Errorf("BOT_TTL: want a duration like 24h"))

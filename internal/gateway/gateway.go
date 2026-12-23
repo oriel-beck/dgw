@@ -20,6 +20,7 @@ import (
 	"github.com/oriel-beck/dgw/internal/control"
 	"github.com/oriel-beck/dgw/internal/discord"
 	"github.com/oriel-beck/dgw/internal/joinkey"
+	"github.com/oriel-beck/dgw/internal/membroker"
 	"github.com/oriel-beck/dgw/internal/rest"
 	"github.com/oriel-beck/dgw/internal/session"
 	"github.com/oriel-beck/dgw/internal/shard"
@@ -91,6 +92,11 @@ type Config struct {
 	// and names. Nil: AMQPURL and Namespace, for every bot. Control
 	// requests always use AMQPURL and Namespace.
 	Broker func(ctx context.Context, appID uint64) (broker.Endpoint, error)
+
+	// Memory, if set, keeps the bot's queues in this process instead of
+	// RabbitMQ (TRANSPORT=gateway). Control requests must then come from
+	// the bot manager.
+	Memory *membroker.Broker
 
 	// TokenRecheck is how often a rejected bot token is checked again.
 	// Default 5 minutes.
@@ -289,6 +295,9 @@ func Run(ctx context.Context, cfg Config) error {
 		},
 		ShardsReady: fl.ready, Logger: log,
 		Reshard: func(ctx context.Context) (control.ReshardResult, error) { return botReshard(ctx, st) }}
+	if cfg.Memory != nil {
+		ccfg.Memory = cfg.Memory.Space(bot.Names.Namespace).Channel()
+	}
 	if cfg.Control != nil {
 		cfg.Control(&ccfg)
 	}
@@ -296,8 +305,8 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	pub := broker.NewPool(broker.PublisherConfig{URL: bot.URL, Names: bot.Names, MaxPendingBytes: cfg.MaxPendingBytes, Logger: log})
-	bh.status.pub.Store(pub)
+	bus := newEventBus(cfg, bot, log)
+	bh.status.pub.Store(&bus)
 	limiter := NewIdentifyLimiter(gb.SessionStartLimit.MaxConcurrency, cfg.IdentifyInterval)
 	// The previous run may have logged in just before it stopped; which
 	// bucket is not saved, so every bucket waits.
@@ -322,7 +331,7 @@ func Run(ctx context.Context, cfg Config) error {
 	shardConfig := func(id, count int, saved *store.ShardState) shard.Config {
 		scfg := shard.Config{
 			ID: id, Count: count, Token: cfg.Token, GatewayURL: gb.URL, Intents: firstIntents,
-			Names: bot.Names, Publisher: countingPublisher{pub.For(id), app.ID}, WaitIdentify: waitIdentify,
+			Names: bot.Names, Publisher: countingPublisher{bus.publisher(id), app.ID}, ResumeReceived: cfg.Memory != nil, WaitIdentify: waitIdentify,
 			Saved: saved, NextEpoch: st.NextEpoch, QueueBytes: cfg.QueueBytes,
 			SaveNew: func(ctx context.Context, s store.ShardState) error {
 				return st.SaveShards(ctx, []store.ShardState{s})
@@ -377,7 +386,7 @@ func Run(ctx context.Context, cfg Config) error {
 			return shard.NewSplit(old, shardConfig(0, 0, nil), shardConfig(0, 0, nil))
 		},
 		run:      run,
-		announce: func(ctx context.Context, c ShardsChanged) { announceShards(ctx, pub, bot.Names, c, log) }}
+		announce: func(ctx context.Context, c ShardsChanged) { announceShards(ctx, bus, bot.Names, c, log) }}
 	if cfg.Shards > 0 {
 		rsh.disabled = "SHARDS is set: raise it and restart (with a gap) to change the count"
 	}
@@ -409,7 +418,7 @@ func Run(ctx context.Context, cfg Config) error {
 	// sequences.
 	closeCtx, closeCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer closeCancel()
-	if err := pub.Close(closeCtx); err != nil {
+	if err := bus.Close(closeCtx); err != nil {
 		log.Warn("shutdown: some events were not confirmed; they are replayed after the restart", "err", err)
 	}
 	saveCtx, saveCancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -24,6 +24,7 @@ import (
 
 	"github.com/oriel-beck/dgw/internal/cache"
 	"github.com/oriel-beck/dgw/internal/joinkey"
+	"github.com/oriel-beck/dgw/internal/link"
 	"github.com/oriel-beck/dgw/internal/rest"
 	"github.com/oriel-beck/dgw/internal/store"
 )
@@ -42,7 +43,9 @@ type front struct {
 	// forward, if set, may serve a REST or state request instead (a
 	// standby rest process forwarding it); it reports whether it did.
 	forward atomic.Pointer[func(w http.ResponseWriter, r *http.Request) bool]
-	done    chan struct{}
+	// link, if set, serves GET /dgw/v1/gateway (TRANSPORT=gateway).
+	link atomic.Pointer[link.Server]
+	done chan struct{}
 	// base reports whether the parts outside the bots are ready (the bot
 	// manager's control connection).
 	base func() bool
@@ -90,6 +93,13 @@ func startFront(listen, url string, base func() bool, log *slog.Logger) (*front,
 	mux := http.NewServeMux()
 	mux.Handle(rest.Prefix+"/", http.HandlerFunc(f.serveBot))
 	mux.Handle(StatePrefix+"/", http.HandlerFunc(f.serveBot))
+	mux.HandleFunc("GET "+link.Path, func(w http.ResponseWriter, r *http.Request) {
+		if l := f.link.Load(); l != nil {
+			l.ServeHTTP(w, r)
+			return
+		}
+		stateError(w, http.StatusNotFound, "GATEWAY_OFF", "instances connect to RabbitMQ (TRANSPORT=rabbitmq)")
+	})
 	f.health(mux)
 	f.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() {

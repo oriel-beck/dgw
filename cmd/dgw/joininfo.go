@@ -8,6 +8,7 @@ import (
 
 	"github.com/oriel-beck/dgw/internal/config"
 	"github.com/oriel-beck/dgw/internal/gateway"
+	"github.com/oriel-beck/dgw/internal/link"
 )
 
 // runJoinInfo prints what bot instances connect to: the bootstrap vhost,
@@ -22,6 +23,11 @@ func runJoinInfo(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "dgw: bad settings:\n%v\n", err)
 		return 2
+	}
+	if cfg.Transport == gateway.TransportGateway {
+		fmt.Fprintf(stdout, "TRANSPORT=gateway: instances connect to dgw itself, at the address they reach REST_LISTEN (%s) at,\n"+
+			"e.g. ws://<host>:<port>%s, and register with the join key and their bot token.\n", cfg.RESTListen, link.Path)
+		return 0
 	}
 	if cfg.Isolation == "prefix" {
 		fmt.Fprintf(stdout, "ISOLATION=prefix: instances connect with AMQP_URL's login and vhost (%s)\n"+

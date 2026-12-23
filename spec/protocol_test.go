@@ -20,6 +20,7 @@ func unmarshal(s string) (any, error) { return jsonschema.UnmarshalJSON(strings.
 func TestSchemasCompile(t *testing.T) {
 	for _, ref := range []string{
 		"control/request.schema.json", "control/reply.schema.json", "status.schema.json",
+		"gateway.schema.json#/$defs/fromDgw", "gateway.schema.json#/$defs/toDgw",
 		"http.openapi.json#/components/schemas/Guild", "http.openapi.json#/components/schemas/Self",
 		"http.openapi.json#/components/schemas/Readiness", "http.openapi.json#/components/schemas/Error",
 		"http.openapi.json#/components/schemas/LocalError", "http.openapi.json#/components/schemas/Local429",

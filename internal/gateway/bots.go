@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,8 @@ import (
 	"github.com/oriel-beck/dgw/internal/control"
 	"github.com/oriel-beck/dgw/internal/discord"
 	"github.com/oriel-beck/dgw/internal/joinkey"
+	"github.com/oriel-beck/dgw/internal/link"
+	"github.com/oriel-beck/dgw/internal/membroker"
 	"github.com/oriel-beck/dgw/internal/rabbitadmin"
 	"github.com/oriel-beck/dgw/internal/store"
 )
@@ -40,7 +43,13 @@ type BotsConfig struct {
 	// Isolation is IsolationVhost (default; needs Admin) or
 	// IsolationPrefix.
 	Isolation string
-	Admin     *rabbitadmin.Client
+	// Memory, if set, runs the bots without RabbitMQ (TRANSPORT=gateway):
+	// events wait in it, and instances connect to the REST proxy's address
+	// with a WebSocket. Isolation, Admin and BootstrapPassword are unused:
+	// each bot's queues are reachable only by connections that registered
+	// it.
+	Memory *membroker.Broker
+	Admin  *rabbitadmin.Client
 	// BootstrapPassword is the bootstrap user's password; "" generates one
 	// and saves it (sealed) for dgw join-info.
 	BootstrapPassword string
@@ -128,6 +137,7 @@ type bot struct {
 	app      uint64
 	token    string
 	key      string               // the current bot key
+	hashes   [][32]byte           // of every key in byKey
 	login    *control.BrokerLogin // nil with ISOLATION=prefix
 	requests chan control.Inbound
 	// pending are the requests forwarded to the runtime and not answered
@@ -152,7 +162,8 @@ type manager struct {
 	log   *slog.Logger
 	prov  provisioner
 	front *front
-	rpc   *rpcConn
+	rpc   requester
+	link  *link.Server // with TRANSPORT=gateway
 	ctx   context.Context
 
 	events chan any
@@ -170,6 +181,11 @@ type (
 	inbound struct {
 		body          []byte
 		replyTo, corr string
+		// from is what failed joins are counted by: the reply address, or
+		// with TRANSPORT=gateway the client's IP. refuse means the
+		// connection must not carry tokens.
+		from   string
+		refuse bool
 	}
 	joinJob struct {
 		in     inbound
@@ -246,8 +262,11 @@ func RunBots(ctx context.Context, cfg BotsConfig) error {
 		quit: make(chan struct{}), bots: map[uint64]*bot{}, byKey: map[[32]byte]keyEntry{},
 		limiter: joinLimiter{fails: map[string][]time.Time{}, until: map[string]time.Time{}}}
 
-	switch cfg.Isolation {
-	case IsolationVhost:
+	switch {
+	case cfg.Memory != nil:
+		m.prov = &prefixProvisioner{ns: cfg.Bot.Namespace}
+		m.cfg.Isolation, m.cfg.Bot.Memory = "connection", cfg.Memory
+	case cfg.Isolation == IsolationVhost:
 		if cfg.Admin == nil {
 			return errors.New("bots: per-bot vhosts need the RabbitMQ management API (RABBITMQ_ADMIN_URL)")
 		}
@@ -266,19 +285,29 @@ func RunBots(ctx context.Context, cfg BotsConfig) error {
 			return fmt.Errorf("creating the bootstrap vhost and user: %w", err)
 		}
 		m.prov = vp
-	case IsolationPrefix:
+	case cfg.Isolation == IsolationPrefix:
 		log.Warn("ISOLATION=prefix: every bot shares one vhost; anyone with broker access can read every bot's events")
 		m.prov = &prefixProvisioner{amqpURL: cfg.Bot.AMQPURL, ns: cfg.Bot.Namespace}
 	default:
 		return fmt.Errorf("ISOLATION %q: want vhost or prefix", cfg.Isolation)
 	}
-	if !cfg.AllowTokens {
+	if !cfg.AllowTokens && cfg.Memory == nil {
 		log.Error("the broker address is plain AMQP to a public host: every registration is refused (INSECURE_TRANSPORT). " +
 			"Use amqps://, or set BROKER_PRIVATE=true if the network is private")
 	}
 
-	m.rpc = &rpcConn{endpoint: m.prov.control(), log: log, post: func(in inbound) { m.post(in) }}
-	front, err := startFront(cfg.Bot.RESTListen, cfg.Bot.RESTURL, m.rpc.connected.Load, log)
+	if cfg.Memory != nil {
+		m.link = link.New(link.Config{Broker: cfg.Memory, Logger: log, Request: func(r link.Request) {
+			m.post(inbound{body: r.Body, replyTo: r.Conn, corr: r.ID, from: r.From, refuse: !r.Private && !cfg.AllowTokens})
+		}})
+		m.rpc = linkRequests{m.link}
+	} else {
+		m.rpc = &rpcConn{endpoint: m.prov.control(), log: log, post: func(in inbound) {
+			in.from, in.refuse = in.replyTo, !cfg.AllowTokens
+			m.post(in)
+		}}
+	}
+	front, err := startFront(cfg.Bot.RESTListen, cfg.Bot.RESTURL, m.rpc.ready, log)
 	if err != nil {
 		return err
 	}
@@ -293,6 +322,20 @@ func RunBots(ctx context.Context, cfg BotsConfig) error {
 		defer close(workerDone)
 		m.worker(ctx)
 	}()
+	if m.link != nil {
+		// Only now: a request answered before the saved bots are loaded
+		// would find none.
+		front.link.Store(m.link)
+		memCtx, memCancel := context.WithCancel(context.Background())
+		memDone := make(chan struct{})
+		go func() {
+			defer close(memDone)
+			cfg.Memory.Run(memCtx)
+		}()
+		// Instances stay connected until every bot has stopped, to
+		// acknowledge the events they are handling.
+		defer func() { m.link.Close(); memCancel(); <-memDone }()
+	}
 	rpcDone := make(chan struct{})
 	go func() {
 		defer close(rpcDone)
@@ -426,23 +469,37 @@ func (m *manager) add(app uint64, token string) *bot {
 // setKeys makes key (and the replaced keys in old, until they expire)
 // lead to b; key "" removes all of b's keys.
 func (m *manager) setKeys(b *bot, key string, old []oldKey) {
-	for h, e := range m.byKey {
-		if e.app == b.app {
-			delete(m.byKey, h)
-		}
+	before := b.hashes
+	for _, h := range before {
+		delete(m.byKey, h)
 	}
-	b.key = key
+	b.key, b.hashes = key, nil
+	defer func() {
+		m.revoke(slices.DeleteFunc(before, func(h [32]byte) bool { return slices.Contains(b.hashes, h) }))
+	}()
 	if key == "" {
 		return
 	}
-	m.byKey[keyHash(key)] = keyEntry{app: b.app}
+	add := func(h [32]byte, e keyEntry) {
+		m.byKey[h] = e
+		b.hashes = append(b.hashes, h)
+	}
+	add(keyHash(key), keyEntry{app: b.app})
 	now := time.Now().UnixMilli()
 	for _, o := range old {
 		raw, err := hex.DecodeString(o.Hash)
 		if err != nil || len(raw) != 32 || o.Until <= now {
 			continue
 		}
-		m.byKey[[32]byte(raw)] = keyEntry{app: b.app, until: o.Until}
+		add([32]byte(raw), keyEntry{app: b.app, until: o.Until})
+	}
+}
+
+// revoke cuts connections that registered with keys no longer valid off
+// the bot's queues. (With RabbitMQ the replaced user is deleted.)
+func (m *manager) revoke(keys [][32]byte) {
+	if m.link != nil && len(keys) > 0 {
+		m.link.Revoke(keys...)
 	}
 }
 
@@ -572,9 +629,9 @@ func (m *manager) request(in inbound) {
 		m.reply(in, control.Reject(control.CodeBadRequest, 0, "the token is only for register and rotate_credentials; send bot.key from the register reply"))
 		return
 	}
-	if !m.cfg.AllowTokens {
+	if in.refuse {
 		m.reply(in, control.Reject(control.CodeInsecureTransport, 0,
-			"dgw refuses tokens, bot keys and join keys over plain AMQP to a public address; the operator must use amqps:// or mark the broker private"))
+			"dgw refuses tokens, bot keys and join keys over an unencrypted connection to a public address; the operator must use TLS (amqps:// or wss://) or mark the network private"))
 		return
 	}
 	var b *bot
@@ -593,7 +650,7 @@ func (m *manager) request(in inbound) {
 		}
 	}
 	if env.Bot.Token != "" || env.Type == control.TypeRotateCredentials {
-		if wait, refused := m.limiter.refused(in.replyTo, time.Now()); refused {
+		if wait, refused := m.limiter.refused(in.from, time.Now()); refused {
 			m.reply(in, control.Reject(control.CodeJoinRateLimited, wait, "too many wrong join keys; retry later"))
 			return
 		}
@@ -613,7 +670,7 @@ func (m *manager) request(in inbound) {
 		if !b.running {
 			m.revive(b)
 		}
-		m.forward(b, in, m.withBot(b), nil)
+		m.forward(b, in, m.withBot(b, in), nil)
 	default:
 		var after func(control.Reply)
 		if env.Type == control.TypeUnregister && env.RemoveBot {
@@ -624,12 +681,15 @@ func (m *manager) request(in inbound) {
 }
 
 // withBot adds the bot's application ID, key and login to a register
-// reply.
-func (m *manager) withBot(b *bot) func(*control.Reply) {
+// reply, and lets the connection that asked consume the bot's queues.
+func (m *manager) withBot(b *bot, in inbound) func(*control.Reply) {
 	appID, key, login := strconv.FormatUint(b.app, 10), b.key, b.login
 	return func(rep *control.Reply) {
 		if rep.Status != control.StatusRejected {
 			rep.ApplicationID, rep.BotKey, rep.Broker = appID, key, login
+			if m.link != nil {
+				m.link.Grant(in.replyTo, m.prov.endpoint(b.app).Names.Namespace, b.app, keyHash(key))
+			}
 		}
 	}
 }
@@ -723,8 +783,8 @@ func (m *manager) joined(r joinResult) {
 	in := r.job.in
 	switch {
 	case r.keyBad:
-		delay := m.limiter.fail(in.replyTo, time.Now())
-		m.log.Warn("join refused: wrong join key", "from", shortHash(in.replyTo))
+		delay := m.limiter.fail(in.from, time.Now())
+		m.log.Warn("join refused: wrong join key", "from", shortHash(in.from))
 		reply := control.Reject(control.CodeJoinKeyInvalid, 0, "wrong join key")
 		time.AfterFunc(delay, func() { m.reply(in, reply) })
 		return
@@ -760,11 +820,11 @@ func (m *manager) joined(r joinResult) {
 	if r.job.rotate {
 		rep := control.Reply{Status: control.StatusOK, Queues: []string{}, Partitions: []int{}, MissingIntents: []string{},
 			BlockedIntents: []string{}}
-		m.withBot(b)(&rep)
+		m.withBot(b, in)(&rep)
 		m.reply(in, rep)
 		return
 	}
-	m.forward(b, in, m.withBot(b), nil)
+	m.forward(b, in, m.withBot(b, in), nil)
 }
 
 // revive (re)starts a bot with its current token.
@@ -885,11 +945,14 @@ func (m *manager) check(now time.Time) {
 			m.submit(expireJob{b})
 		}
 	}
+	var expired [][32]byte
 	for h, e := range m.byKey {
 		if e.until != 0 && e.until <= ms {
 			delete(m.byKey, h)
+			expired = append(expired, h)
 		}
 	}
+	m.revoke(expired)
 	m.limiter.prune(now)
 }
 
@@ -1040,7 +1103,10 @@ func (m *manager) loadLogin(ctx context.Context, app uint64) (*login, error) {
 
 // deleteBot removes a leaving bot's queues, users, vhost and saved state.
 func (m *manager) deleteBot(ctx context.Context, app uint64) error {
-	if !m.prov.vhosts() {
+	switch {
+	case m.cfg.Memory != nil:
+		m.cfg.Memory.Remove(m.prov.endpoint(app).Names.Namespace)
+	case !m.prov.vhosts():
 		// The vhost is shared: delete the bot's own queues and exchanges.
 		if err := control.Remove(ctx, m.prov.endpoint(app), m.cfg.Store.App(app)); err != nil {
 			return err
@@ -1184,6 +1250,24 @@ func recent(ts []time.Time, now time.Time) []time.Time {
 	}
 	return ts[i:]
 }
+
+// requester brings control requests to the manager and sends the replies.
+type requester interface {
+	run(ctx context.Context)
+	ready() bool
+	send(ctx context.Context, replyTo, corr, typ string, body []byte) error
+}
+
+// linkRequests is TRANSPORT=gateway: requests come from link connections.
+type linkRequests struct{ *link.Server }
+
+func (linkRequests) run(context.Context) {}
+func (linkRequests) ready() bool         { return true }
+func (l linkRequests) send(ctx context.Context, conn, id, typ string, body []byte) error {
+	return l.Send(ctx, conn, id, typ, body)
+}
+
+func (r *rpcConn) ready() bool { return r.connected.Load() }
 
 // rpcConn consumes control requests (in the bootstrap vhost, or AMQP_URL's
 // with ISOLATION=prefix) and publishes replies, reconnecting as needed.
