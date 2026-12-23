@@ -362,7 +362,7 @@ func ControlExchange(n Names) Exchange { return Exchange{n.Control(), amqp.Excha
 
 // DeclareExchanges declares the exchanges given, or with none every
 // exchange of n (the bot's and control).
-func DeclareExchanges(ch *amqp.Channel, n Names, exs ...Exchange) error {
+func DeclareExchanges(ch Channel, n Names, exs ...Exchange) error {
 	if len(exs) == 0 {
 		exs = append(BotExchanges(n), ControlExchange(n))
 	}
