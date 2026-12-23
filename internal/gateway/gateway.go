@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"strconv"
 	"sync"
@@ -121,6 +122,9 @@ type Config struct {
 	// 4004) instead of waiting for it to work again. leave, once closed,
 	// ends the sessions with code 1000 and makes Run return nil.
 	front *front
+	// starting, if set, bounds how many bots start at the same moment:
+	// each needs two requests to Discord and a new connection.
+	starting chan struct{}
 	// ipBudget is every bot's shared invalid request budget.
 	ipBudget            *rest.IPBudget
 	stopOnRejectedToken bool
@@ -173,6 +177,16 @@ func Run(ctx context.Context, cfg Config) error {
 		cfg.APIURL = discord.DefaultAPIURL
 	}
 	// The writer epoch marks this process's cache writes.
+	started := func() {}
+	if cfg.starting != nil {
+		select {
+		case cfg.starting <- struct{}{}:
+			started = sync.OnceFunc(func() { <-cfg.starting })
+		case <-ctx.Done():
+			return nil
+		}
+		defer started()
+	}
 	writer, err := cfg.Store.NextEpoch(ctx)
 	if err != nil {
 		return fmt.Errorf("writer epoch: %w", err)
@@ -372,6 +386,7 @@ func Run(ctx context.Context, cfg Config) error {
 		run(sh)
 	}
 	bh.status.fleet.Store(fl)
+	started()
 	if cfg.stopOnRejectedToken || cfg.leave != nil {
 		go watchBot(runCtx, cfg.leave, cfg.stopOnRejectedToken, proxy, fl, errs, cancel, log)
 	}
@@ -513,6 +528,17 @@ type saver struct {
 }
 
 func (s *saver) loop(ctx context.Context, every time.Duration) {
+	// Savers tick in one of a few slots, so with many bots the store writes
+	// them together instead of one transaction per bot, and not all of
+	// them wake at once.
+	const slots = 10
+	now := time.Now()
+	first := now.Truncate(every).Add(every + every/slots*time.Duration(rand.IntN(slots)))
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(first.Sub(now)):
+	}
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {

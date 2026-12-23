@@ -177,7 +177,13 @@ type manager struct {
 	limiter joinLimiter
 	// invalid counts every bot's invalid requests, joins included.
 	invalid *rest.IPBudget
+	// starting has room for each bot starting right now.
+	starting chan struct{}
 }
+
+// maxStarting bots start at the same moment (after a restart of dgw, all
+// of them want to).
+const maxStarting = 64
 
 // Events for the manager loop.
 type (
@@ -262,7 +268,7 @@ func RunBots(ctx context.Context, cfg BotsConfig) error {
 	}
 	log := cfg.Logger
 	m := &manager{cfg: cfg, log: log, ctx: ctx, events: make(chan any, 256), jobs: make(chan any, 256),
-		quit: make(chan struct{}), bots: map[uint64]*bot{}, byKey: map[[32]byte]keyEntry{}, invalid: rest.NewIPBudget(0, 0),
+		quit: make(chan struct{}), bots: map[uint64]*bot{}, byKey: map[[32]byte]keyEntry{}, invalid: rest.NewIPBudget(0, 0), starting: make(chan struct{}, maxStarting),
 		limiter: joinLimiter{fails: map[string][]time.Time{}, until: map[string]time.Time{}}}
 
 	switch {
@@ -573,6 +579,7 @@ func (m *manager) start(b *bot) {
 	b.running, b.cancel, b.leaveCh = true, cancel, make(chan struct{})
 	cfg := m.cfg.Bot
 	cfg.Token, cfg.Store, cfg.front, cfg.box, cfg.app, cfg.ipBudget = b.token, m.cfg.Store, m.front, m.cfg.Box, b.app, m.invalid
+	cfg.starting = m.starting
 	cfg.stopOnRejectedToken, cfg.leave, cfg.Logger = true, b.leaveCh, m.log
 	cfg.Broker = func(_ context.Context, app uint64) (broker.Endpoint, error) {
 		if app != b.app {
