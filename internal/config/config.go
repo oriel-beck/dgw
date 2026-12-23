@@ -27,6 +27,10 @@ type Config struct {
 	// (default), or gateway: dgw keeps the queues in memory and instances
 	// connect to it with a WebSocket. No RabbitMQ is needed then.
 	Transport string
+	// Compression of the Discord connections (COMPRESSION): zstd
+	// (default) or off, which about halves the memory of small bots
+	// (0.71 to 0.38 MB each, measured with 1,000) and costs bandwidth.
+	Compression string
 	// MemoryMax bounds the events held with TRANSPORT=gateway, for every
 	// bot together (MEMORY_MAX_MB, default 256).
 	MemoryMax int64
@@ -120,6 +124,7 @@ type Config struct {
 func (c Config) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("transport", c.Transport),
+		slog.String("compression", c.Compression),
 		slog.Int64("memory_max", c.MemoryMax),
 		slog.String("amqp_url", RedactURL(c.AMQPURL)),
 		slog.String("namespace", c.Namespace),
@@ -244,6 +249,11 @@ func LoadRole(role string, lookup func(string) (string, bool)) (Config, error) {
 		errs = append(errs, err)
 	} else {
 		c.Box = b
+	}
+	switch c.Compression = get("COMPRESSION", "zstd"); c.Compression {
+	case "zstd", "off":
+	default:
+		errs = append(errs, fmt.Errorf("COMPRESSION %q: want zstd or off", c.Compression))
 	}
 	c.MemoryMax = positive("MEMORY_MAX_MB", 256) << 20
 	switch c.Transport {

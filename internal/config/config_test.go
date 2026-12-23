@@ -257,6 +257,15 @@ func TestRoles(t *testing.T) {
 	}
 }
 
+func TestCompression(t *testing.T) {
+	for v, want := range map[string]string{"": "zstd", "zstd": "zstd", "off": "off", "gzip": ""} {
+		c, err := Load(env(base(t, map[string]string{"COMPRESSION": v})))
+		if want == "" && (err == nil || !strings.Contains(err.Error(), "COMPRESSION")) || want != "" && (err != nil || c.Compression != want) {
+			t.Errorf("%q: %q %v", v, c.Compression, err)
+		}
+	}
+}
+
 // TRANSPORT=gateway needs no RabbitMQ settings, and only runs in one
 // process.
 func TestGatewayTransport(t *testing.T) {

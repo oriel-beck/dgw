@@ -28,6 +28,7 @@ import (
 	"github.com/oriel-beck/dgw/internal/gateway"
 	"github.com/oriel-beck/dgw/internal/membroker"
 	"github.com/oriel-beck/dgw/internal/rabbitadmin"
+	"github.com/oriel-beck/dgw/internal/session"
 	"github.com/oriel-beck/dgw/internal/store"
 	"github.com/valkey-io/valkey-go"
 )
@@ -152,7 +153,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		err = gateway.RunWorker(ctx, gateway.WorkerConfig{
 			ID: cfg.ID, Capacity: cfg.WorkerCapacity, Store: st, Redis: rdb, NoCache: cfg.Cache == "off",
 			AMQPURL: cfg.AMQPURL, Namespace: cfg.Namespace, Isolation: cfg.Isolation, Box: cfg.Box,
-			Listen: cfg.RESTListen, Logger: log,
+			Listen: cfg.RESTListen, Session: sessionConfig(cfg), Logger: log,
 		})
 	case config.RoleRest:
 		err = gateway.RunREST(ctx, gateway.RESTRoleConfig{
@@ -184,6 +185,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// sessionConfig applies COMPRESSION to every Discord connection.
+func sessionConfig(cfg config.Config) func(*session.Config) {
+	return func(c *session.Config) { c.NoCompression = cfg.Compression == "off" }
+}
+
 // botsConfig is the bot manager's config, for dgw all and dgw control.
 func botsConfig(cfg config.Config, st store.Store, log *slog.Logger) (gateway.BotsConfig, int) {
 	bcfg := gateway.BotsConfig{
@@ -192,6 +198,7 @@ func botsConfig(cfg config.Config, st store.Store, log *slog.Logger) (gateway.Bo
 			Intents: cfg.Intents, AllowedIntents: cfg.AllowedIntents, IntentPolicy: cfg.IntentPolicy,
 			Shards: cfg.Shards, AutoReshard: cfg.AutoReshard, ReshardWarn: cfg.ReshardAt, NoCache: cfg.Cache == "off",
 			Control:    func(c *control.Config) { c.QueueType, c.ServiceTTL = cfg.QueueType, cfg.ServiceTTL },
+			Session:    sessionConfig(cfg),
 			RESTListen: cfg.RESTListen, RESTURL: cfg.RESTURL,
 			RESTGlobalPerSecond: cfg.RESTGlobalPerSecond, RESTMaxBody: cfg.RESTMaxBody, RESTMaxTotalBody: cfg.RESTMaxTotalBody,
 		},

@@ -89,12 +89,12 @@ type chunk struct {
 type chunkRouter struct {
 	mu      sync.Mutex
 	pending map[string]chunkTarget
-	out     chan chunk
+	out     chan *chunk // pointers: every bot has one of these buffers
 	now     func() time.Time
 }
 
 func newChunkRouter(now func() time.Time) *chunkRouter {
-	return &chunkRouter{pending: map[string]chunkTarget{}, out: make(chan chunk, 1024), now: now}
+	return &chunkRouter{pending: map[string]chunkTarget{}, out: make(chan *chunk, 1024), now: now}
 }
 
 func (r *chunkRouter) add(nonce string, to chunkTarget) {
@@ -139,7 +139,7 @@ func (r *chunkRouter) route(data json.RawMessage) bool {
 	r.mu.Unlock()
 	if ok {
 		select {
-		case r.out <- chunk{to: to, data: append(json.RawMessage(nil), data...)}:
+		case r.out <- &chunk{to: to, data: append(json.RawMessage(nil), data...)}:
 		default:
 			// The control goroutine is far behind (RabbitMQ down): the
 			// requester times out.
