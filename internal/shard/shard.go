@@ -92,6 +92,8 @@ type Config struct {
 type State interface {
 	Ready(shardID, count int, data json.RawMessage)
 	Apply(name string, data json.RawMessage, pos cache.Pos)
+	SetVoices(data json.RawMessage, pos cache.Pos)
+	DropVoices(shardID, count int)
 }
 
 // HandoverStep names a point in a handover.
@@ -734,10 +736,31 @@ func (sh *Shard) release(c *compare, fp string, h *held) {
 // MESSAGE_CONTENT.
 func contentEvent(name string) bool { return name == "MESSAGE_CREATE" || name == "MESSAGE_UPDATE" }
 
-// apply gives an event to the guild cache.
+// apply gives an event of the publishing session to the guild cache.
 func (sh *Shard) apply(ev session.Event, epoch int64) {
-	if sh.cfg.State != nil {
-		sh.cfg.State.Apply(ev.Name, ev.Data, cache.Pos{Epoch: epoch, Seq: ev.Seq})
+	if sh.cfg.State == nil {
+		return
+	}
+	pos := cache.Pos{Epoch: epoch, Seq: ev.Seq}
+	sh.cfg.State.Apply(ev.Name, ev.Data, pos)
+	if ev.Name == "GUILD_CREATE" && sh.Intents()&voiceIntent != 0 {
+		sh.cfg.State.SetVoices(ev.Data, pos)
+	}
+}
+
+// newVoices gives the cache what the new session of a handover says about
+// voice, if the old one doesn't get it. Its events are given again after the
+// switch, in the same order, which changes nothing.
+func (sh *Shard) newVoices(l *line, ev session.Event) {
+	if sh.cfg.State == nil || l.intents&voiceIntent == 0 || sh.Intents()&voiceIntent != 0 {
+		return
+	}
+	pos := cache.Pos{Epoch: l.epoch, Seq: ev.Seq}
+	switch ev.Name {
+	case "GUILD_CREATE":
+		sh.cfg.State.SetVoices(ev.Data, pos)
+	case "VOICE_STATE_UPDATE":
+		sh.cfg.State.Apply(ev.Name, ev.Data, pos)
 	}
 }
 
@@ -800,11 +823,12 @@ func (sh *Shard) handleNew(ho *handover, l *line, ev session.Event) {
 		// Part of the burst: state the old session already had, and that
 		// the old session keeps the cache up to date with. Not fed to the
 		// cache: its higher epoch would hide the old session's later
-		// changes.
+		// changes. Only who is in voice may be new.
 		delete(ho.burst, ev.ID)
 		ho.skipped++
 		over := ho.ready && len(ho.burst) == 0
 		sh.mu.Unlock()
+		sh.newVoices(l, ev)
 		t.skip(ev.Seq)
 		if over {
 			sh.switchOver(ho, "burst over")
@@ -814,6 +838,7 @@ func (sh *Shard) handleNew(ho *handover, l *line, ev session.Event) {
 	ho.buf = append(ho.buf, buffered{ev: ev, fp: fingerprint(ev.Name, ev.Data), done: t.add(ev.Seq)})
 	ho.buf = trimBuffer(ho.buf, now, ho.oldAt, sh.cfg.BufferWindow)
 	sh.mu.Unlock()
+	sh.newVoices(l, ev)
 }
 
 // trimBuffer drops the buffered events the old session has certainly
@@ -874,6 +899,9 @@ func (sh *Shard) switchOver(ho *handover, why string) {
 	sh.initial = ho.burst
 	epoch := l.epoch
 	sh.mu.Unlock()
+	if sh.cfg.State != nil && l.intents&voiceIntent == 0 {
+		sh.cfg.State.DropVoices(sh.cfg.ID, sh.cfg.Count)
+	}
 	for _, b := range pub {
 		msg := sh.message(b.ev, epoch)
 		msg.Confirmed = b.done
@@ -1041,6 +1069,7 @@ func (sh *Shard) onReady(l *line, ev session.Event) {
 // guildsIntent is GUILDS: without it there is no GUILD_CREATE burst.
 const (
 	guildsIntent         = 1 << 0
+	voiceIntent          = 1 << 7
 	messageContentIntent = 1 << 15
 )
 

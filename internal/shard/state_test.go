@@ -32,6 +32,9 @@ func (s *stateRec) Apply(name string, _ json.RawMessage, pos cache.Pos) {
 	s.mu.Unlock()
 }
 
+func (*stateRec) SetVoices(json.RawMessage, cache.Pos) {}
+func (*stateRec) DropVoices(int, int)                  {}
+
 func (s *stateRec) names() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -169,5 +172,44 @@ func TestPresenceKeptForNewLogin(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("new session not found")
+	}
+}
+
+// Who is in voice is only known while the session has GUILD_VOICE_STATES,
+// also if a handover adds or removes it.
+func TestVoicesFollowIntent(t *testing.T) {
+	srv := fakediscord.New(fakediscord.Config{HeartbeatInterval: 100 * time.Millisecond, HeartbeatTimeout: 2 * time.Second, IdentifyInterval: time.Millisecond, Guilds: []fakediscord.Guild{
+		{ID: 1 << 22, Data: map[string]any{"id": "4194304", "name": "g", "voice_states": []any{map[string]any{"user_id": "1", "channel_id": "11"}}}},
+	}})
+	defer srv.Close()
+	mem := cache.NewMemory(nil, 1, nil)
+	rec := &recorder{auto: true, ch: make(chan broker.Message, 100)}
+	sh := runWith(t, srv, rec, func(c *Config) {
+		c.NextEpoch, c.State, c.Intents, c.CompareWindow = counter(10), mem, guildsIntent, 50*time.Millisecond
+	})
+	voices := func() int { // -1: not known
+		g, ok, _ := mem.Guild(context.Background(), 1<<22)
+		if !ok || g.VoiceStates == nil {
+			return -1
+		}
+		return len(*g.VoiceStates)
+	}
+	waitFor(t, func() bool { _, ok, _ := mem.Guild(context.Background(), 1<<22); return ok })
+	if n := voices(); n != -1 {
+		t.Fatalf("without the intent: %d", n)
+	}
+	if err := sh.Handover(context.Background(), guildsIntent|voiceIntent); err != nil {
+		t.Fatal(err)
+	}
+	if n := voices(); n != 1 {
+		t.Fatalf("with the intent: %d", n)
+	}
+	srv.Dispatch(fakediscord.Event{Name: "VOICE_STATE_UPDATE", GuildID: 1 << 22, Data: json.RawMessage(`{"guild_id":"4194304","user_id":"2","channel_id":"11"}`)})
+	waitFor(t, func() bool { return voices() == 2 })
+	if err := sh.Handover(context.Background(), guildsIntent); err != nil {
+		t.Fatal(err)
+	}
+	if n := voices(); n != -1 {
+		t.Fatalf("the intent is gone: %d", n)
 	}
 }

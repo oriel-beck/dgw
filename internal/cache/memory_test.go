@@ -454,3 +454,49 @@ func flush(t *testing.T, c Cache) {
 		t.Fatal(err)
 	}
 }
+
+// Who is in voice is known from SetVoices on, follows the events, and is never saved.
+func TestVoices(t *testing.T) {
+	c := NewMemory(nil, 1, nil)
+	users := func() any {
+		g, _ := guildOf(t, c, 4194304)
+		if g.VoiceStates == nil {
+			return nil
+		}
+		out := map[string]string{}
+		for _, e := range *g.VoiceStates {
+			var v struct {
+				User    string `json:"user_id"`
+				Channel string `json:"channel_id"`
+			}
+			if err := json.Unmarshal(e.Data, &v); err != nil {
+				t.Fatal(err)
+			}
+			out[v.User] = v.Channel
+		}
+		b, _ := json.Marshal(out)
+		return string(b)
+	}
+	is := func(want any) {
+		t.Helper()
+		if got := users(); got != want {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+	create := json.RawMessage(`{"id":"4194304","voice_states":[{"user_id":"1","channel_id":"11"},{"user_id":"2","channel_id":"11"}]}`)
+	c.Apply("GUILD_CREATE", create, Pos{1, 1})
+	is(nil) // the session may not have the intent
+	c.Apply("VOICE_STATE_UPDATE", json.RawMessage(`{"guild_id":"4194304","user_id":"3","channel_id":"11"}`), Pos{1, 2})
+	is(nil)
+	c.SetVoices(create, Pos{1, 3})
+	is(`{"1":"11","2":"11"}`)
+	c.Apply("VOICE_STATE_UPDATE", json.RawMessage(`{"guild_id":"4194304","user_id":"1","channel_id":null}`), Pos{1, 4})
+	c.Apply("VOICE_STATE_UPDATE", json.RawMessage(`{"guild_id":"4194304","user_id":"2","channel_id":"12"}`), Pos{1, 5})
+	is(`{"2":"12"}`)
+	c.Apply("VOICE_STATE_UPDATE", json.RawMessage(`{"guild_id":"4194304","user_id":"2","channel_id":null}`), Pos{1, 6})
+	is(`{}`)           // nobody, and that is known
+	c.DropVoices(0, 2) // another shard
+	is(`{}`)
+	c.DropVoices(1, 2)
+	is(nil)
+}

@@ -8,7 +8,7 @@
 // already applied: deletions are remembered for a while so an older
 // snapshot cannot bring the object back.
 
-import type { APIChannel, APIGuild, APIRole, APIThreadChannel } from 'discord-api-types/v10';
+import type { APIChannel, APIGuild, APIRole, APIThreadChannel, APIVoiceState } from 'discord-api-types/v10';
 
 /** A served object: the position of its last change and its data. */
 export interface Entry<T> {
@@ -26,6 +26,8 @@ export interface GuildSnapshot {
   channels: Entry<APIChannel>[];
   roles: Entry<APIRole>[];
   threads: Entry<APIThreadChannel>[];
+  /** Who is in voice; missing while dgw doesn't know it. Not kept current by GuildState. */
+  voiceStates?: Entry<APIVoiceState>[];
 }
 
 /** A guild in the state. */

@@ -22,7 +22,7 @@
         }
       },
       "Guild": {
-        "description": "One cached guild. guild.data is the GUILD_CREATE payload without channels, roles, threads, members, presences and voice_states, kept current by later events: emojis, stickers and soundboard sounds need GUILD_EXPRESSIONS events, guild_scheduled_events need GUILD_SCHEDULED_EVENTS, member_count needs GUILD_MEMBERS (otherwise they keep their GUILD_CREATE value), and channels' last_message_id is never updated (Discord sends no event for it). channels, roles and threads (active threads only) are Discord's objects. members, presences and voice_states are not cached. Putting guild.data, channels, roles and threads together gives a GUILD_CREATE payload; spec/testdata/guild-state.json is the conformance fixture.",
+        "description": "One cached guild. guild.data is the GUILD_CREATE payload without channels, roles, threads, members, presences and voice_states, kept current by later events: emojis, stickers and soundboard sounds need GUILD_EXPRESSIONS events, guild_scheduled_events need GUILD_SCHEDULED_EVENTS, member_count needs GUILD_MEMBERS (otherwise they keep their GUILD_CREATE value), and channels' last_message_id is never updated (Discord sends no event for it). channels, roles and threads (active threads only) are Discord's objects. members and presences are not cached; voice_states are in voiceStates. Putting guild.data, channels, roles and threads together gives a GUILD_CREATE payload; spec/testdata/guild-state.json is the conformance fixture.",
         "type": "object",
         "required": ["id", "asOf", "guild", "channels", "roles", "threads"],
         "properties": {
@@ -32,7 +32,8 @@
           "guild": { "$ref": "#/components/schemas/Entry" },
           "channels": { "type": "array", "items": { "$ref": "#/components/schemas/Entry" } },
           "roles": { "type": "array", "items": { "$ref": "#/components/schemas/Entry" } },
-          "threads": { "type": "array", "items": { "$ref": "#/components/schemas/Entry" } }
+          "threads": { "type": "array", "items": { "$ref": "#/components/schemas/Entry" } },
+          "voiceStates": { "description": "Discord's voice states of the people in voice, kept current by VOICE_STATE_UPDATE. Missing while dgw doesn't know them, which is not the same as an empty list: without GUILD_VOICE_STATES, after a restart that resumed the session (until the next GUILD_CREATE), and always with the Redis cache. Only in memory, never saved.", "type": "array", "items": { "$ref": "#/components/schemas/Entry" } }
         }
       },
       "Self": {

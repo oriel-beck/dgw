@@ -69,6 +69,10 @@ type Cache interface {
 	Ready(shardID, count int, data json.RawMessage)
 	// Apply applies an event at its position.
 	Apply(name string, data json.RawMessage, pos Pos)
+	// SetVoices records who is in voice from a GUILD_CREATE of a session
+	// with GUILD_VOICE_STATES; DropVoices forgets it for a shard.
+	SetVoices(data json.RawMessage, pos Pos)
+	DropVoices(shardID, count int)
 	// Flush saves every change applied so far, in one batch. After it
 	// returns nil, a restart that resumes after those events finds them.
 	Flush(ctx context.Context) error
@@ -100,4 +104,7 @@ type Guild struct {
 	Channels []Entry `json:"channels"`
 	Roles    []Entry `json:"roles"`
 	Threads  []Entry `json:"threads"`
+	// VoiceStates is who is in voice, or nil if that isn't known (see
+	// Memory.SetVoices). Redis never has it.
+	VoiceStates *[]Entry `json:"voiceStates,omitempty"`
 }

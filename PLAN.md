@@ -445,7 +445,7 @@ Only one `rest` process tracks limits, because splitting the count risks going o
 An instance that joins late never sees the initial `GUILD_CREATE` events, so it asks for the state over HTTP.
 
 - `GET /dgw/v1/guilds/{id}` returns one guild. `GET /dgw/v1/guilds?partition=n` streams one JSON object per line. `GET /dgw/v1/self` returns the bot user and application.
-- The cache holds guilds, channels, roles and active threads. Turn it off with `CACHE=off` on very large bots that don’t need it.
+- The cache holds guilds, channels, roles and active threads, and with `GUILD_VOICE_STATES` also who is in voice (`voiceStates`; memory backend only, never saved, missing while unknown). Turn it off with `CACHE=off` on very large bots that don’t need it.
 - Store one row per object, with the position of the event that last changed it. Update rows directly, without loading a whole guild.
 - A resumed session does not resend guilds, so the cache is always saved.
 - Initial `GUILD_CREATE` events are never published. Those for newly joined servers are.

@@ -26,6 +26,10 @@ type guild struct {
 	channels map[uint64]object
 	roles    map[uint64]object
 	threads  map[uint64]object
+	// voices is who is in voice, by user ID, or nil while that isn't known:
+	// without GUILD_VOICE_STATES, and after a restart that resumed. It is
+	// only in memory, never saved.
+	voices map[uint64]object
 }
 
 func newGuild() *guild {
@@ -331,6 +335,8 @@ func (c *Memory) Apply(name string, data json.RawMessage, pos Pos) {
 		err = c.memberCount(data, pos, -1)
 	case "CHANNEL_PINS_UPDATE":
 		err = c.pins(data, pos)
+	case "VOICE_STATE_UPDATE":
+		err = c.voiceState(data, pos)
 	}
 	if err != nil {
 		c.log.Warn("cache: event not applied", "event", name, "err", err)
@@ -338,7 +344,7 @@ func (c *Memory) Apply(name string, data json.RawMessage, pos Pos) {
 }
 
 // guildParts are the GUILD_CREATE fields kept as their own rows, or not at
-// all (members, presences and voice states are not cached).
+// all (members and presences are not cached; for voice states see SetVoices).
 var guildParts = []string{"channels", "roles", "threads", "members", "presences", "voice_states"}
 
 func (c *Memory) guildCreate(data json.RawMessage, pos Pos) error {
@@ -383,6 +389,70 @@ func (c *Memory) guildCreate(data json.RawMessage, pos Pos) error {
 	gid := snowflake(id)
 	c.guilds[gid] = g
 	c.dirtyGuilds[gid] = true
+	return nil
+}
+
+// SetVoices records who is in voice, from a GUILD_CREATE payload of a session
+// with GUILD_VOICE_STATES. Without that intent Discord sends an empty list,
+// which must not look like "nobody is in voice", so the shard decides.
+func (c *Memory) SetVoices(data json.RawMessage, pos Pos) {
+	if c.off {
+		return
+	}
+	var d struct {
+		ID     string            `json:"id"`
+		Voices []json.RawMessage `json:"voice_states"`
+	}
+	if err := json.Unmarshal(data, &d); err != nil {
+		c.log.Warn("cache: voice states not read", "err", err)
+		return
+	}
+	voices := make(map[uint64]object, len(d.Voices))
+	for _, raw := range d.Voices {
+		var v struct {
+			UserID string `json:"user_id"`
+		}
+		if json.Unmarshal(raw, &v) == nil && v.UserID != "" {
+			voices[snowflake(v.UserID)] = object{pos: pos, data: raw}
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if g := c.guilds[snowflake(d.ID)]; g != nil {
+		g.voices = voices
+	}
+}
+
+// DropVoices forgets who is in voice in the guilds of shard shard (of
+// count): its session no longer has GUILD_VOICE_STATES.
+func (c *Memory) DropVoices(shard, count int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for id, g := range c.guilds {
+		if count > 0 && int((id>>22)%uint64(count)) == shard {
+			g.voices = nil
+		}
+	}
+}
+
+func (c *Memory) voiceState(data json.RawMessage, pos Pos) error {
+	var v struct {
+		GuildID   string  `json:"guild_id"`
+		UserID    string  `json:"user_id"`
+		ChannelID *string `json:"channel_id"`
+	}
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	g := c.guilds[snowflake(v.GuildID)]
+	if g == nil || g.voices == nil {
+		return nil
+	}
+	if v.ChannelID == nil {
+		delete(g.voices, snowflake(v.UserID))
+	} else {
+		g.voices[snowflake(v.UserID)] = object{pos: pos, data: data}
+	}
 	return nil
 }
 
@@ -870,6 +940,10 @@ func (g *guild) export(id uint64) Guild {
 	out := Guild{ID: strconv.FormatUint(id, 10), Unavailable: g.unavailable, AsOf: g.last,
 		Guild:    Entry{g.base.pos, g.base.data},
 		Channels: entries(g.channels), Roles: entries(g.roles), Threads: entries(g.threads)}
+	if g.voices != nil {
+		voices := entries(g.voices)
+		out.VoiceStates = &voices
+	}
 	return out
 }
 
