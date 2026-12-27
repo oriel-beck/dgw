@@ -204,6 +204,7 @@ An instance sends a request to `dgw.control`, gets a reply, then consumes the qu
   "missingIntents": [],
   "shardsReady": "1/1",
   "heartbeatSeconds": 15,
+  "gatewayLatencyMs": [38],
   "restUrl": "http://dgw:8080/api"
 }
 ```

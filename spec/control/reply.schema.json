@@ -35,6 +35,7 @@
     "missingIntents": { "description": "Intents not active on every shard yet.", "type": "array", "items": { "type": "string" } },
     "blockedIntents": { "description": "Intents Discord refused (not enabled in the Developer Portal). Their events will not arrive.", "type": "array", "items": { "type": "string" } },
     "shardsReady": { "description": "Connected shards of all, e.g. \"3/4\".", "type": "string", "pattern": "^[0-9]+/[0-9]+$" },
+    "gatewayLatencyMs": { "description": "register and heartbeat: how many milliseconds Discord took to acknowledge the last Gateway heartbeat of each shard, by shard ID. null: not known, such as for about the first 41 seconds of a connection. Absent in a cluster.", "type": "array", "items": { "type": ["integer", "null"], "minimum": 1 } },
     "heartbeatSeconds": { "description": "How often to send heartbeat.", "type": "integer", "minimum": 1 },
     "restUrl": { "description": "The REST proxy's base URL, ending in /api/v10 (http.openapi.json).", "type": "string" },
     "restSecret": { "description": "The bot's REST proxy secret. Send \"Authorization: Bot <restSecret>\" to restUrl and the /dgw/v1 endpoints; it reaches only this bot.", "type": "string" },

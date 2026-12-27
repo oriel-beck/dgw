@@ -219,6 +219,17 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
+func TestGatewayLatency(t *testing.T) {
+	h := newHarness(t, func(c *Config) {
+		c.Latencies = func() []time.Duration { return []time.Duration{42 * time.Millisecond, 0, time.Microsecond} }
+	})
+	h.register("mod", "i1", nil)
+	r := h.do(map[string]any{"type": "heartbeat", "service": "mod", "instanceId": "i1"})
+	if l := r.GatewayLatencyMs; len(l) != 3 || l[0] == nil || *l[0] != 42 || l[1] != nil || l[2] == nil || *l[2] != 1 {
+		t.Fatalf("latencies %+v", l)
+	}
+}
+
 func TestRegisterAndRoute(t *testing.T) {
 	h := newHarness(t, nil)
 	r := h.register("mod", "i1", map[string]any{"events": []string{"MESSAGE_CREATE", "INTERACTION_CREATE", "USER_UPDATE"}})

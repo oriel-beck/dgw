@@ -309,7 +309,7 @@ func Run(ctx context.Context, cfg Config) error {
 			return control.Budget{Total: l.Total, Remaining: l.Remaining,
 				ResetAfter: time.Duration(l.ResetAfter) * time.Millisecond, MaxConcurrency: l.MaxConcurrency}, nil
 		},
-		ShardsReady: fl.ready, Logger: log,
+		ShardsReady: fl.ready, Latencies: fl.latencies, Logger: log,
 		Reshard: func(ctx context.Context) (control.ReshardResult, error) { return botReshard(ctx, st) }}
 	if cfg.Memory != nil {
 		ccfg.Memory = cfg.Memory.Space(bot.Names.Namespace).Channel()

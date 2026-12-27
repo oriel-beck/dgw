@@ -262,6 +262,22 @@ func TestMissedHeartbeatAcks(t *testing.T) {
 	}
 }
 
+// The latency is known from the first ACK on, and only while connected.
+func TestLatency(t *testing.T) {
+	h := start(t, fakediscord.Config{HeartbeatInterval: time.Hour, HeartbeatTimeout: time.Hour}, nil)
+	h.waitState(StateReady)
+	if d := h.s.Latency(); d != 0 {
+		t.Fatalf("%v before any heartbeat", d)
+	}
+	if err := h.srv.RequestHeartbeat(h.sessionID()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "a latency", func() bool { return h.s.Latency() > 0 })
+	if d := h.s.Latency(); d > 5*time.Second {
+		t.Fatalf("latency %v", d)
+	}
+}
+
 func TestHeartbeatRequest(t *testing.T) {
 	h := start(t, fakediscord.Config{HeartbeatInterval: time.Hour, HeartbeatTimeout: time.Hour}, nil)
 	h.waitState(StateReady)

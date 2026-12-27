@@ -167,6 +167,9 @@ type Reply struct {
 	BlockedIntents   []string `json:"blockedIntents"`
 	ShardsReady      string   `json:"shardsReady,omitempty"`
 	HeartbeatSeconds int      `json:"heartbeatSeconds,omitempty"`
+	// GatewayLatencyMs is how long Discord took to acknowledge each shard's
+	// last heartbeat, by shard ID; nil is not known. Absent in a cluster.
+	GatewayLatencyMs []*int64 `json:"gatewayLatencyMs,omitempty"`
 	RestURL          string   `json:"restUrl,omitempty"`
 	// RestSecret is the bot's REST proxy secret (each bot has its own).
 	// Instances send "Authorization: Bot <secret>".

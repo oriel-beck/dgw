@@ -425,6 +425,10 @@ func (sh *Shard) Send(ctx context.Context, op int, d json.RawMessage) error {
 	return sh.current().sess.Send(ctx, op, d)
 }
 
+// Latency returns the heartbeat latency of the publishing session, or 0 if
+// it isn't known.
+func (sh *Shard) Latency() time.Duration { return sh.current().sess.Latency() }
+
 // Intents returns the intents of the publishing session. During a
 // handover they are the old session's until the switch.
 func (sh *Shard) Intents() uint64 {

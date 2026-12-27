@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/oriel-beck/dgw/internal/shard"
 )
@@ -144,6 +145,19 @@ func (f *fleet) Send(ctx context.Context, id, op int, d json.RawMessage) error {
 		return err
 	}
 	return sh.Send(ctx, op, d)
+}
+
+// latencies returns the heartbeat latency of each shard, by shard ID; 0 is
+// not known.
+func (f *fleet) latencies() []time.Duration {
+	l := f.list()
+	out := make([]time.Duration, len(l))
+	for _, sh := range l {
+		if sh.ID() < len(out) { // during a doubling, some may be missing
+			out[sh.ID()] = sh.Latency()
+		}
+	}
+	return out
 }
 
 // ready returns how many shards are connected, of how many.

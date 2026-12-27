@@ -140,6 +140,8 @@ export interface Reply {
   blockedIntents: string[];
   shardsReady?: string;
   heartbeatSeconds?: number;
+  /** How long Discord took to acknowledge each shard's last heartbeat, by shard ID. null: not known yet. */
+  gatewayLatencyMs?: (number | null)[];
   /** The REST proxy's base URL (Discord's paths below it). */
   restUrl?: string;
   /** The bot's REST proxy secret: send "Authorization: Bot <restSecret>". */

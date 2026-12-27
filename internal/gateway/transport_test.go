@@ -246,6 +246,19 @@ func TestGatewayTransport(t *testing.T) {
 		t.Fatalf("events %+v", got)
 	}
 
+	// Replies say how long Discord took to acknowledge the bot's own.
+	for _, s := range a.Sessions() {
+		if s.Connected {
+			if err := a.RequestHeartbeat(s.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	waitUntil(t, "the latency", func() bool {
+		r := g.do(reg(ra.BotKey, "", nil))
+		return len(r.GatewayLatencyMs) == 1 && r.GatewayLatencyMs[0] != nil && *r.GatewayLatencyMs[0] > 0
+	})
+
 	resp, err := http.Get(e.base + "/metrics")
 	if err != nil {
 		t.Fatal(err)

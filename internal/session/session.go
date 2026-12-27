@@ -251,6 +251,17 @@ func (s *Session) State() ResumeState {
 // QueuedBytes returns the size of the events waiting for the handler.
 func (s *Session) QueuedBytes() int { return s.q.size() }
 
+// Latency returns how long Discord took to acknowledge the last heartbeat of
+// the live connection. It is 0 without a connection and until its first ACK,
+// which comes up to one heartbeat interval (about 41 s) after the connect.
+func (s *Session) Latency() time.Duration {
+	c := s.live.Load()
+	if c == nil {
+		return 0
+	}
+	return time.Duration(c.rtt.Load())
+}
+
 // ErrNotConnected means the session has no live connection now.
 var ErrNotConnected = errors.New("session: not connected")
 

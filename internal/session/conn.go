@@ -97,7 +97,11 @@ type wsConn struct {
 	s  *Session
 	ws *websocket.Conn
 
-	acked   atomic.Bool
+	acked atomic.Bool
+	// beatAt is when the heartbeat without an ACK yet was sent, and rtt how
+	// long the last ACK took. Both in nanoseconds; 0 is none.
+	beatAt, rtt atomic.Int64
+
 	beatNow chan struct{}
 	// reason, if set, explains why we ended the connection ourselves.
 	reason atomic.Pointer[error]
@@ -218,6 +222,9 @@ func (c *wsConn) run(ctx context.Context, rs ResumeState, resuming bool) (health
 			return healthy, invalidSession{resumable: string(env.D) == "true"}
 		case 11:
 			c.acked.Store(true)
+			if at := c.beatAt.Swap(0); at != 0 {
+				c.rtt.Store(max(time.Now().UnixNano()-at, 1))
+			}
 		default:
 			s.log.Debug("ignoring opcode", "op", env.Op)
 		}
@@ -304,6 +311,9 @@ func (c *wsConn) beat(ctx context.Context) error {
 	if n := c.s.lastSeq.Load(); n > 0 {
 		seq = n
 	}
+	// A second heartbeat before the ACK keeps the first one's time: the
+	// next ACK answers the first.
+	c.beatAt.CompareAndSwap(0, time.Now().UnixNano())
 	return c.send(ctx, 1, seq)
 }
 

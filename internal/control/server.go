@@ -74,6 +74,9 @@ type Config struct {
 	ExpiryInterval time.Duration
 	// ShardsReady returns how many shards are connected, of how many.
 	ShardsReady func() (ready, total int)
+	// Latencies, if set, returns the heartbeat latency of each shard, by
+	// shard ID; 0 is not known.
+	Latencies func() []time.Duration
 	// Reshard asks for the shard count to double (a reshard request).
 	// Without it, reshard requests are refused. A *ReshardRefused error
 	// becomes RESHARD_REFUSED; other errors UNAVAILABLE.
@@ -631,6 +634,16 @@ func (s *Server) active(sv *service, id string) Reply {
 	if s.cfg.ShardsReady != nil {
 		ready, total := s.cfg.ShardsReady()
 		r.ShardsReady = strconv.Itoa(ready) + "/" + strconv.Itoa(total)
+	}
+	if s.cfg.Latencies != nil {
+		for _, d := range s.cfg.Latencies() {
+			var ms *int64
+			if d > 0 {
+				n := max(d.Milliseconds(), 1)
+				ms = &n
+			}
+			r.GatewayLatencyMs = append(r.GatewayLatencyMs, ms)
+		}
 	}
 	return r
 }
